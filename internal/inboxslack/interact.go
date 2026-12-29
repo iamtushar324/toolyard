@@ -348,11 +348,12 @@ func (s *Service) submitted(ctx context.Context, c *config, in *interaction, rec
 	shown := time.Now()
 	v := late(<-result)
 	time.Sleep(time.Until(shown.Add(settle)))
-	l, err := s.linkBy(ctx, in.teamID(), in.User.ID)
-	if err == nil && l != nil {
-		err = s.to(ctx, c, l.UserID).updateView(ctx, in.View.ID, "", v)
+	// Blocked or turned off meanwhile: the window does not stay on "Working",
+	// and shows nothing of the Inbox.
+	if _, err := s.person(ctx, in.teamID(), in.User.ID); err != nil {
+		v = notice("Toolyard", "Open the request on the Toolyard page to see whether your decision is recorded.", "")
 	}
-	if err != nil {
+	if err := c.updateView(ctx, in.View.ID, "", v); err != nil {
 		s.log.Warn("the window was not updated", "err", err)
 	}
 }

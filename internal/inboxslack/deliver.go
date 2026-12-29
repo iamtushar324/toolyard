@@ -147,7 +147,7 @@ func (s *Service) queueMissed(ctx context.Context) error {
 	from, to := now.Add(-missedFor).UnixMilli(), now.Add(-missedAfter).UnixMilli()
 	// Open items with their connected owner, and a notification p of that
 	// time.
-	items := `SELECT r.id FROM inbox_requests r JOIN inbox_slack_links l ON l.state = ? AND ` + ownedSQL + `
+	items := `SELECT r.id FROM inbox_requests r JOIN inbox_slack_links l ON l.state = ? AND ` + ownedBy("l.user_id") + `
 		WHERE r.status = ? AND r.expires_at > ? AND `
 	notified := `EXISTS (SELECT 1 FROM inbox_pushes p WHERE p.request_id = r.id AND p.outcome IN ('sending', 'sent', 'grouped')
 		AND p.sent_at >= l.confirmed_at AND p.sent_at BETWEEN ? AND ?`
@@ -206,8 +206,7 @@ func (s *Service) RunSync(ctx context.Context) {
 		s.Sync(ctx)
 		if s.now().Sub(cleaned) > time.Hour {
 			cleaned = s.now()
-			_, _ = s.db.ExecContext(ctx, `DELETE FROM inbox_slack_messages WHERE created_at < ? AND (state IN (?, ?)
-				OR NOT EXISTS (SELECT 1 FROM inbox_slack_links l WHERE l.user_id = inbox_slack_messages.user_id))`, s.now().Add(-keepMessages).UnixMilli(), msgDone, msgFailed)
+			_, _ = s.db.ExecContext(ctx, `DELETE FROM inbox_slack_messages WHERE state IN (?, ?) AND created_at < ?`, msgDone, msgFailed, s.now().Add(-keepMessages).UnixMilli())
 			_, _ = s.db.ExecContext(ctx, `DELETE FROM inbox_slack_links WHERE state = ? AND nonce_expires_at < ?`, linkPending, s.now().UnixMilli())
 		}
 		select {
@@ -371,15 +370,13 @@ func (s *Service) sendOne(ctx context.Context, c *config, m msg) error {
 		if len(items) == 0 {
 			return s.setMsg(ctx, m.ID, `state = ?`, msgDone)
 		}
-		ids := make([]string, len(items))
-		for i, it := range items {
-			ids[i], at = it.R.ID, max(at, it.R.UpdatedAt)
+		for _, it := range items {
+			at = max(at, it.R.UpdatedAt)
 		}
-		b, err := json.Marshal(ids)
-		if err != nil {
+		if listed, err = idList(items); err != nil {
 			return err
 		}
-		listed, versions = string(b), digestForms(items, s.page("updates"))
+		versions = digestForms(items, s.page("updates"))
 	} else {
 		r, err := s.inbox.Get(ctx, m.RequestID)
 		if err != nil && !errors.Is(err, inbox.ErrNotFound) {
@@ -428,8 +425,8 @@ func (s *Service) owns(ctx context.Context, userID string, r *inbox.Request) (bo
 // refreshCards updates every card whose item changed since it was shown,
 // needs nobody any more, has another owner, or was sent again further down.
 func (s *Service) refreshCards(ctx context.Context, c *config) error {
-	ms, err := s.messages(ctx, ofConnected+`LEFT JOIN inbox_requests r ON r.id = m.request_id
-		WHERE m.kind = ? AND m.state = ? AND m.next_at <= ? AND (r.id IS NULL OR r.updated_at <> m.synced_at OR r.status <> ? OR NOT `+ownedSQL+`
+	ms, err := s.messages(ctx, `LEFT JOIN inbox_requests r ON r.id = m.request_id
+		WHERE m.kind = ? AND m.state = ? AND m.next_at <= ? AND (r.id IS NULL OR r.updated_at <> m.synced_at OR r.status <> ? OR NOT `+ownedBy("m.user_id")+`
 			OR EXISTS (SELECT 1 FROM inbox_slack_messages n WHERE n.user_id = m.user_id AND n.request_id = m.request_id AND n.kind = m.kind AND n.state = m.state AND n.id > m.id))
 		ORDER BY m.created_at, m.id LIMIT 200`,
 		kindCard, msgSent, s.now().UnixMilli(), inbox.StatusPending)
@@ -520,8 +517,20 @@ func (s *Service) digestItems(ctx context.Context, m msg) (items []item, err err
 	return items, nil
 }
 
+// idList is what request_ids holds for a digest that lists items.
+func idList(items []item) (string, error) {
+	ids := make([]string, len(items))
+	for i, it := range items {
+		ids[i] = it.R.ID
+	}
+	b, err := json.Marshal(ids)
+	return string(b), err
+}
+
+// refreshDigests updates every digest with an update that changed since it
+// was shown, was deleted, or has another owner.
 func (s *Service) refreshDigests(ctx context.Context, c *config) error {
-	ms, err := s.messages(ctx, ofConnected+`WHERE m.kind = ? AND m.state = ? AND m.next_at <= ? ORDER BY m.created_at, m.id`, kindDigest, msgSent, s.now().UnixMilli())
+	ms, err := s.messages(ctx, `WHERE m.kind = ? AND m.state = ? AND m.next_at <= ? ORDER BY m.created_at, m.id`, kindDigest, msgSent, s.now().UnixMilli())
 	if err != nil {
 		return err
 	}
@@ -535,22 +544,36 @@ func (s *Service) refreshDigests(ctx context.Context, c *config) error {
 		return err
 	}
 	for _, m := range ms {
-		at, open := int64(0), false
+		at, open, lost := int64(0), false, false
 		for _, id := range m.RequestIDs {
 			st := states[id]
-			at, open = max(at, st.at), open || st.open
+			mine := st.owner == m.UserID
+			at, open, lost = max(at, st.at), open || mine && st.open, lost || !mine
 		}
 		state := msgSent
 		if !open || s.now().UnixMilli()-m.CreatedAt > digestFor.Milliseconds() {
 			state = msgDone
-		} else if at == m.SyncedAt {
+		} else if at == m.SyncedAt && !lost {
 			continue
 		}
 		items, err := s.digestItems(ctx, m)
 		if err != nil {
 			return err
 		}
-		if err := s.show(ctx, c, m, digestForms(items, s.page("updates")), state, at); err != nil {
+		if lost { // once: from now on the digest lists only what is left
+			ids, err := idList(items)
+			if err != nil {
+				return err
+			}
+			if err := s.setMsg(ctx, m.ID, `request_ids = ?, synced_at = 0`, ids); err != nil {
+				return err
+			}
+		}
+		versions := digestForms(items, s.page("updates"))
+		if len(items) == 0 {
+			versions = []message{goneCard("These updates are not in your Inbox any more.")}
+		}
+		if err := s.show(ctx, c, m, versions, state, at); err != nil {
 			return err
 		}
 	}
@@ -677,7 +700,7 @@ func (s *Service) sendPictures(ctx context.Context, c *config) error {
 	if s.Picture == nil {
 		return nil
 	}
-	ms, err := s.messages(ctx, ofConnected+`WHERE m.pictures > 0 AND m.pictures_at <= ? AND m.state = ? ORDER BY m.created_at, m.id LIMIT 5`, s.now().UnixMilli(), msgSent)
+	ms, err := s.messages(ctx, `WHERE m.pictures > 0 AND m.pictures_at <= ? AND m.state = ? ORDER BY m.created_at, m.id LIMIT 5`, s.now().UnixMilli(), msgSent)
 	if err != nil {
 		return err
 	}

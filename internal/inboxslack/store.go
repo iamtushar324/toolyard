@@ -153,10 +153,6 @@ func (s *Service) messages(ctx context.Context, where string, args ...any) ([]ms
 	return out, rows.Err()
 }
 
-// ofConnected selects the messages of people who are connected. Nothing can
-// change the messages of the others, and they must not fill a pass.
-const ofConnected = `JOIN inbox_slack_links l ON l.user_id = m.user_id AND l.state = '` + linkActive + `' `
-
 func (s *Service) queueCard(ctx context.Context, userID, requestID, reason string) error {
 	return s.queue(ctx, userID, kindCard, requestID, "", reason)
 }
@@ -227,11 +223,13 @@ func (s *Service) owner(ctx context.Context, r *inbox.Request) (string, error) {
 	return uid.String, err
 }
 
-// ownedSQL is the rule of owner in SQL: request r belongs to the person of
-// link l.
-var ownedSQL = `(EXISTS (SELECT 1 FROM legacy_inbox_owners o WHERE o.request_id = r.id AND o.owner_user_id = l.user_id)
+// ownedBy is the rule of owner in SQL: request r belongs to the person that
+// the column user names.
+func ownedBy(user string) string {
+	return `(EXISTS (SELECT 1 FROM legacy_inbox_owners o WHERE o.request_id = r.id AND o.owner_user_id = ` + user + `)
 	OR NOT EXISTS (SELECT 1 FROM legacy_inbox_owners o WHERE o.request_id = r.id)
-		AND (r.agent_id = '` + inbox.SystemAgentID("") + `' || l.user_id OR EXISTS (SELECT 1 FROM agents a WHERE a.id = r.agent_id AND a.owner_user = l.user_id)))`
+		AND (r.agent_id = '` + inbox.SystemAgentID("") + `' || ` + user + ` OR EXISTS (SELECT 1 FROM agents a WHERE a.id = r.agent_id AND a.owner_user = ` + user + `)))`
+}
 
 // senders are the agent IDs whose items a person may see.
 func (s *Service) senders(ctx context.Context, userID string) ([]string, error) {
@@ -289,13 +287,15 @@ func (s *Service) openSignature(ctx context.Context, userID string) (string, err
 	return sig, err
 }
 
-// itemState is when an item last changed, and whether it is open.
+// itemState is when an update last changed, whose it is, and whether it is
+// open.
 type itemState struct {
-	at   int64
-	open bool
+	at    int64
+	owner string
+	open  bool
 }
 
-// itemStates reads the state of these items. A deleted one is not in it.
+// itemStates reads the state of these updates. A deleted one is not in it.
 func (s *Service) itemStates(ctx context.Context, ids []string) (map[string]itemState, error) {
 	out := make(map[string]itemState, len(ids))
 	for part := range slices.Chunk(ids, 400) {
@@ -303,16 +303,20 @@ func (s *Service) itemStates(ctx context.Context, ids []string) (map[string]item
 		for i, id := range part {
 			args[i] = id
 		}
-		rows, err := s.db.QueryContext(ctx, `SELECT id, updated_at, status FROM inbox_requests WHERE id IN (?`+strings.Repeat(",?", len(part)-1)+`)`, args...)
+		rows, err := s.db.QueryContext(ctx, `SELECT r.id, r.updated_at, r.status, r.agent_id, COALESCE((SELECT a.owner_user FROM agents a WHERE a.id = r.agent_id), '')
+			FROM inbox_requests r WHERE r.id IN (?`+strings.Repeat(",?", len(part)-1)+`)`, args...)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
-			var id, status string
+			var id, status, agent string
 			var st itemState
-			if err := rows.Scan(&id, &st.at, &status); err != nil {
+			if err := rows.Scan(&id, &st.at, &status, &agent, &st.owner); err != nil {
 				rows.Close()
 				return nil, err
+			}
+			if u, ok := inbox.SystemAgentUser(agent); ok {
+				st.owner = u
 			}
 			st.open = status == inbox.StatusPending
 			out[id] = st

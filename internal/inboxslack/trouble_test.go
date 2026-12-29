@@ -492,39 +492,40 @@ func TestTheCardsOfADeletedAgentClose(t *testing.T) {
 	}
 }
 
-// The messages of a person who disconnected cannot change any more. They take
-// no place in a pass, however many there are.
-func TestADisconnectedPersonHoldsUpNobody(t *testing.T) {
+// A digest drops the updates of a deleted agent, and keeps the others.
+func TestADigestDropsTheUpdatesOfADeletedAgent(t *testing.T) {
 	e := ready(t)
-	var ids []string
-	for i := range 5 { // as many as one pass sends pictures for
-		q := question(inbox.UrgencyNow)
-		q.Title = fmt.Sprintf("Question %d", i)
-		ids = append(ids, e.send(e.bobAgent, q).ID)
-	}
-	e.svc.Deliver(e.ctx, inbox.Push{Reason: "new", RequestIDs: ids})
-	ids = append(ids, e.send(e.adaAgent, question(inbox.UrgencyNow)).ID)
-	e.svc.Sync(e.ctx)
-	if n := len(e.slack.shown("D-U2")); n != 6 {
-		t.Fatalf("%d messages for bob", n)
-	}
-	e.advance(time.Second)
-	for _, id := range ids {
-		e.patch(id, func(doc map[string]any) { doc["attachments"] = images("aaaaaaaaaaaa") })
-	}
-	if err := e.svc.Disconnect(e.ctx, e.bob); err != nil {
+	_, second, err := e.ids.CreateAgentWithToken(e.ctx, e.ada.ID, "second-agent")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.db.Exec(`UPDATE inbox_slack_messages SET pictures = 1`); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-e.svc.wake:
-	default:
-	}
+	one, two := e.send(e.adaAgent, update("Update 1")).ID, e.send(second.ID, update("Update 2")).ID
+	e.svc.Deliver(e.ctx, inbox.Push{Reason: "digest", RequestIDs: []string{one, two}})
 	e.svc.Sync(e.ctx)
-	if len(e.slack.files) != 1 || len(e.svc.wake) != 0 {
-		t.Fatalf("%d pictures, another pass asked for: %v", len(e.slack.files), len(e.svc.wake) != 0)
+	remove := func(agent string) {
+		t.Helper()
+		if err := e.ids.DeleteAgent(e.ctx, e.ada.ID, agent); err != nil {
+			t.Fatal(err)
+		}
+		e.slack.failNext("chat.update", "internal_error")
+		for range 2 {
+			e.svc.Sync(e.ctx)
+			e.advance(maxWait)
+		}
+	}
+	remove(e.adaAgent)
+	d := e.newest("D-U1")
+	if got := words(d); strings.Contains(got, "Update 1") || !strings.Contains(got, "Update 2") || elements(d)[actReadAll]["value"] != two {
+		t.Fatalf("the digest: %s", got)
+	}
+	calls := e.slack.count("chat.update")
+	e.svc.Sync(e.ctx)
+	if n := e.slack.count("chat.update") - calls; n != 0 {
+		t.Fatalf("%d more updates of a digest that did not change", n)
+	}
+	remove(second.ID)
+	if d := e.newest("D-U1"); len(elements(d)) != 0 || !strings.Contains(words(d), "not in your Inbox") {
+		t.Fatalf("the empty digest: %s", words(d))
 	}
 }
 
@@ -713,6 +714,20 @@ func TestASlowDecisionIsShownWhenItIsDone(t *testing.T) {
 	}
 	both := map[string]any{"call:0:0": pick(pickAccept), "call:0:1": pick(pickReject)}
 	if got := slow(both); !strings.Contains(got, "Your decision is recorded") || e.get(r.ID).Status != inbox.StatusApproved {
+		t.Fatalf("%s: %s", e.get(r.ID).Status, got)
+	}
+
+	// An admin turns the channel off while the decision is stored: the window
+	// says where to look.
+	r = e.send(e.adaAgent, access(inbox.UrgencyNow))
+	e.press("U1", actReview, r.ID)
+	w = e.slack.window(t)
+	e.gate.before = func() {
+		if err := e.svc.SetEnabled(e.ctx, false); err != nil {
+			t.Error(err)
+		}
+	}
+	if got := slow(both); !strings.Contains(got, "see whether your decision is recorded") || e.get(r.ID).Status != inbox.StatusApproved {
 		t.Fatalf("%s: %s", e.get(r.ID).Status, got)
 	}
 }

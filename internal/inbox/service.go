@@ -1063,6 +1063,11 @@ func (s *Service) Decide(ctx context.Context, id string, d Decision) (*Request, 
 				return errors.New("snooze_minutes must be between 1 and 10080")
 			}
 			r.SnoozedUntil = now + int64(mins)*60000
+			// With the snooze itself: what waits to be sent ends now, and only
+			// this notification brings the item back.
+			if err := queuePush(ctx, tx, r, "snooze_end", r.ID, time.UnixMilli(r.SnoozedUntil)); err != nil {
+				return err
+			}
 			r.addActivity(now, fmt.Sprintf("Snoozed until %s", time.UnixMilli(r.SnoozedUntil).Format("Mon 15:04")))
 		default:
 			return fmt.Errorf("unknown action %q", d.Action)
@@ -1087,9 +1092,6 @@ func (s *Service) Decide(ctx context.Context, id string, d Decision) (*Request, 
 		s.opts.LegacyDecided(ctx, id)
 	}
 	s.wake(id)
-	if d.Action == "snooze" {
-		s.enqueuePush(ctx, out, "snooze_end", out.ID, time.UnixMilli(out.SnoozedUntil))
-	}
 	// A system item's handler acts on the committed decision (system.go).
 	out = s.afterSystemDecision(ctx, out)
 	s.publish("inbox", s.cardView(ctx, out))

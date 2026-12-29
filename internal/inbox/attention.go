@@ -255,10 +255,19 @@ func groupKey(r *Request) string {
 }
 
 func (s *Service) enqueuePush(ctx context.Context, r *Request, reason, group string, due time.Time) {
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO inbox_pushes(request_id, agent_id, group_key, reason, urgency, due_at) VALUES (?,?,?,?,?,?)`,
-		r.ID, r.AgentID, group, reason, r.Urgency, due.UnixMilli()); err != nil {
+	if err := queuePush(ctx, s.db, r, reason, group, due); err != nil {
 		log.Printf("inbox: queue push for %s: %v", r.ID, err)
 	}
+}
+
+// queuePush stores a notification that is due later; db is the database or a
+// transaction.
+func queuePush(ctx context.Context, db interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}, r *Request, reason, group string, due time.Time) error {
+	_, err := db.ExecContext(ctx, `INSERT INTO inbox_pushes(request_id, agent_id, group_key, reason, urgency, due_at) VALUES (?,?,?,?,?,?)`,
+		r.ID, r.AgentID, group, reason, r.Urgency, due.UnixMilli())
+	return err
 }
 
 // enqueueArrival queues the push for a newly stored request.
