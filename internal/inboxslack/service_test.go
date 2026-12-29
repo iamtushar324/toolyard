@@ -188,6 +188,12 @@ func (e *testEnv) pressIn(team, slackID string, action, view map[string]any) {
 	if err != nil {
 		e.t.Fatal(err)
 	}
+	e.pressOn(c, team, slackID, action, view)
+}
+
+// pressOn is a press that arrives on the connection opened for c.
+func (e *testEnv) pressOn(c *config, team, slackID string, action, view map[string]any) {
+	e.t.Helper()
 	channel := "D-" + slackID
 	in := map[string]any{"type": "block_actions", "team": map[string]any{"id": team}, "user": map[string]any{"id": slackID, "team_id": team},
 		"trigger_id": "tr1", "container": map[string]any{"message_ts": e.slack.lastTS(channel), "channel_id": channel}, "actions": []any{action}}
@@ -765,8 +771,22 @@ func TestSlackTroubleLosesNothing(t *testing.T) {
 
 func TestTheChannelCanBeTurnedOff(t *testing.T) {
 	e := ready(t)
+	asked := e.send(e.adaAgent, question(inbox.UrgencyNow))
+	e.svc.Sync(e.ctx)
+	open, err := e.svc.config()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := e.svc.SetEnabled(e.ctx, false); err != nil {
 		t.Fatal(err)
+	}
+	// The connection is still open for a moment. A press on it decides nothing.
+	e.pressOn(open, "T1", "U1", map[string]any{"action_id": actOption + ":0", "value": asked.ID}, nil)
+	if r := e.get(asked.ID); !r.IsOpen() {
+		t.Fatalf("a press decided while the channel is off: %s", r.Status)
+	}
+	if got := words(e.slack.window(t)); !strings.Contains(got, "turned Slack off") {
+		t.Fatalf("the person was told: %s", got)
 	}
 	e.send(e.adaAgent, question(inbox.UrgencyNow))
 	posts := e.slack.count("chat.postMessage")

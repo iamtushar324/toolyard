@@ -229,6 +229,9 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 	replace := func(text string) error {
 		return c.updateMessage(ctx, in.Container.ChannelID, in.Container.MessageTS, message{Text: "Connect to toolyard", Blocks: []block{section(text)}})
 	}
+	if _, err := s.config(); err != nil {
+		return err
+	}
 	if a.ActionID == actLinkNo {
 		if err := s.refuseLink(ctx, in.teamID(), in.User.ID, a.Value); err != nil {
 			return err
@@ -391,6 +394,8 @@ func closedText(r *inbox.Request) string {
 // explain says in plain words why something was not done.
 func explain(err error) string {
 	switch {
+	case errors.Is(err, errOff):
+		return "An admin turned Slack off in toolyard. Decide this on the Toolyard page."
 	case errors.Is(err, errNotConnected):
 		return "This Slack account is not connected to toolyard. Open your toolyard settings and connect it."
 	case errors.Is(err, inbox.ErrPasskeyRequired):

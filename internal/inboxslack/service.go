@@ -486,8 +486,12 @@ var (
 )
 
 // person finds who a Slack account decides for: an active link, and a person
-// who may still sign in.
+// who may still sign in. Nobody while the channel is off: the connection to
+// Slack closes a few seconds after an admin turns it off.
 func (s *Service) person(ctx context.Context, teamID, slackUserID string) (*person, error) {
+	if _, err := s.config(); err != nil {
+		return nil, err
+	}
 	l, err := s.linkBy(ctx, teamID, slackUserID)
 	if err != nil {
 		return nil, err
