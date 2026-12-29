@@ -287,7 +287,7 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 		s.log.Warn("queue the open items", "err", err)
 	}
 	s.Nudge()
-	text := "✅ *Connected to toolyard as " + esc(flat(u.Label())) + "*.\nYour Inbox items come here now. The Home tab of this app lists everything that is open."
+	text := "✅ *Connected to toolyard as " + esc(flat(u.Label())) + "*.\nYour Inbox items come here now. The Home tab of this app lists what is open."
 	switch {
 	case n > catchUp:
 		text += fmt.Sprintf("\n%d items wait for you. The newest %d follow.", n, catchUp)

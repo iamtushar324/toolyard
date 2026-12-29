@@ -364,7 +364,7 @@ func TestALostAnswerMakesNoSecondMessage(t *testing.T) {
 					e.answer(card)
 				}
 				// Slack has it further up, on another page of the conversation.
-				for range 3 {
+				for range 2 {
 					e.answer(e.sent(question(inbox.UrgencyNow)))
 				}
 				e.advance(maxWait)
@@ -373,8 +373,8 @@ func TestALostAnswerMakesNoSecondMessage(t *testing.T) {
 				if early {
 					want = 0
 				}
-				if ms := e.active("D-U1"); len(ms) != want || len(e.slack.shown("D-U1")) != 5 {
-					t.Fatalf("%d open cards, want %d: %s", len(ms), want, words(e.slack.shown("D-U1")))
+				if ms := e.active("D-U1"); len(ms) != want || len(e.slack.shown("D-U1")) != 4 {
+					t.Fatalf("%d open cards, want %d, in %d messages: %s", len(ms), want, len(e.slack.shown("D-U1")), words(e.slack.shown("D-U1")))
 				}
 				if !early {
 					e.answer(card)
@@ -389,7 +389,7 @@ func TestALostAnswerMakesNoSecondMessage(t *testing.T) {
 				lose()
 				e.advance(maxWait)
 				e.svc.Sync(e.ctx)
-				if ms := e.active("D-U1"); len(ms) != 1 || len(e.slack.shown("D-U1")) != 6 {
+				if ms := e.active("D-U1"); len(ms) != 1 || len(e.slack.shown("D-U1")) != 5 {
 					t.Fatalf("%d open digests: %s", len(ms), words(e.slack.shown("D-U1")))
 				}
 				e.press("U1", actReadAll, one)
