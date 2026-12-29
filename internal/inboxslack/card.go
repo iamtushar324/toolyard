@@ -19,7 +19,6 @@ const (
 	actReview    = "ty_review"     // open the window with the calls and questions
 	actOption    = "ty_opt"        // ty_opt:<n>: answer a question with one press
 	actDeny      = "ty_deny"       // open the small window of a deny
-	actReturn    = "ty_return"     // open the small window of "send back"
 	actMore      = "ty_more"       // the "remind me" menu
 	actRead      = "ty_read"       // mark an update as read
 	actReadAll   = "ty_read_all"   // mark every update of a digest as read
@@ -245,9 +244,6 @@ func cardActions(it item) []block {
 		}
 		if r.Kind == inbox.KindAccess {
 			els = append(els, button(actDeny, "Deny", r.ID, "danger"))
-			if canReturn(r) {
-				els = append(els, button(actReturn, "Send back", r.ID, ""))
-			}
 		} else {
 			els = append(els, button(actDeny, "Dismiss", r.ID, ""))
 		}
@@ -270,10 +266,6 @@ func reviewLabel(r *inbox.Request) string {
 	}
 	return "Answer"
 }
-
-// canReturn reports whether a request can go back for a new plan. A call of
-// the old approvals has only yes and no.
-func canReturn(r *inbox.Request) bool { return r.ExecutionMode != "legacy" }
 
 // takesWords reports whether a request with one question also takes an answer
 // in the person's own words.

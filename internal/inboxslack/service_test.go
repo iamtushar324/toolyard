@@ -559,7 +559,7 @@ func TestNobodyDecidesForSomebodyElse(t *testing.T) {
 	if n := len(e.slack.shown("D-U2")); n != 1 {
 		t.Fatalf("bob has %d messages, want the Connect message only", n)
 	}
-	for _, a := range []string{actReview, actDeny, actReturn, actOption + ":0", actRead} {
+	for _, a := range []string{actReview, actDeny, actOption + ":0", actRead} {
 		e.press("U2", a, r.ID)
 		if got := words(e.slack.window(t)); !strings.Contains(got, "not in your Inbox") || strings.Contains(got, "billing") {
 			t.Fatalf("%s: %s", a, got)
@@ -706,16 +706,16 @@ func TestHighRiskNeedsThePasskeyUnlessThePersonSaysSo(t *testing.T) {
 	}
 }
 
-func TestDenyAndSendBackWithANote(t *testing.T) {
+func TestDenyWithANote(t *testing.T) {
 	e := ready(t)
-	for _, c := range []struct{ action, status string }{{actDeny, inbox.StatusDenied}, {actReturn, inbox.StatusReturned}} {
-		r := e.send(e.adaAgent, access(inbox.UrgencyNow))
-		e.press("U1", c.action, r.ID)
+	for _, sub := range []*inbox.Submission{access(inbox.UrgencyNow), question(inbox.UrgencyNow)} {
+		r := e.send(e.adaAgent, sub)
+		e.press("U1", actDeny, r.ID)
 		if ans := e.submit("U1", e.slack.window(t), map[string]any{"note": write("Use staging first.")}); ans["response_action"] != "clear" {
-			t.Fatalf("%s: %v", c.action, ans)
+			t.Fatalf("%s: %v", r.Kind, ans)
 		}
-		if r = e.get(r.ID); r.Status != c.status || r.OwnerNote != "Use staging first." {
-			t.Fatalf("%s: %s %q", c.action, r.Status, r.OwnerNote)
+		if r = e.get(r.ID); r.Status != inbox.StatusDenied || r.OwnerNote != "Use staging first." {
+			t.Fatalf("%s: %s %q", r.Kind, r.Status, r.OwnerNote)
 		}
 	}
 }
@@ -796,20 +796,6 @@ func TestOldApprovalsGetACard(t *testing.T) {
 	ms := e.slack.shown("D-U1")
 	if len(ms) != 2 || !strings.Contains(words(ms[1]), "fixture.write") {
 		t.Fatalf("%d messages: %s", len(ms), words(ms))
-	}
-	// An old approval has yes and no only.
-	if elements(ms[1])[actDeny] == nil || elements(ms[1])[actReturn] != nil {
-		t.Fatalf("buttons: %v", elements(ms[1]))
-	}
-	e.press("U1", actReturn, "ap_1")
-	if !e.get("ap_1").IsOpen() || !strings.Contains(words(e.slack.window(t)), "cannot be sent back") {
-		t.Fatalf("send back: %s", words(e.slack.window(t)))
-	}
-	e.press("U1", actDeny, "ap_1")
-	forged := e.slack.window(t)
-	forged["private_metadata"] = strings.Replace(forged["private_metadata"].(string), `"deny"`, `"return"`, 1)
-	if ans := e.submit("U1", forged, nil); ans["response_action"] != "update" || !e.get("ap_1").IsOpen() {
-		t.Fatalf("send back: %v", ans)
 	}
 	e.press("U1", actReview, "ap_1")
 	if got := words(e.slack.window(t)); !strings.Contains(got, "Toolyard runs an accepted call right after you submit") {

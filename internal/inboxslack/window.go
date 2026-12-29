@@ -17,7 +17,7 @@ import (
 // Callback ids of the app's windows.
 const (
 	viewReview = "ty_review" // decide the calls, answer the questions
-	viewNote   = "ty_note"   // deny or send back, with an optional note
+	viewNote   = "ty_note"   // deny or dismiss, with an optional note
 )
 
 // Block ids of the fields that are not per question or call.
@@ -43,8 +43,6 @@ type meta struct {
 	Submission string `json:"s"`
 	// Seen is the fingerprint of the calls and their warnings on the screen.
 	Seen string `json:"f,omitempty"`
-	// Action is deny or return in the small window.
-	Action string `json:"a,omitempty"`
 	// All is the choice of "Accept all" or "Reject all"; Gen counts these,
 	// because Slack keeps a field's old choice until its id changes.
 	All string `json:"b,omitempty"`
@@ -92,19 +90,16 @@ func notice(title, text, url string) view {
 	return modal(title, "", meta{}, "", bs)
 }
 
-// noteWindow asks for an optional note before a deny or a send back.
+// noteWindow asks for an optional note before a request is denied or
+// dismissed.
 func noteWindow(it item, m meta) view {
-	title, submit, hint := "Deny the request", "Deny", "The agent reads this before it tries again."
-	switch {
-	case m.Action == "return":
-		title, submit = "Send back", "Send back"
-		hint = "Say what the plan must change. The agent plans again and asks again."
-	case it.R.Kind != inbox.KindAccess:
+	title, submit := "Deny the request", "Deny"
+	if it.R.Kind != inbox.KindAccess {
 		title, submit = "Dismiss", "Dismiss"
 	}
 	return modal(title, viewNote, m, submit, []block{
 		section("*" + esc(flat(it.R.Title)) + "*"),
-		input(fieldNote, "Note for the agent (optional)", hint, true, textInput(true, maxInputText, "")),
+		input(fieldNote, "Note for the agent (optional)", "The agent reads this before it tries again.", true, textInput(true, maxInputText, "")),
 	})
 }
 

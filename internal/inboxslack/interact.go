@@ -156,15 +156,8 @@ func (s *Service) press(ctx context.Context, c *config, in *interaction, a press
 	switch name {
 	case actReview:
 		return s.openReview(ctx, c, in, it)
-	case actDeny, actReturn:
-		if name == actReturn && !canReturn(r) {
-			return say("Not done", "The old approvals cannot be sent back. Accept or deny this call.", it.URL)
-		}
-		m := newMeta(r)
-		if m.Action = "deny"; name == actReturn {
-			m.Action = "return"
-		}
-		return c.openView(ctx, in.TriggerID, noteWindow(it, m))
+	case actDeny:
+		return c.openView(ctx, in.TriggerID, noteWindow(it, newMeta(r)))
 	}
 	var d inbox.Decision
 	switch name {
@@ -403,10 +396,7 @@ func (s *Service) submit(ctx context.Context, in *interaction) map[string]any {
 	var d inbox.Decision
 	switch in.View.CallbackID {
 	case viewNote:
-		if m.Action == "return" && !canReturn(r) {
-			return stop(inbox.ErrBadDecision)
-		}
-		d = inbox.Decision{Action: m.Action, Note: in.View.State.Values.text(fieldNote), RequestRevision: m.Revision, SubmissionID: m.Submission}
+		d = inbox.Decision{Action: "deny", Note: in.View.State.Values.text(fieldNote), RequestRevision: m.Revision, SubmissionID: m.Submission}
 	case viewReview:
 		if r.IsOpen() && seen(r) != m.Seen {
 			return s.readAgain(it, m)

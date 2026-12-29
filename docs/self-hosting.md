@@ -984,7 +984,7 @@ end of a snooze.
 | A yes/no question, or one choice of up to four short options | One press on the message, or an answer in words where the question allows it |
 | Every other question | A window with a field for each question |
 | Calls that need permission | A window with every call, its exact values, its warnings, and **Accept** or **Reject** for each |
-| Deny, send back, dismiss, snooze, mark as read | Buttons and the ⋯ menu of the message |
+| Deny, dismiss, snooze, mark as read | Buttons and the ⋯ menu of the message |
 
 A message never accepts a call by itself: accepting always happens in the
 window, which shows the exact values. If the item changed after the window
@@ -993,8 +993,7 @@ says who runs an accepted call: the agent, or toolyard itself right after you
 submit.
 
 An item toolyard itself sends, such as a server that needs a new sign-in, is
-always read in its window first. An item from before the agent ran its own
-calls has no **Send back**, as on the dashboard.
+always read in its window first.
 
 These need the dashboard, and the message links to it: an item too large for
 a Slack window, and narrowing the values of a call before accepting it.
