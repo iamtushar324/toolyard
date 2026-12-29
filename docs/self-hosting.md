@@ -818,7 +818,9 @@ the database and serves only that copy. How sync, review and limits work:
 - **Upgrade: API changes to watch.** An Inbox decision sent with an
   operator token is now recorded with `decided_via: operator` (it was
   `dashboard`) in the item and its audit row; scripts that
-  filter on `decided_via` should accept it. `GET /v1/settings` gains the
+  filter on `decided_via` should accept it. The same goes for the
+  `/v1/approvals` routes that decide a held call (they recorded
+  `dashboard`, `dashboard_batch` or `push_token`). `GET /v1/settings` gains the
   skills keys `skills_trusted_github_owners` (default `""`) and
   `skills_change_allow_build_files` (default `false`); both need an
   operator token's owner scope to change. `GET /v1/auth/config` lists
@@ -1845,7 +1847,7 @@ probes; every other path is a 404. The main listener never serves
 | `toolyard_goroutines` | gauge | goroutines that exist now |
 | `toolyard_tool_calls_total{outcome}` | counter | `ok`, `error`, `denied`, `approval`, `refused_draining` |
 | `toolyard_inflight_executions` | gauge | tool executions running now |
-| `toolyard_audit_write_failures_total{stage}` | counter | audit records not written: `intent`, `outcome`, `approval` |
+| `toolyard_audit_write_failures_total{stage}` | counter | audit records not written: `intent`, `outcome`, `refusal` (a call that did not run), `approval`, `decision` (an Inbox decision) |
 | `toolyard_executions_outcome_unknown_total{path,cause}` | counter | executions that may have run but have no recorded result (`path` is `inbox` or `legacy`) |
 | `toolyard_goroutine_panics_total{loop}` | counter | panics recovered in background loops and goroutines; `loop="codemode-nested-call"` counts a tool that panicked during a code-mode script |
 | `toolyard_loop_last_success_timestamp_seconds{loop}` | gauge | last successful pass of each background loop |

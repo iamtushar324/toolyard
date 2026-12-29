@@ -52,3 +52,18 @@ func strconvQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+// Two ids that differ only above 2^53 stay two ids; the redactor changes
+// strings and nothing else.
+func TestRedactKeepsNumbers(t *testing.T) {
+	in := `{"a":9007199254740992,"b":9007199254740993,"c":[-1.50,1e400,true,null],"d":"ghp_` + strings.Repeat("a", 36) + `"}`
+	want := `{"a":9007199254740992,"b":9007199254740993,"c":[-1.50,1e400,true,null],"d":"` + redactionPlaceholder + `"}`
+	if got := string(RedactJSONBytes(json.RawMessage(in))); got != want {
+		t.Errorf("redacted = %s", got)
+	}
+	for _, bad := range []string{`{"a":1} {"b":2}`, `{"a":`, "plain words"} {
+		if got := string(RedactJSONBytes(json.RawMessage(bad))); got != bad {
+			t.Errorf("%q became %q", bad, got)
+		}
+	}
+}

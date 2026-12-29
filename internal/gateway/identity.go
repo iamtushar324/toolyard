@@ -61,15 +61,9 @@ func GuestSafe(t mcp.Tool) bool {
 // refuseGuestNotOpen is the outcome of a guest's call to a tool of an
 // identity-forwarding upstream that is not marked guest-safe: the upstream
 // is never contacted, and the audit row and the metric say why.
-func (g *Gateway) refuseGuestNotOpen(ctx context.Context, entry toolEntry, agentID, reason, approvalID string, ev *metrics.Event) *mcp.CallToolResult {
-	_ = g.audit.Write(ctx, audit.Event{
-		EventType:     audit.EventCallFailed,
-		AgentID:       agentID,
-		UpstreamName:  entry.upstream,
-		ToolName:      entry.tool.Name,
-		Decision:      "refused",
-		Reason:        reason,
-		ApprovalID:    approvalID,
+func (g *Gateway) refuseGuestNotOpen(ctx context.Context, entry toolEntry, args map[string]any, agentID, reason, approvalID string, ev *metrics.Event) *mcp.CallToolResult {
+	g.auditRefusedCall(ctx, entry, args, audit.Event{
+		EventType: audit.EventCallFailed, AgentID: agentID, Decision: "refused", Reason: reason, ApprovalID: approvalID,
 		ResultSummary: "identity: tool not open to guests",
 	})
 	ev.Outcome = metrics.OutcomeError

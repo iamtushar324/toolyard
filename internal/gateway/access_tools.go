@@ -260,6 +260,18 @@ func ownRule(engine *policy.Engine, tool string) string {
 	return AccessAsk
 }
 
+// liftsDeny reports a change that takes away, or loosens, the deny stored for
+// the (scope, target) that t stands for: the tool itself, or its server.
+func liftsDeny(cur, next *policy.Engine, scope string, t policyTarget) bool {
+	target := t.name
+	if scope == policy.ScopeUpstream {
+		target = t.upstream
+	}
+	was, had := cur.Get(scope, target)
+	is, has := next.Get(scope, target)
+	return had && was.Action == AccessDeny && !(has && is.Action == AccessDeny)
+}
+
 // accessWord maps an action to the word policies.* report.
 func accessWord(a policy.Action) string {
 	switch a {
@@ -429,6 +441,8 @@ func (e *errPolicyChangeRejected) Error() string { return e.msg }
 //     the one direction, for its access and for the policy on it.
 //   - A deny on a tool, or a server, that is not in the catalog stays: its
 //     server may protect it, and toolyard cannot tell before it is back.
+//     That holds for the access and for the stored rule itself, also where
+//     another deny covers the tool today and hides that this one goes.
 func policyChangeGuard(verb, scope, want string, targets []policyTarget) (
 	guard func(before, after *policy.Engine) error, changes *[]policyDelta, before map[string]string) {
 	changes = &[]policyDelta{}
@@ -452,7 +466,7 @@ func policyChangeGuard(verb, scope, want string, targets []policyTarget) (
 				}
 				continue
 			}
-			if t.absent && b.Word == AccessDeny && a.Word != AccessDeny {
+			if t.absent && (b.Word == AccessDeny && a.Word != AccessDeny || liftsDeny(cur, next, scope, t)) {
 				return &errPolicyChangeRejected{
 					reason: "not_in_catalog",
 					msg: fmt.Sprintf("%s rejected: %s is denied and not in the catalog right now, so toolyard cannot tell whether its server protects it. "+

@@ -128,15 +128,8 @@ func draftFor(tool string, args map[string]any) map[string]any {
 // nothing reaches the owner.
 func (g *Gateway) coach(ctx context.Context, entry toolEntry, args map[string]any, agentID, reason string, ev *metrics.Event) *mcp.CallToolResult {
 	nearby := g.nearbyRestricted(ctx, agentID, entry)
-	argsJSON, _ := json.Marshal(args)
-	_ = g.audit.Write(ctx, audit.Event{
-		EventType:    EventCallCoached,
-		AgentID:      agentID,
-		UpstreamName: entry.upstream,
-		ToolName:     entry.tool.Name,
-		Decision:     "permission_required",
-		Reason:       reason,
-		Arguments:    argsJSON,
+	g.auditRefusedCall(ctx, entry, args, audit.Event{
+		EventType: EventCallCoached, AgentID: agentID, Decision: "permission_required", Reason: reason,
 	})
 	ev.Outcome = metrics.OutcomeDenied
 	ev.ErrorClass = "permission_required"
@@ -199,15 +192,8 @@ func (g *Gateway) redeemAndDispatch(ctx context.Context, entry toolEntry, args m
 			ev.Outcome = metrics.OutcomeError
 			return mcp.NewToolResultErrorFromErr("grant check failed", err), nil
 		}
-		argsJSON, _ := json.Marshal(args)
-		_ = g.audit.Write(ctx, audit.Event{
-			EventType:    audit.EventCallDenied,
-			AgentID:      agentID,
-			UpstreamName: entry.upstream,
-			ToolName:     entry.tool.Name,
-			Decision:     "grant_invalid",
-			Reason:       reason,
-			Arguments:    argsJSON,
+		g.auditRefusedCall(ctx, entry, args, audit.Event{
+			EventType: audit.EventCallDenied, AgentID: agentID, Decision: "grant_invalid", Reason: reason,
 		})
 		ev.Outcome = metrics.OutcomeDenied
 		ev.ErrorClass = "grant_invalid"
@@ -216,6 +202,7 @@ func (g *Gateway) redeemAndDispatch(ctx context.Context, entry toolEntry, args m
 	// The grant is the instrument; the owner who issued it is the decider,
 	// named by the email and name Redeem read off their decision.
 	decider := gr.Decider()
+	appr := grantApproval(gr, args)
 	allowed := audit.Event{
 		EventType:    audit.EventCallAllowed,
 		AgentID:      agentID,
@@ -228,7 +215,11 @@ func (g *Gateway) redeemAndDispatch(ctx context.Context, entry toolEntry, args m
 		ResultSummary: grantSummary(gr),
 	}
 	allowed.SetDecider(decider)
-	_ = g.audit.Write(ctx, allowed)
+	// A grant that does not open a protected tool allowed nothing: dispatch
+	// refuses the call, and writes the row that says so.
+	if notByAPerson(entry, appr) == "" {
+		_ = g.audit.Write(ctx, allowed)
+	}
 	ev.ApprovalOutcome = metrics.ApprovalApproved
 	ev.ApprovalVia = "grant"
 	ev.ApprovalDecider = decider.Legacy()
@@ -236,7 +227,7 @@ func (g *Gateway) redeemAndDispatch(ctx context.Context, entry toolEntry, args m
 	if gr.CreatedAt > 0 {
 		ev.ApprovalLatencyMs = int(time.Now().UnixMilli() - gr.CreatedAt)
 	}
-	result, dispatchErr := g.dispatch(withCallApproval(ctx, grantApproval(gr, args)), entry, args, agentID, reason, gr.ID, ev)
+	result, dispatchErr := g.dispatch(withCallApproval(ctx, appr), entry, args, agentID, reason, gr.ID, ev)
 	state, detail := inbox.ExecutionSucceeded, ""
 	if dispatchErr != nil || ev.ErrorClass == "upstream" || ev.ErrorClass == "audit_outcome_unknown" {
 		state, detail = inbox.ExecutionUnknown, "upstream transport failed after dispatch; inspect upstream state before any new permission"

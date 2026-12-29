@@ -89,8 +89,10 @@ toolyard_inflight_executions 3
 # HELP toolyard_audit_write_failures_total Audit records that could not be written, by stage.
 # TYPE toolyard_audit_write_failures_total counter
 toolyard_audit_write_failures_total{stage="approval"} 0
+toolyard_audit_write_failures_total{stage="decision"} 0
 toolyard_audit_write_failures_total{stage="intent"} 1
 toolyard_audit_write_failures_total{stage="outcome"} 0
+toolyard_audit_write_failures_total{stage="refusal"} 0
 # HELP toolyard_executions_outcome_unknown_total Executions whose outcome is unknown (they may have run), by path and cause.
 # TYPE toolyard_executions_outcome_unknown_total counter
 toolyard_executions_outcome_unknown_total{path="legacy",cause="shutdown_deadline"} 1

@@ -178,9 +178,10 @@ Consequences worth knowing:
   an explicit `ask` on a write would make it an ask by default, so both are
   rejected. Clearing a `deny` (`deny → ask`) is fine.
 - A tool that is not registered yet is judged by its name, as the engine will
-  judge it once it appears. A `deny` on it stays, though: its server may
-  protect it, and toolyard cannot tell before the server is back. The same
-  goes for a `deny` on a server with no registered tool.
+  judge it once it appears. A `deny` on it stays, though, also where another
+  `deny` covers the tool: its server may protect it, and toolyard cannot tell
+  before the server is back. The same goes for a `deny` on a server with no
+  registered tool.
 - **A tool its own server protects only gets stricter.** An agent may move it
   one way, allow → ask → deny, and never writes an `allow` for it, not even
   where another rule hides the effect. A person on the dashboard can change it
@@ -204,13 +205,21 @@ with `client_session_claimed` when it is only the caller's word):
 
 | Row | `arguments` | What else |
 |---|---|---|
-| `call.denied` | the call's arguments | the policy that denied it |
+| `call.denied` | the call's arguments | what stopped it: the policy, by its id; an access rule of the agent; or, with decision `refused`, an approval that does not open a [protected tool](call-notes.md#protected-tools) |
 | `call.coached` | the call's arguments | the call needs permission; nothing was created |
 | `inbox.decide` | `calls`: for each call of the request its `call_id`, `tool`, `params`, `verdict` (`allowed` or `rejected`), its `grant_id`, and `requested_params` when the owner narrowed it | `approval_id` is the inbox request; `decided_by_*` and `decided_via` say who and how, on every route (dashboard, passkey, batch, notification, operator token) |
-| `approval.decide` | the held call's arguments | the same `decided_by_*` fields |
+| `approval.decide` | the held call's arguments | `approval_id` is the held call; the same `decided_by_*` fields |
 | `call.allowed` | (none) | `approval_id` is the grant; the summary names the inbox request, the call in it, and how the owner decided |
 | `call.dispatch` | the arguments as sent | the dispatch id |
 | `call.failed`, decision `refused` | the arguments, when a [call note](call-notes.md) could not be made | the reason |
+
+Each decision has one row that is its record:
+
+- **An Inbox request**: `inbox.decide`, on every route.
+- **A call held by the approval bus** (`approval_mode: execute`):
+  `approval.decide`, on every route, also when the person decides it in the
+  Inbox. The Inbox then writes an `inbox.decide` row for its own copy; that
+  one names no client session.
 
 `GET /v1/audit`, the exports and the Audit page show these rows to admins.
 `audit.mine` shows an agent its own, with `include_arguments: true` (a row

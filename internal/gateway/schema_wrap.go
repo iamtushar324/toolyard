@@ -301,6 +301,13 @@ func extractReasonOpt(args map[string]any, fieldName string, optional bool) (str
 		}
 	}
 
+	return reason, intent, withoutCallFields(args, fieldName), nil
+}
+
+// withoutCallFields is a copy of args without the fields toolyard adds to a
+// tool's schema (the reason under fieldName, the grant, the session, …):
+// the arguments of the call itself.
+func withoutCallFields(args map[string]any, fieldName string) map[string]any {
 	out := make(map[string]any, len(args))
 	for k, v := range args {
 		if k == fieldName || k == IntentField || k == ApprovalIDField || k == GrantField || k == SessionField || k == callbackRefArg {
@@ -308,7 +315,7 @@ func extractReasonOpt(args map[string]any, fieldName string, optional bool) (str
 		}
 		out[k] = v
 	}
-	return reason, intent, out, nil
+	return out
 }
 
 // argsAsMap normalises CallToolRequest.Params.Arguments (which is `any`) into

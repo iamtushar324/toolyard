@@ -278,8 +278,6 @@ func (g *Gateway) startJob(ctx context.Context, plan *asyncPlan, c jobCall, ev *
 			return nil
 		}
 	}
-	jobEntry := c.entry
-	jobEntry.noCallTimeout = true
 	base := *ev
 	nothingRan := jobs.Outcome{Status: jobs.StatusCancelled, Error: "cancelled before the call was sent; nothing ran", NothingRan: true}
 	job, h, err := g.jobs.Start(jobContext(ctx), req, func(rctx context.Context, progress jobs.ProgressFunc) jobs.Outcome {
@@ -289,13 +287,15 @@ func (g *Gateway) startJob(ctx context.Context, plan *asyncPlan, c jobCall, ev *
 			return nothingRan
 		}
 		// Queued for a while: the access and policy that admitted the
-		// call must still hold when it starts.
-		if refusal := g.recheckJob(rctx, c); refusal != "" {
+		// call must still hold when it starts, for the tool as it is now.
+		jobEntry, refusal := g.recheckJob(rctx, c)
+		if refusal != "" {
 			return jobs.Outcome{Status: jobs.StatusFailed, Envelope: encodeJobResult(mcp.NewToolResultError(refusal)), IsError: true, Error: refusal, NothingRan: true}
 		}
 		if rctx.Err() != nil {
 			return nothingRan
 		}
+		jobEntry.noCallTimeout = true
 		jev := newJobEvent(base)
 		started := time.Now()
 		res, derr := run(withProgressSink(rctx, progress), jobEntry, &jev)
@@ -432,17 +432,36 @@ func (g *Gateway) auditJobStarted(ctx context.Context, c jobCall, job *jobs.Job)
 
 // recheckJob is the admission check again, when a queued job starts: the
 // caller's access, and the policy (a call the policy allowed must still be
-// allowed; a granted call must not be denied now). "" when it holds.
-func (g *Gateway) recheckJob(ctx context.Context, c jobCall) string {
+// allowed; a granted call must not be denied now). Its server may have
+// changed the tool while the job waited (a catalog refresh can add a
+// protection or a call note), so the check, and the run, take the tool as it
+// is in the catalog now: the entry returned. The refusal is "" when the
+// check holds.
+func (g *Gateway) recheckJob(ctx context.Context, c jobCall) (entry toolEntry, refusal string) {
+	g.mu.RLock()
+	entry, ok := g.tools[c.entry.tool.Name]
+	g.mu.RUnlock()
+	if !ok {
+		g.auditRefusedCall(ctx, c.entry, c.args, audit.Event{
+			EventType: audit.EventCallFailed, AgentID: c.agentID, Decision: "refused", Reason: c.reason,
+			ResultSummary: "the tool left the catalog before the job started",
+		})
+		return c.entry, c.entry.tool.Name + " left the catalog before the job started; nothing ran"
+	}
+	c.entry = entry
+	return entry, g.recheckAdmission(ctx, c)
+}
+
+// recheckAdmission is recheckJob's check of access and policy.
+func (g *Gateway) recheckAdmission(ctx context.Context, c jobCall) string {
 	if !g.allowsEntry(ctx, c.agentID, c.entry) {
 		if ctx.Err() != nil {
 			// Cancelled during the lookup, which then fails closed: not a
 			// denial. The job reports the cancel.
 			return ""
 		}
-		_ = g.audit.Write(ctx, audit.Event{
-			EventType: audit.EventCallDenied, AgentID: c.agentID, UpstreamName: c.entry.upstream, ToolName: c.entry.tool.Name,
-			Decision: "deny", Reason: accessDeniedReason,
+		g.auditRefusedCall(ctx, c.entry, c.args, audit.Event{
+			EventType: audit.EventCallDenied, AgentID: c.agentID, Decision: "deny", Reason: accessDeniedReason,
 		})
 		return "access to " + access.GroupOf(c.entry.upstream, c.entry.tool.Name) + " was removed before the job started; nothing ran"
 	}
@@ -454,6 +473,9 @@ func (g *Gateway) recheckJob(ctx context.Context, c jobCall) string {
 		g.auditRefusedCall(ctx, c.entry, c.args, denied)
 		return "denied by policy before the job started; nothing ran: " + d.Reason
 	case d.Action != policy.ActionAllow && !c.grant:
+		g.auditRefusedCall(ctx, c.entry, c.args, audit.Event{
+			EventType: EventCallCoached, AgentID: c.agentID, Decision: "permission_required", Reason: c.reason,
+		})
 		return "the call needs approval now (the policy changed while the job waited); nothing ran: ask with inbox.request"
 	}
 	return ""
@@ -483,10 +505,8 @@ func (g *Gateway) checkJobGrant(ctx context.Context, c jobCall, ev *metrics.Even
 		ev.Outcome = metrics.OutcomeError
 		return mcp.NewToolResultErrorFromErr("grant check failed; nothing ran and no job was started", err)
 	}
-	argsJSON, _ := json.Marshal(c.args)
-	_ = g.audit.Write(ctx, audit.Event{
-		EventType: audit.EventCallDenied, AgentID: c.agentID, UpstreamName: c.entry.upstream, ToolName: c.entry.tool.Name,
-		Decision: "grant_invalid", Reason: c.reason, Arguments: argsJSON,
+	g.auditRefusedCall(ctx, c.entry, c.args, audit.Event{
+		EventType: audit.EventCallDenied, AgentID: c.agentID, Decision: "grant_invalid", Reason: c.reason,
 	})
 	ev.Outcome, ev.ErrorClass = metrics.OutcomeDenied, "grant_invalid"
 	return grantInvalidResponse(c.entry, c.args, re)

@@ -331,14 +331,13 @@ func TestCallNoteKeyRoute(t *testing.T) {
 	}
 }
 
-// A person who allows a protected tool hears that it still asks; the stored
-// rule is answered as before.
-func TestPolicyRouteSaysWhenARuleDoesLess(t *testing.T) {
-	e := newActorEnv(t)
-	e.srv.policy = policy.New(e.db)
+// releaseServer gives gw the upstream "rel", with one tool of each
+// protection.
+func releaseServer(t *testing.T, gw *gateway.Gateway) {
+	t.Helper()
 	m := server.NewMCPServer("rel", "1.0.0")
 	for name, protect := range map[string]string{"remove_release": "human", "start_release": "ask", "list_releases": ""} {
-		tool := mcp.NewTool(name)
+		tool := mcp.NewTool(name, mcp.WithString("service"), mcp.WithNumber("replicas"), mcp.WithObject("notes"))
 		if protect != "" {
 			tool.Meta = mcp.NewMetaFromMap(map[string]any{gateway.ProtectMeta: protect})
 		}
@@ -348,9 +347,17 @@ func TestPolicyRouteSaysWhenARuleDoesLess(t *testing.T) {
 	}
 	up := httptest.NewServer(server.NewStreamableHTTPServer(m))
 	t.Cleanup(up.Close)
-	if err := e.gw.AddUpstream(context.Background(), gateway.UpstreamConfig{Name: "rel", Transport: "http", URL: up.URL}); err != nil {
+	if err := gw.AddUpstream(context.Background(), gateway.UpstreamConfig{Name: "rel", Transport: "http", URL: up.URL}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// A person who allows a protected tool hears that it still asks; the stored
+// rule is answered as before.
+func TestPolicyRouteSaysWhenARuleDoesLess(t *testing.T) {
+	e := newActorEnv(t)
+	e.srv.policy = policy.New(e.db)
+	releaseServer(t, e.gw)
 	for _, tc := range []struct {
 		scope, target, action string
 		notice                string
@@ -359,7 +366,7 @@ func TestPolicyRouteSaysWhenARuleDoesLess(t *testing.T) {
 		{"tool", "rel.remove_release", "deny", ""},
 		{"tool", "rel.start_release", "allow", ""},
 		{"tool", "rel.list_releases", "allow", ""},
-		{"upstream", "rel", "allow", "2 protected tool(s) of rel still ask"},
+		{"upstream", "rel", "allow", "opens none of the 2 protected tool(s) of rel"},
 		{"upstream", "rel", "deny", ""},
 	} {
 		b, _ := json.Marshal(map[string]any{"scope": tc.scope, "target": tc.target, "action": tc.action, "force": true})

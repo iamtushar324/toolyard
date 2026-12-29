@@ -1,0 +1,430 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/tusharbhardwaj/toolyard/internal/access"
+	"github.com/tusharbhardwaj/toolyard/internal/actor"
+	"github.com/tusharbhardwaj/toolyard/internal/audit"
+	"github.com/tusharbhardwaj/toolyard/internal/callnote"
+	"github.com/tusharbhardwaj/toolyard/internal/jobs"
+	"github.com/tusharbhardwaj/toolyard/internal/metrics"
+	"github.com/tusharbhardwaj/toolyard/internal/policy"
+)
+
+// rowsWith are the rows that hold text in their arguments.
+func rowsWith(rows []audit.Event, text string) []audit.Event {
+	var out []audit.Event
+	for _, r := range rows {
+		if strings.Contains(string(r.Arguments), text) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// Only a decision that a known person made in person opens a protected tool,
+// whichever way the approval reaches the call.
+func TestProtectedToolNeedsAPersonsOwnDecision(t *testing.T) {
+	as := func(via string) actor.Decider { d := ana; d.Via = via; return d }
+	deciders := []struct {
+		name string
+		d    actor.Decider
+		why  string // "" = the call runs
+	}{
+		{"dashboard", ana, ""},
+		{"dashboard batch", as(actor.ViaDashboardBatch), ""},
+		{"passkey", as(actor.ViaPasskey), ""},
+		{"notification", as(actor.ViaPushToken), ""},
+		{"operator token", as(actor.ViaOperator), "an operator token approved the call"},
+		{"learned rule", as(actor.ViaAutoRule), "a learned auto-approval rule approved the call"},
+		{"chat account", actor.Decider{Via: actor.ViaTelegram, Ref: "7", Name: "Ana"}, "(decided via telegram)"},
+		{"unknown instrument", as("carrier_pigeon"), "(decided via carrier_pigeon)"},
+		{"nobody named", actor.Decider{Via: actor.ViaPushToken}, "(decided via push_token)"},
+	}
+	for _, tool := range []string{"rel.start_release", "rel.remove_release"} {
+		for _, path := range []string{"grant", "bus"} {
+			t.Run(tool+" by "+path, func(t *testing.T) {
+				f := newNoteFixture(t)
+				if path == "bus" {
+					f.legacyBus()
+				}
+				ran := 0
+				for i, tc := range deciders {
+					service := fmt.Sprintf("web-%d", i)
+					var approvalID, answer string
+					var again func() string
+					if path == "grant" {
+						tok, gr := f.grant(t, tool, map[string]any{"service": service}, tc.d)
+						call := func() string {
+							return textOf(f.call(t, f.agent, tool, map[string]any{"service": service, GrantField: tok}))
+						}
+						approvalID, answer, again = gr.ID, call(), call
+					} else {
+						req := f.heldFor(t, tool, service)
+						f.decideAndRunAs(t, req.ID, tc.d)
+						after, err := f.bus.Get(context.Background(), req.ID)
+						if err != nil {
+							t.Fatal(err)
+						}
+						approvalID, answer = req.ID, after.ResultEnvelope
+					}
+					denied := rowsWith(f.rows(t, audit.EventCallDenied, tool), service)
+					allowed := 0
+					for _, r := range f.rows(t, audit.EventCallAllowed, tool) {
+						if r.ApprovalID == approvalID {
+							allowed++
+						}
+					}
+					if tc.why == "" {
+						ran++
+						if !strings.Contains(answer, "ran ") || len(denied) != 0 {
+							t.Errorf("%s: %s (denied rows %+v)", tc.name, answer, denied)
+						}
+						if path == "grant" && allowed != 1 {
+							t.Errorf("%s: %d allowed rows", tc.name, allowed)
+						}
+						if a := f.note(t, f.up.calls(t)[ran-1]).Approval; a == nil || a.Via != tc.d.Via || a.Decider.UserID != "u_ana" {
+							t.Errorf("%s: the note names %+v", tc.name, a)
+						}
+						continue
+					}
+					if !strings.Contains(answer, tc.why) || !strings.Contains(answer, "Nothing was sent.") {
+						t.Errorf("%s: answer %s", tc.name, answer)
+					}
+					if n := len(f.up.calls(t)); n != ran {
+						t.Fatalf("%s: the upstream got the call (%d calls, want %d)", tc.name, n, ran)
+					}
+					if len(denied) != 1 || allowed != 0 {
+						t.Fatalf("%s: denied rows %+v, %d allowed rows", tc.name, denied, allowed)
+					}
+					r := denied[0]
+					if r.Decision != "refused" || r.ApprovalID != approvalID || !strings.HasPrefix(r.ResultSummary, "protected tool: ") ||
+						!strings.Contains(r.ResultSummary, tc.why) || r.DecidedVia != actor.ViaPolicy || r.DeciderRef != policy.RuleProtected {
+						t.Errorf("%s: row %+v", tc.name, r)
+					}
+					mustNameOwnerAndSession(t, r)
+					if again != nil {
+						if s := again(); strings.Contains(s, tc.why) || len(f.up.calls(t)) != ran {
+							t.Errorf("%s: the refused grant is not used up: %s", tc.name, s)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+// A tool that is not protected runs on any approval, as before.
+func TestOrdinaryToolRunsOnAnyApproval(t *testing.T) {
+	entry := toolEntry{}
+	for _, a := range []*callnote.Approval{nil, {Via: actor.ViaAutoRule}, {Via: actor.ViaOperator, DeciderUserID: "u_ana"}} {
+		if why := notByAPerson(entry, a); why != "" {
+			t.Errorf("%+v: %s", a, why)
+		}
+	}
+}
+
+// queueBehind takes the only job slot until the function it returns is
+// called.
+func (f *noteFixture) queueBehind(t *testing.T) (release func()) {
+	t.Helper()
+	started, done := make(chan struct{}), make(chan struct{})
+	f.gw.registerEntry(toolEntry{
+		tool:     mcp.Tool{Name: "hold.get_it", InputSchema: mcp.ToolInputSchema{Type: "object", Properties: addMetaProps(map[string]any{})}},
+		upstream: "hold", originalName: "get_it", reasonField: ReasonField,
+		handle: func(ctx context.Context, _ map[string]any) (*mcp.CallToolResult, error) {
+			close(started)
+			select {
+			case <-done:
+			case <-ctx.Done():
+			}
+			return mcp.NewToolResultText("held"), nil
+		},
+	})
+	jobIDOf(t, f.call(t, f.agent, MetaJobsStart, map[string]any{"tool": "hold.get_it", "arguments": map[string]any{}}))
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first job did not start")
+	}
+	return func() { close(done) }
+}
+
+// A job that waited for a slot is checked, and run, as the tool is when the
+// job starts: a catalog refresh in between can protect the tool, ask for a
+// note, or take it away, and an admin can end the agent's access.
+func TestQueuedJobTakesTheToolAsItIsWhenItStarts(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		change   func(t *testing.T, f *noteFixture, r *fakeResolver, e toolEntry)
+		want     string // in the job's result
+		event    string // the refusal's row; "" = the call runs, with a note
+		decision string
+	}{
+		{"the tool asks for a note", func(_ *testing.T, f *noteFixture, _ *fakeResolver, e toolEntry) {
+			e.callNote = true
+			f.gw.registerEntry(e)
+		}, "ran get_plain", "", ""},
+		{"the tool is protected", func(_ *testing.T, f *noteFixture, _ *fakeResolver, e toolEntry) {
+			e.callNote, e.protect = true, policy.ProtectAsk
+			f.gw.registerEntry(e)
+		}, "needs approval now", EventCallCoached, "permission_required"},
+		{"the tool is gone", func(t *testing.T, f *noteFixture, _ *fakeResolver, _ toolEntry) {
+			if err := f.gw.RemoveUpstream("rel"); err != nil {
+				t.Fatal(err)
+			}
+		}, "left the catalog before the job started", audit.EventCallFailed, "refused"},
+		{"the agent's access ended", func(_ *testing.T, _ *noteFixture, r *fakeResolver, _ toolEntry) {
+			r.set("ag_ana", access.Scope{Groups: map[string]bool{"hold": true}})
+		}, "access to rel was removed before the job started", audit.EventCallDenied, "deny"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newNoteFixtureJobs(t, jobs.Options{MaxRunning: 1, MaxRunningPerAgent: 1})
+			r := &fakeResolver{scopes: map[string]access.Scope{"ag_ana": {Groups: map[string]bool{"rel": true, "hold": true}}}}
+			f.gw.access = r
+			release := f.queueBehind(t)
+			id := jobIDOf(t, f.call(t, f.agent, MetaJobsStart, map[string]any{"tool": "rel.get_plain", "arguments": map[string]any{"service": "queued"}}))
+			if n := len(f.up.calls(t)); n != 0 {
+				t.Fatalf("the second job did not wait: %d calls", n)
+			}
+			f.gw.mu.RLock()
+			e := f.gw.tools["rel.get_plain"]
+			f.gw.mu.RUnlock()
+			tc.change(t, f, r, e)
+			release()
+			w := structured(t, f.call(t, f.agent, MetaJobsWait, map[string]any{"job_id": id, "timeout_seconds": 30}))
+			if w["final"] != true || !strings.Contains(asJSON(w), tc.want) {
+				t.Fatalf("job = %v", w)
+			}
+			calls := f.up.calls(t)
+			if tc.event == "" {
+				if len(calls) != 1 {
+					t.Fatalf("%d calls", len(calls))
+				}
+				f.note(t, calls[0])
+				return
+			}
+			if len(calls) != 0 {
+				t.Fatalf("the refused job sent %d calls", len(calls))
+			}
+			rows := rowsWith(f.rows(t, tc.event, "rel.get_plain"), `"service":"queued"`)
+			if len(rows) != 1 || rows[0].Decision != tc.decision {
+				t.Fatalf("%s rows = %+v", tc.event, rows)
+			}
+			mustNameOwnerAndSession(t, rows[0])
+		})
+	}
+}
+
+// A call outside the caller's scope is answered like an unknown tool, and
+// its row still says what it was aimed at, on every path that refuses it.
+func TestScopeDenialsNameTheirTarget(t *testing.T) {
+	f := newNoteFixture(t)
+	r := &fakeResolver{scopes: map[string]access.Scope{}}
+	f.gw.access = r
+	deniedRow := func(t *testing.T, service, approvalID string) {
+		t.Helper()
+		rows := rowsWith(f.rows(t, audit.EventCallDenied, "rel.start_release"), `"service":"`+service+`"`)
+		if len(rows) != 1 || rows[0].Decision != "deny" || rows[0].Reason != accessDeniedReason || rows[0].ApprovalID != approvalID {
+			t.Fatalf("rows = %+v", rows)
+		}
+		for _, field := range []string{ReasonField, GrantField, "tyg_"} {
+			if strings.Contains(string(rows[0].Arguments), field) {
+				t.Errorf("the row's arguments hold %s: %s", field, rows[0].Arguments)
+			}
+		}
+		mustNameOwnerAndSession(t, rows[0])
+	}
+	args := func(service string) map[string]any {
+		return map[string]any{"service": service, "replicas": json.Number("9007199254740993"), GrantField: "tyg_none"}
+	}
+
+	t.Run("before the MCP library sees the call", func(t *testing.T) {
+		full := args("hook")
+		full[ReasonField] = testReason
+		raw, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": "rel.start_release", "arguments": full}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.gw.accessRequestHook(f.agent, nil, json.RawMessage(raw)); err == nil || !strings.Contains(err.Error(), "not found") {
+			t.Fatalf("hook = %v", err)
+		}
+		deniedRow(t, "hook", "")
+		if rows := rowsWith(f.rows(t, audit.EventCallDenied, "rel.start_release"), "9007199254740993"); len(rows) != 1 {
+			t.Errorf("the row changed the number: %+v", rows)
+		}
+	})
+	t.Run("routed", func(t *testing.T) {
+		if res := f.call(t, f.agent, "rel.start_release", args("routed")); !res.IsError {
+			t.Fatalf("the call ran: %s", textOf(res))
+		}
+		deniedRow(t, "routed", "")
+	})
+	t.Run("a held call after its approval", func(t *testing.T) {
+		f.legacyBus()
+		r.set("ag_ana", access.Scope{All: true})
+		req := f.heldFor(t, "rel.start_release", "held")
+		r.set("ag_ana", access.Scope{Denied: true})
+		f.decideAndRun(t, req.ID)
+		deniedRow(t, "held", req.ID)
+	})
+	if n := len(f.up.calls(t)); n != 0 {
+		t.Fatalf("%d calls reached the upstream", n)
+	}
+}
+
+// The row of a refused call is often the only trace of the attempt, so it is
+// written also when the caller is gone.
+func TestRefusalRowOutlivesTheRequest(t *testing.T) {
+	f := newNoteFixture(t)
+	gone, cancel := context.WithCancel(f.agent)
+	cancel()
+	entry := f.gw.tools["rel.start_release"]
+	args := map[string]any{"service": "web"}
+
+	res, err := f.gw.dispatch(gone, f.gw.tools["rel.get_report"], args, "ag_ana", testReason, "", &metrics.Event{})
+	if err != nil || !res.IsError || !strings.Contains(textOf(res), "Nothing was sent.") {
+		t.Fatalf("dispatch with a cancelled request: %v %s", err, textOf(res))
+	}
+	rows := f.rows(t, audit.EventCallFailed, "rel.get_report")
+	if len(rows) != 1 || rows[0].Decision != "refused" || !strings.HasPrefix(rows[0].ResultSummary, "call note: ") || !strings.Contains(string(rows[0].Arguments), `"web"`) {
+		t.Fatalf("note refusal rows = %+v", rows)
+	}
+
+	f.gw.coach(gone, entry, args, "ag_ana", testReason, &metrics.Event{})
+	f.gw.denyUngranted(gone, entry, args, "ag_ana", "", &metrics.Event{})
+	f.gw.refuseNotByAPerson(gone, entry, args, "ag_ana", testReason, "apr_1", "an operator token approved the call", &metrics.Event{})
+	if n := len(f.rows(t, EventCallCoached, "rel.start_release")); n != 1 {
+		t.Errorf("%d call.coached rows, want 1", n)
+	}
+	if n := len(f.rows(t, audit.EventCallDenied, "rel.start_release")); n != 2 {
+		t.Errorf("%d call.denied rows, want 2", n)
+	}
+	if n := len(f.up.calls(t)); n != 0 {
+		t.Fatalf("%d calls reached the upstream", n)
+	}
+}
+
+// The note is made when the connection is up, and made again for a retry, so
+// a slow reconnect uses up none of its minute. All notes of one call name the
+// same dispatch.
+func TestCallNoteIsMadeRightBeforeTheCall(t *testing.T) {
+	const slow = 1200 * time.Millisecond
+	f := newNoteFixture(t)
+	args := map[string]any{"service": "web"}
+	ready := func() int64 {
+		f.up.mu.Lock()
+		defer f.up.mu.Unlock()
+		return f.up.ready.Unix()
+	}
+
+	f.up.mu.Lock()
+	f.up.slowInit = slow
+	f.up.mu.Unlock()
+	if n := f.gw.SweepIdleStdioUpstreams(0); n != 1 {
+		t.Fatalf("suspended %d upstreams, want 1", n)
+	}
+	if res := f.call(t, f.agent, "rel.get_report", args); res.IsError {
+		t.Fatalf("after a slow reconnect: %s", textOf(res))
+	}
+	calls := f.up.calls(t)
+	if len(calls) != 1 {
+		t.Fatalf("%d calls", len(calls))
+	}
+	if c := f.note(t, calls[0]); c.IssuedAt < ready() {
+		t.Errorf("the note is from %d, before the connection was up (%d)", c.IssuedAt, ready())
+	}
+
+	// The server forgets the session: the call is sent again, with a new
+	// note.
+	f.up.mu.Lock()
+	f.up.lose = 1
+	f.up.mu.Unlock()
+	if res := f.call(t, f.agent, "rel.get_report", args); res.IsError {
+		t.Fatalf("after a lost session: %s", textOf(res))
+	}
+	if calls = f.up.calls(t); len(calls) != 3 {
+		t.Fatalf("%d calls, want the lost one and its retry", len(calls))
+	}
+	first, second := f.note(t, calls[1]), f.note(t, calls[2])
+	if first.ID != second.ID || second.IssuedAt < ready() || second.IssuedAt <= first.IssuedAt {
+		t.Errorf("first note %s from %d, second %s from %d, connection up at %d", first.ID, first.IssuedAt, second.ID, second.IssuedAt, ready())
+	}
+}
+
+// failingNotes makes good notes until left is used up.
+type failingNotes struct {
+	CallNoter
+	left int
+}
+
+func (n *failingNotes) Make(ctx context.Context, c callnote.Call) (string, error) {
+	if n.left == 0 {
+		return "", callnote.ErrOwnerInactive
+	}
+	n.left--
+	return n.CallNoter.Make(ctx, c)
+}
+
+// When the note cannot be made any more at the moment the call would go out,
+// nothing goes out, and the call's outcome says so.
+func TestNoNoteAtTheLastMoment(t *testing.T) {
+	f := newNoteFixture(t)
+	f.gw.callNotes = &failingNotes{CallNoter: f.notes, left: 1}
+	res := f.call(t, f.agent, "rel.get_report", map[string]any{"service": "web"})
+	if !res.IsError || !strings.Contains(textOf(res), "Nothing was sent.") || !strings.Contains(textOf(res), callnote.ErrOwnerInactive.Error()) {
+		t.Fatalf("answer = %s", textOf(res))
+	}
+	if n := len(f.up.calls(t)); n != 0 {
+		t.Fatalf("%d calls reached the upstream", n)
+	}
+	started := f.rows(t, "call.dispatch", "rel.get_report")
+	failed := f.rows(t, audit.EventCallFailed, "rel.get_report")
+	if len(started) != 1 || len(failed) != 1 || audit.DispatchIDOf(failed[0].ID) != audit.DispatchIDOf(started[0].ID) ||
+		failed[0].Decision != "refused" || !strings.Contains(failed[0].ResultSummary, callnote.ErrOwnerInactive.Error()) {
+		t.Fatalf("dispatch rows %+v, failed rows %+v", started, failed)
+	}
+	var none *noNoteError
+	if err := error(&noNoteError{cause: callnote.ErrTooLarge}); !errors.As(err, &none) || !errors.Is(err, callnote.ErrTooLarge) {
+		t.Errorf("noNoteError hides its cause")
+	}
+}
+
+// Two ids above 2^53 stay two ids in the approval, the note and the log.
+func TestLargeNumbersStayExact(t *testing.T) {
+	f := newNoteFixture(t)
+	const approved, neighbour = "9007199254740993", "9007199254740992"
+	call := func(tok, n string) *mcp.CallToolResult {
+		return f.call(t, f.agent, "rel.start_release", map[string]any{"replicas": json.Number(n), GrantField: tok})
+	}
+	tok, _ := f.grant(t, "rel.start_release", map[string]any{"replicas": json.Number(approved)}, ana)
+	if res := call(tok, neighbour); !res.IsError {
+		t.Fatalf("the approval of %s let %s run", approved, neighbour)
+	}
+	if res := call(tok, approved); res.IsError {
+		t.Fatalf("the approved call: %s", textOf(res))
+	}
+	calls := f.up.calls(t)
+	if len(calls) != 1 {
+		t.Fatalf("%d calls", len(calls))
+	}
+	if c := f.note(t, calls[0]); string(c.Args) != `{"replicas":`+approved+`}` || c.Approval == nil || !c.Approval.Exact {
+		t.Errorf("the note names %s, approval %+v", c.Args, c.Approval)
+	}
+	if rows := f.rows(t, "call.dispatch", "rel.start_release"); len(rows) != 1 || string(rows[0].Arguments) != `{"replicas":`+approved+`}` {
+		t.Errorf("dispatch rows = %+v", rows)
+	}
+	if rows := rowsWith(f.rows(t, audit.EventCallDenied, "rel.start_release"), neighbour); len(rows) != 1 {
+		t.Errorf("the refused call's row does not name %s", neighbour)
+	}
+}

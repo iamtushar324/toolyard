@@ -857,6 +857,12 @@ code { background: var(--bg); padding: 1px 4px; border-radius: 3px; font-size: 1
 .ib-pmeta { display: flex; gap: 14px; align-items: center; margin-top: 3px; }
 .ib-pmeta .ib-link { font-size: 13px; }
 .ib-nrow td { padding-top: 0; }
+.ib-values { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--border); background: var(--bg-elev-2); }
+.ib-values.whole { border-color: var(--warn); }
+.ib-valhd { margin: 0; font-size: 13.5px; font-weight: 600; }
+.ib-valn { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.ib-valt { display: block; font: 14px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ib-odd { unicode-bidi: isolate; padding: 0 2px; border-radius: 3px; background: var(--danger); color: #fff; }
 .ib-narrow { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; margin: 4px 0 8px; border-radius: 12px; background: var(--bg-elev-2); border: 1px solid var(--border); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; animation: ib-rise 0.25s ease both; }
 .ib-narrow input[type="text"], .ib-narrow input[type="number"] { font: 14px ui-monospace, SFMono-Regular, Menlo, monospace; }
 .ib-narrow .ib-check { margin: 0; }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
@@ -61,9 +62,48 @@ func callNoteMarks(t mcp.Tool) (note bool, protect policy.Protection) {
 }
 
 type (
-	callNoteKey     struct{}
-	callApprovalKey struct{}
+	callNoteKey      struct{}
+	callNoteMakerKey struct{}
+	callApprovalKey  struct{}
 )
+
+// callNoteMaker makes a new note for one dispatch: the same id, tool,
+// arguments and approval each time, and the time and the people as they are
+// when it is called.
+type callNoteMaker func(context.Context) (string, error)
+
+// withCallNoteMaker hands the upstream what makes the call's note. dispatch
+// sets it; freshCallNote uses it.
+func withCallNoteMaker(ctx context.Context, mk callNoteMaker) context.Context {
+	return context.WithValue(ctx, callNoteMakerKey{}, mk)
+}
+
+// freshCallNote is ctx with a note made now, for one attempt to send the
+// call. The upstream calls it once its connection is up, and again before a
+// retry, so a slow reconnect uses up none of the note's minute. A tool that
+// asks for no note has no maker, and ctx comes back as it is.
+func freshCallNote(ctx context.Context) (context.Context, error) {
+	mk, _ := ctx.Value(callNoteMakerKey{}).(callNoteMaker)
+	if mk == nil {
+		return ctx, nil
+	}
+	note, err := mk(ctx)
+	if err != nil {
+		return nil, &noNoteError{cause: err}
+	}
+	return withCallNote(ctx, note), nil
+}
+
+// noNoteError says that a call was not sent because no note could be made
+// right before it. Its text is safe to show and to store.
+type noNoteError struct{ cause error }
+
+func (e *noNoteError) Error() string {
+	why, _, _ := noteProblem(e.cause)
+	return "call note: " + why
+}
+
+func (e *noNoteError) Unwrap() error { return e.cause }
 
 // withCallNote carries a call's note to the upstream transport's header
 // function for that one tools/call.
@@ -141,6 +181,49 @@ func busApproval(req *approval.Request) *callnote.Approval {
 	return &callnote.Approval{RequestID: req.ID, Via: d.Via, DecidedAt: req.DecidedAt, DeciderUserID: d.UserID}
 }
 
+// personVias are the instruments of a decision that a person made in person,
+// as the approval bus knows them for a personal GitHub write.
+var personVias = map[string]bool{
+	actor.ViaDashboard: true, actor.ViaDashboardBatch: true, actor.ViaPasskey: true, actor.ViaPushToken: true,
+}
+
+// notByAPerson says why the approval behind a call to a protected tool does
+// not count, "" when it does or when the tool is not protected. Only a
+// decision that a known person made in person opens a protected tool: a
+// program with that person's operator token, a learned rule, a chat account
+// that names no toolyard user and an instrument toolyard does not know open
+// nothing.
+func notByAPerson(entry toolEntry, appr *callnote.Approval) string {
+	if entry.protect == policy.ProtectNone {
+		return ""
+	}
+	switch {
+	case appr == nil || appr.Via == "":
+		return errNoteApproval.Error()
+	case appr.Via == actor.ViaOperator:
+		return "an operator token approved the call"
+	case appr.Via == actor.ViaAutoRule:
+		return "a learned auto-approval rule approved the call"
+	case !personVias[appr.Via] || appr.DeciderUserID == "":
+		return fmt.Sprintf("toolyard cannot tell which person approved the call (decided via %s)", appr.Via)
+	}
+	return ""
+}
+
+// refuseNotByAPerson is the terminal outcome of a call to a protected tool
+// whose approval does not count (notByAPerson): nothing is sent.
+func (g *Gateway) refuseNotByAPerson(ctx context.Context, entry toolEntry, args map[string]any,
+	agentID, reason, approvalID, why string, ev *metrics.Event) *mcp.CallToolResult {
+	denied := audit.Event{EventType: audit.EventCallDenied, AgentID: agentID, Decision: "refused", Reason: reason,
+		ApprovalID: approvalID, ResultSummary: "protected tool: " + why}
+	denied.SetDecider(actor.Decider{Via: actor.ViaPolicy, Ref: policy.RuleProtected})
+	g.auditRefusedCall(ctx, entry, args, denied)
+	ev.Outcome = metrics.OutcomeDenied
+	ev.ErrorClass = "approval"
+	return mcp.NewToolResultErrorf("%s is a protected tool: only a person's own decision lets it run, and %s. Nothing was sent. "+
+		"Ask again, and let your owner decide on the dashboard, with a passkey or from their notification.", entry.tool.Name, why)
+}
+
 // noteSession is the session a call claims: the client's own session id, else
 // the toolyard agent session the call was tagged with.
 func noteSession(r actor.Raiser) *callnote.Session {
@@ -189,12 +272,11 @@ func (g *Gateway) makeCallNote(ctx context.Context, entry toolEntry, cfg *Upstre
 	})
 }
 
-// refuseWithoutNote is the terminal outcome of a call whose tool asks for a
-// note when none can be made: nothing is sent, and the audit row names the
-// call and why.
-func (g *Gateway) refuseWithoutNote(ctx context.Context, entry toolEntry, args map[string]any,
-	agentID, reason, approvalID string, cause error, ev *metrics.Event) *mcp.CallToolResult {
-	why, next := cause.Error(), "Ask a toolyard admin."
+// noteProblem says why no note could be made and what to do about it. known
+// is false for an internal error: its text names internals, so it is for the
+// log only.
+func noteProblem(cause error) (why, next string, known bool) {
+	why, next = cause.Error(), "Ask a toolyard admin."
 	switch {
 	case errors.Is(cause, callnote.ErrOff):
 		next = "A toolyard admin must fix the server's call note key."
@@ -205,14 +287,29 @@ func (g *Gateway) refuseWithoutNote(ctx context.Context, entry toolEntry, args m
 	case errors.Is(cause, callnote.ErrNoOwner), errors.Is(cause, callnote.ErrOwnerInactive), errors.Is(cause, callnote.ErrAgentDisabled),
 		errors.Is(cause, callnote.ErrDeciderInactive), errors.Is(cause, errNoteTransport), errors.Is(cause, errNoteApproval):
 	default:
-		// A database error names internals: the log has it.
-		log.Printf("call-note: tool=%s upstream=%s agent=%s refused: %v", entry.tool.Name, entry.upstream, agentID, cause)
-		why, next = "toolyard could not read who is behind the call", "Try again; if it goes on, ask a toolyard admin."
+		return "toolyard could not read who is behind the call", "Try again; if it goes on, ask a toolyard admin.", false
 	}
+	return why, next, true
+}
+
+// refuseWithoutNote is the terminal outcome of a call whose tool asks for a
+// note when none can be made: nothing is sent, and the audit row names the
+// call and why.
+func (g *Gateway) refuseWithoutNote(ctx context.Context, entry toolEntry, args map[string]any,
+	agentID, reason, approvalID string, cause error, ev *metrics.Event) *mcp.CallToolResult {
 	g.auditRefusedCall(ctx, entry, args, audit.Event{
 		EventType: audit.EventCallFailed, AgentID: agentID, Decision: "refused", Reason: reason, ApprovalID: approvalID,
-		ResultSummary: "call note: " + why,
+		ResultSummary: (&noNoteError{cause: cause}).Error(),
 	})
+	return noNoteResult(entry, agentID, cause, ev)
+}
+
+// noNoteResult is the answer to a call that was not sent for want of a note.
+func noNoteResult(entry toolEntry, agentID string, cause error, ev *metrics.Event) *mcp.CallToolResult {
+	why, next, known := noteProblem(cause)
+	if !known {
+		log.Printf("call-note: tool=%s upstream=%s agent=%s refused: %v", entry.tool.Name, entry.upstream, agentID, cause)
+	}
 	ev.Outcome = metrics.OutcomeError
 	ev.ErrorClass = "call_note"
 	return mcp.NewToolResultErrorf("%s needs a signed note of who makes the call, and toolyard could not make one: %s. Nothing was sent. %s",
@@ -221,13 +318,19 @@ func (g *Gateway) refuseWithoutNote(ctx context.Context, entry toolEntry, args m
 
 // auditRefusedCall writes e, the row of a call that did not run, with the
 // tool and the arguments of the call: a refused call has no call.dispatch
-// row that would name what it was aimed at.
+// row that would name what it was aimed at. The row is often the only trace
+// of the attempt, so a caller that went away does not stop it, and a write
+// that fails is logged and counted.
 func (g *Gateway) auditRefusedCall(ctx context.Context, entry toolEntry, args map[string]any, e audit.Event) {
 	e.UpstreamName, e.ToolName = entry.upstream, entry.tool.Name
 	if args != nil {
 		e.Arguments, _ = json.Marshal(args)
 	}
-	_ = g.audit.Write(ctx, e)
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := g.audit.Write(wctx, e); err != nil {
+		auditWriteFailed("refusal", "", entry, err)
+	}
 }
 
 // refuseProtectedInternal refuses a gateway integration's own call
@@ -241,27 +344,31 @@ func (g *Gateway) refuseProtectedInternal(ctx context.Context, entry toolEntry, 
 	return mcp.NewToolResultErrorf("%s is a protected tool: it runs only when an agent or a person calls it and the approval rules allow it", entry.tool.Name)
 }
 
-// protectedNow re-checks a protected tool just before the legacy approval bus
-// runs a call it held: a deny set after the approval still wins, and a
-// learned rule's decision (made before the tool was protected) does not
-// count. "" when the call may run.
-func (g *Gateway) protectedNow(entry toolEntry, req *approval.Request) string {
+// deniedNow is the policy that denies a protected tool at the moment the
+// legacy approval bus runs a call it held: a deny set after the approval
+// still wins. false when none does. (dispatch checks who approved it.)
+func (g *Gateway) deniedNow(entry toolEntry, req *approval.Request) (policy.Decision, bool) {
 	if entry.protect == policy.ProtectNone {
-		return ""
+		return policy.Decision{}, false
 	}
-	if d := g.decide(entry, req.AgentID, req.IntentCategory, req.Reason, req.Arguments); d.Action == policy.ActionDeny {
-		return "denied by policy before the call ran: " + d.Reason
-	}
-	if approvalDecider(req).Via == actor.ViaAutoRule {
-		return "a learned auto-approval rule allowed this call, and only a person may decide a protected tool; call it again"
-	}
-	return ""
+	d := g.decide(entry, req.AgentID, req.IntentCategory, req.Reason, req.Arguments)
+	return d, d.Action == policy.ActionDeny
+}
+
+// ToolProtection is the protection of a tool in the catalog: "ask", "human",
+// or "" for none. known is false when the catalog does not have the tool.
+func (g *Gateway) ToolProtection(name string) (protect string, known bool) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	e, ok := g.tools[name]
+	return string(e.protect), ok
 }
 
 // PolicyNotice says in plain words when a rule a person just stored does
 // less than its word: a "human" tool ignores an allow, no protected tool
 // follows a learned rule ("auto"), and a server-wide allow opens none of
-// them. "" when the rule does what it says.
+// them, whatever rules they have of their own. "" when the rule does what it
+// says.
 func (g *Gateway) PolicyNotice(scope, target, action string) string {
 	if g == nil || (action != AccessAllow && action != "auto") {
 		return ""
@@ -287,5 +394,5 @@ func (g *Gateway) PolicyNotice(scope, target, action string) string {
 	if n == 0 {
 		return ""
 	}
-	return fmt.Sprintf("%d protected tool(s) of %s still ask: a server-wide allow does not open them.", n, target)
+	return fmt.Sprintf("A server-wide allow opens none of the %d protected tool(s) of %s: the rule on each of them, or a person, still decides.", n, target)
 }

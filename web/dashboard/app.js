@@ -7743,7 +7743,7 @@ function ibToolRow(r, t, k, allow, grant, editable) {
       el('div', { class: 'ib-tyl' }, el('span', {}, '✦ Toolyard’s reading · ' + (ex.source === 'judge' ? 'judge model' : 'from its rules')),
         el('button', { class: 'ib-link', on: { click: () => { delete state.inbox.explain[key]; ibRegion('decide', ibDecideEl(r, state.inbox.detail.grants || [])); } } }, 'Hide')),
       el('p', {}, ex.shown || ex.text));
-  const params = Object.keys(t.params || {}).sort();
+  const values = ibValuesEl(r, k);
   return el('div', { class: 'ib-trow' + (on || state_ ? '' : ' off') + (red && on && editable ? ' red' : '') + (state_ && state_[0] === 'blocked' ? ' off' : '') },
     el('div', { class: 'ib-thd' },
       editable ? el('button', {
@@ -7755,6 +7755,8 @@ function ibToolRow(r, t, k, allow, grant, editable) {
           el('span', { class: 'ib-tag' + (t.required ? ' req' : '') }, t.required ? 'Required hint' : 'Optional hint'),
           Object.keys(ibNarrowed(r, k)).length || t.requested_params ? el('span', { class: 'ib-tag narrowed' }, 'Narrowed') : null,
           state_ ? el('span', { class: 'ib-tstate ' + state_[0] }, state_[1]) : null),
+        values,
+        values ? el('div', { class: 'ib-eyebrow' }, 'What the agent says') : null,
         el('p', { class: 'ib-tsum' }, t.summary),
         el('div',{class:'meta'},'Call ID: '+ibCallID(t,k)),
         el('dl',{class:'ib-facts'},...Object.entries({Target:t.target,'Expected effects':t.expected_effects,'Affected scope':t.affected_scope,'Material risks':t.material_risks,Undo:t.undo}).filter(([,v])=>v).flatMap(([label,value])=>[el('dt',{},label),el('dd',{},value)])),
@@ -7772,6 +7774,73 @@ function ibToolRow(r, t, k, allow, grant, editable) {
     exEl,
     state.inbox.openParams[key] ? (r.execution_mode==='legacy' && t.legacy_params_json ? el('pre',{class:'ib-code'},t.legacy_params_json) : ibParamsEl(r, t, k, editable && on && r.execution_mode!=='legacy')) : null,
   );
+}
+
+// ---- the values of a call, in toolyard's words, above the agent's ----
+//
+// The server sends them (call_views) for a call to a protected tool, for a
+// call to a tool it does not have now, and for a call whose parameters are all
+// pinned to one value. In the first two nothing is ever cut; in the last a
+// long value is, and says so.
+
+const ibValueKinds = { one_of: 'One of', starts_with: 'Starts with', at_least: 'At least', at_most: 'At most', any: 'Any value', later: 'Not known yet; the agent says', matches: 'Must match' };
+const IB_VALUE_CHARS = 400, IB_VALUE_LINES = 30;
+
+function ibValuesEl(r, k) {
+  const view = (r.call_views || [])[k];
+  if (!view) return null;
+  const whole = !!(view.protected || view.not_in_catalog);
+  const narrowed = r.status === 'pending' ? ibNarrowed(r, k) : {};
+  const lines = [], done = new Set();
+  for (const v of view.values || []) {
+    const cur = narrowed[v.param];
+    if (!cur) lines.push(v);
+    else if (!done.has(v.param)) { done.add(v.param); lines.push(...ibNarrowedValues(v, cur)); }
+  }
+  const shown = whole ? lines : lines.slice(0, IB_VALUE_LINES);
+  const more = lines.length - shown.length;
+  const head = view.protected ? 'Protected tool: only a person’s own decision lets this call run. These are its real values.'
+    : view.not_in_catalog ? 'Toolyard does not have this tool now, so it cannot tell whether it is protected. These are the real values of the call.'
+      : 'The exact values this approval covers.';
+  return el('div', { class: 'ib-values' + (whole ? ' whole' : '') },
+    el('p', { class: 'ib-valhd' }, head),
+    ...shown.map((v) => ibValueLine(v, whole)),
+    lines.length ? null : el('p', { class: 'meta' }, 'The call has no parameters.'),
+    more ? el('p', { class: 'ib-warn' }, '… ' + more + ' more values are not shown here. “Parameters” shows them all.') : null);
+}
+
+// ibNarrowedValues: the lines of a parameter the owner narrowed on this card.
+function ibNarrowedValues(v, c) {
+  const line = (kind, x) => ({ param: v.param, name: v.name, kind, text: JSON.stringify(x) });
+  if ('eq' in c) return [line('exact', c.eq)];
+  if ('in' in c) return c.in.map((x) => line('one_of', x));
+  if ('prefix' in c) return [line('starts_with', c.prefix)];
+  return [c.gte !== undefined ? line('at_least', c.gte) : null, c.lte !== undefined ? line('at_most', c.lte) : null].filter(Boolean);
+}
+
+function ibValueLine(v, whole) {
+  const text = v.text || '';
+  const cut = whole ? 0 : Math.max(0, text.length - IB_VALUE_CHARS);
+  const shown = cut ? text.slice(0, IB_VALUE_CHARS) : text;
+  // The text is JSON, so a control character is there as \n, \t or \u0000.
+  const odd = /[^\x20-\x7e]/.test(text), control = text.replace(/\\["\\/]/g, '').includes('\\');
+  return el('div', { class: 'ib-val' },
+    el('div', { class: 'ib-valn' }, v.name + ' ', v.kind === 'exact' ? null : el('span', { class: 'ib-lim' }, ibValueKinds[v.kind] || v.kind)),
+    text ? el('code', { class: 'ib-valt' }, ...ibMarkedText(shown)) : null,
+    cut ? el('p', { class: 'ib-warn' }, '… cut here: ' + cut + ' more characters. “Parameters” shows them all.') : null,
+    odd ? el('p', { class: 'ib-warn' }, 'Not only plain English characters: a marked one can look like another letter. Written out: ', el('code', { class: 'ib-valt' }, ibEscapedText(shown) + (cut ? ' …' : '')))
+      : control ? el('p', { class: 'ib-warn' }, 'It has a line break or another control character, written here as \\n, \\t or \\u….') : null);
+}
+
+// ibMarkedText splits text into nodes and marks every run of characters that
+// are not printable ASCII; one that cannot be seen is written as its code.
+function ibMarkedText(text) {
+  return text.split(/([^\x20-\x7e]+)/).filter(Boolean).map((part) => (/^[\x20-\x7e]/.test(part) ? part
+    : el('mark', { class: 'ib-odd', title: ibEscapedText(part) }, Array.from(part, (ch) => (/[\p{C}\p{Z}]/u.test(ch) ? ibEscapedText(ch) : ch)).join(''))));
+}
+
+function ibEscapedText(text) {
+  return text.replace(/[^\x20-\x7e]/g, (ch) => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
 }
 
 // ---- scope editor: the owner can narrow parameters, never widen them ----

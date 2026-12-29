@@ -49,6 +49,12 @@ type noteUpstream struct {
 	srv  *httptest.Server
 	mu   sync.Mutex
 	seen []noteRequest
+	// slowInit delays the answer to initialize; ready is when the last
+	// delay was over. lose is how many tools/call requests are answered as
+	// if the server had forgotten the session.
+	slowInit time.Duration
+	ready    time.Time
+	lose     int
 }
 
 const staticHeader = "X-Static"
@@ -89,7 +95,25 @@ func newNoteUpstream(t *testing.T) *noteUpstream {
 			method: msg.Method, tool: msg.Params.Name, args: msg.Params.Arguments,
 			notes: append([]string(nil), r.Header.Values(callnote.Header)...), static: r.Header.Get(staticHeader),
 		})
+		slow, lost := time.Duration(0), false
+		switch {
+		case msg.Method == "initialize":
+			slow = u.slowInit
+		case msg.Method == "tools/call" && u.lose > 0:
+			u.lose--
+			lost = true
+		}
 		u.mu.Unlock()
+		if lost {
+			http.NotFound(w, r)
+			return
+		}
+		if slow > 0 {
+			time.Sleep(slow)
+			u.mu.Lock()
+			u.ready = time.Now()
+			u.mu.Unlock()
+		}
 		inner.ServeHTTP(w, r)
 	}))
 	t.Cleanup(u.srv.Close)
@@ -157,6 +181,11 @@ var (
 
 func newNoteFixture(t *testing.T) *noteFixture {
 	t.Helper()
+	return newNoteFixtureJobs(t, jobs.Options{})
+}
+
+func newNoteFixtureJobs(t *testing.T, opts jobs.Options) *noteFixture {
+	t.Helper()
 	ctx := context.Background()
 	db := storetest.Open(t)
 	for _, q := range []string{
@@ -184,7 +213,8 @@ func newNoteFixture(t *testing.T) *noteFixture {
 	if f.bus, err = approval.New(ctx, db); err != nil {
 		t.Fatal(err)
 	}
-	jobSvc := jobs.New(db, jobs.Options{PollEvery: 20 * time.Millisecond})
+	opts.PollEvery = 20 * time.Millisecond
+	jobSvc := jobs.New(db, opts)
 	f.gw = New(Options{
 		Policy: f.pol, Approval: f.bus, Audit: f.aud, Hub: realtime.NewHub(), Memory: memory.New(db),
 		Jobs: jobSvc, CallNotes: f.notes,
@@ -491,7 +521,8 @@ func TestCallNoteNamesTheRealDecision(t *testing.T) {
 	}{
 		{"dashboard", "start_release", actor.ViaDashboard, eq, true},
 		{"passkey", "remove_release", actor.ViaPasskey, eq, true},
-		{"operator", "remove_release", actor.ViaOperator, eq, true},
+		// (An operator token opens no protected tool: protected_test.go.)
+		{"operator", "run_export", actor.ViaOperator, eq, true},
 		{"push", "start_release", actor.ViaPushToken, eq, true},
 		{"a value left open", "start_release", actor.ViaDashboard, map[string]any{"service": "web", "replicas": map[string]any{"gte": 1, "lte": 5}}, false},
 	} {
@@ -644,7 +675,12 @@ func TestNoNoteNoCall(t *testing.T) {
 // held calls tool on the legacy bus and returns the approval it waits for.
 func (f *noteFixture) held(t *testing.T, tool string) *approval.Request {
 	t.Helper()
-	s := structured(t, f.call(t, f.agent, tool, map[string]any{"service": "web"}))
+	return f.heldFor(t, tool, "web")
+}
+
+func (f *noteFixture) heldFor(t *testing.T, tool, service string) *approval.Request {
+	t.Helper()
+	s := structured(t, f.call(t, f.agent, tool, map[string]any{"service": service}))
 	id, _ := s["approval_id"].(string)
 	if s["status"] != "pending_approval" || id == "" {
 		t.Fatalf("%s: want a held call, got %v", tool, s)
@@ -659,7 +695,12 @@ func (f *noteFixture) held(t *testing.T, tool string) *approval.Request {
 // decideAndRun decides a held call as ana and runs it as the bus would.
 func (f *noteFixture) decideAndRun(t *testing.T, id string) {
 	t.Helper()
-	req, err := f.bus.DecideAs(context.Background(), id, approval.StatusAllowed, ana)
+	f.decideAndRunAs(t, id, ana)
+}
+
+func (f *noteFixture) decideAndRunAs(t *testing.T, id string, d actor.Decider) {
+	t.Helper()
+	req, err := f.bus.DecideAs(context.Background(), id, approval.StatusAllowed, d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -709,13 +750,16 @@ func TestCallNoteOnTheApprovalBus(t *testing.T) {
 	}
 }
 
-// A deny set while a call waited, and a rule's decision, stop a protected
-// tool at the moment it would run.
+// A deny set while a call waited stops a protected tool at the moment it
+// would run, and the row names the rule that did.
 func TestProtectedToolIsCheckedAgainWhenItRuns(t *testing.T) {
 	f := newNoteFixture(t)
 	f.legacyBus()
 	req := f.held(t, "rel.start_release")
-	f.setPolicy(t, "upstream", "rel", "deny")
+	rule, err := f.pol.Set(context.Background(), policy.ScopeUpstream, "rel", "deny", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	f.decideAndRun(t, req.ID)
 	if n := len(f.up.calls(t)); n != 0 {
 		t.Fatalf("the denied tool ran (%d calls)", n)
@@ -724,19 +768,12 @@ func TestProtectedToolIsCheckedAgainWhenItRuns(t *testing.T) {
 	if len(rows) != 1 || rows[0].ApprovalID != req.ID || !strings.Contains(rows[0].ResultSummary, "denied by policy before the call ran") || !strings.Contains(string(rows[0].Arguments), `"web"`) {
 		t.Fatalf("denied rows = %+v", rows)
 	}
+	if rows[0].DecidedVia != actor.ViaPolicy || rows[0].DeciderRef != rule.ID {
+		t.Errorf("denied by %q %q, want the rule %s", rows[0].DecidedVia, rows[0].DeciderRef, rule.ID)
+	}
 	after, err := f.bus.Get(context.Background(), req.ID)
 	if err != nil || !after.ResultIsError || !strings.Contains(after.ResultEnvelope, "nothing ran") {
 		t.Fatalf("approval after the refusal = %+v (%v)", after, err)
-	}
-
-	e := f.gw.tools["rel.remove_release"]
-	f.setPolicy(t, "upstream", "rel", "ask")
-	byRule := &approval.Request{ID: "apr_1", AgentID: "ag_ana", DecidedVia: actor.ViaAutoRule, DecidedBy: "rule:rule_1", AutoDecidedBy: "rule_1"}
-	if why := f.gw.protectedNow(e, byRule); !strings.Contains(why, "learned auto-approval rule") {
-		t.Errorf("a rule's decision counts for a protected tool: %q", why)
-	}
-	if why := f.gw.protectedNow(f.gw.tools["rel.run_export"], byRule); why != "" {
-		t.Errorf("a rule's decision does not count for an ordinary tool: %q", why)
 	}
 }
 
@@ -910,7 +947,13 @@ func TestAgentsOnlyTightenProtectedTools(t *testing.T) {
 			{"tool", start, "", "not_in_catalog"},
 		})
 		f.setPolicy(t, "upstream", "rel", "deny")
-		run(t, f, []step{{"upstream", "rel", "", "not_in_catalog"}})
+		run(t, f, []step{
+			{"upstream", "rel", "", "not_in_catalog"},
+			// The server's deny covers the tool too, and must not hide that
+			// the tool's own goes.
+			{"tool", start, "allow", "not_in_catalog"},
+			{"tool", start, "", "not_in_catalog"},
+		})
 	})
 }
 
@@ -940,7 +983,7 @@ func TestPolicyNotice(t *testing.T) {
 		{"tool", "rel.remove_release", "deny", ""},
 		{"tool", "rel.run_export", "auto", ""},
 		{"tool", "none.such", "allow", ""},
-		{"upstream", "rel", "allow", "3 protected tool(s) of rel still ask"},
+		{"upstream", "rel", "allow", "opens none of the 3 protected tool(s) of rel"},
 		{"upstream", "rel", "ask", ""},
 		{"upstream", "none", "allow", ""},
 	} {

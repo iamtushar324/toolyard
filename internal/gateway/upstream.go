@@ -413,7 +413,13 @@ func (u *upstream) callTool(ctx context.Context, name string, args map[string]an
 	meta, forget := upstreamProgressMeta(ctx)
 	defer forget()
 	req.Params.Meta = meta
-	res, err := c.CallTool(ctx, req)
+	// The connection is up: the call note, if the tool asks for one, is made
+	// now, and made again for the retry below.
+	noted, err := freshCallNote(ctx)
+	if err != nil {
+		return nil, err
+	}
+	res, err := c.CallTool(noted, req)
 	if err == nil {
 		return res, nil
 	}
@@ -442,7 +448,10 @@ func (u *upstream) callTool(ctx context.Context, name string, args map[string]an
 	}
 	// Same ctx as the first attempt: the forwarded identity key (if any)
 	// rides on this retry exactly as it did on the rejected request.
-	return c.CallTool(ctx, req)
+	if noted, err = freshCallNote(ctx); err != nil {
+		return nil, err
+	}
+	return c.CallTool(noted, req)
 }
 
 // liveClient returns the connected client, re-dialing first when the
