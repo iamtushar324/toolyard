@@ -13,6 +13,7 @@ import (
 	"github.com/tusharbhardwaj/toolyard/internal/identity"
 	"github.com/tusharbhardwaj/toolyard/internal/inbox"
 	"github.com/tusharbhardwaj/toolyard/internal/inboxslack"
+	"github.com/tusharbhardwaj/toolyard/internal/settings"
 )
 
 // fakeInboxSlack records what the routes ask of the Slack channel.
@@ -59,6 +60,10 @@ func TestInboxSlackRoutes(t *testing.T) {
 	}
 	slack := &fakeInboxSlack{}
 	f.srv.inboxSlack = slack
+	var err error
+	if f.srv.settings, err = settings.New(t.Context(), f.db); err != nil {
+		t.Fatal(err)
+	}
 
 	if code, out := f.owner(t, http.MethodGet, "/v1/me/slack", nil); code != http.StatusOK || out["account"] != "tester" {
 		t.Fatalf("mine: %d %v", code, out)

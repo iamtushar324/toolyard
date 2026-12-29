@@ -335,11 +335,12 @@ func (s *Service) retireOlder(ctx context.Context, c *config, m msg) error {
 	return nil
 }
 
-// refreshCards updates every card whose item changed since it was shown.
+// refreshCards updates every card whose item changed since it was shown, or
+// needs nobody any more.
 func (s *Service) refreshCards(ctx context.Context, c *config) error {
 	ms, err := s.messages(ctx, `LEFT JOIN inbox_requests r ON r.id = m.request_id
-		WHERE m.kind = ? AND m.state = ? AND m.next_at <= ? AND (r.id IS NULL OR r.updated_at <> m.synced_at) ORDER BY m.created_at, m.id LIMIT 200`,
-		kindCard, msgSent, s.now().UnixMilli())
+		WHERE m.kind = ? AND m.state = ? AND m.next_at <= ? AND (r.id IS NULL OR r.updated_at <> m.synced_at OR r.status <> ?) ORDER BY m.created_at, m.id LIMIT 200`,
+		kindCard, msgSent, s.now().UnixMilli(), inbox.StatusPending)
 	if err != nil {
 		return err
 	}

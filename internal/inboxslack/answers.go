@@ -84,7 +84,9 @@ func decisionFrom(r *inbox.Request, m meta, f fields, loc *time.Location) (d inb
 			}
 			d.Verdicts[t.CallID] = v
 		}
-		if s, err := strconv.Atoi(f.picked(fieldTTL)); err == nil && s != r.TTLSeconds {
+		// Always as picked: Slack can deliver a submission twice, and the
+		// first one can change r.TTLSeconds.
+		if s, err := strconv.Atoi(f.picked(fieldTTL)); err == nil {
 			d.TTLSeconds = s
 		}
 	default:

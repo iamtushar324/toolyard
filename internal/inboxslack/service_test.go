@@ -656,6 +656,7 @@ func TestReminderMovesTheCardDown(t *testing.T) {
 	e := ready(t)
 	r := e.send(e.adaAgent, question(inbox.UrgencyNow))
 	e.svc.Sync(e.ctx)
+	e.advance(time.Second)
 	e.pressIn("T1", "U1", map[string]any{"action_id": actMore, "selected_option": map[string]any{"value": "1h|" + r.ID}}, nil)
 	if got := e.get(r.ID).SnoozedUntil - e.svc.now().UnixMilli(); got != time.Hour.Milliseconds() {
 		t.Fatalf("snoozed for %d ms", got)
