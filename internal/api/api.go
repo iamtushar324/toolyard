@@ -145,6 +145,7 @@ type Server struct {
 	voice           *voice.Service
 	secrets         *secrets.Service
 	chatTelegram    ChatTelegram
+	inboxSlack      InboxSlack
 	events          EventsAPI
 	memWebhooks     *memwebhook.Service
 	// webhookMaxBytes caps the /v1/memory/webhooks/ingest body. Large by
@@ -231,6 +232,9 @@ type Options struct {
 	// ChatTelegram, when set, enables /v1/chat/telegram/*. nil leaves the
 	// routes returning 503 (status still reports from settings).
 	ChatTelegram ChatTelegram
+	// InboxSlack, when set, enables /v1/chat/slack/* and /v1/me/slack*
+	// (the Inbox as direct messages in Slack).
+	InboxSlack InboxSlack
 	// Events, when set, enables the Events Hub: /v1/ingest, /v1/events*,
 	// /v1/event-sources*. nil leaves them returning 503/empty.
 	Events EventsAPI
@@ -315,6 +319,7 @@ func New(ctx context.Context, opts Options) *Server {
 		voice:           opts.Voice,
 		secrets:         opts.Secrets,
 		chatTelegram:    opts.ChatTelegram,
+		inboxSlack:      opts.InboxSlack,
 		events:          opts.Events,
 		memWebhooks:     opts.MemWebhooks,
 		inbox:           opts.Inbox,
@@ -500,6 +505,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/diagnostics/crashes", s.diagnosticsCrashes)
 
 	s.chatRoutes(mux)
+	s.inboxSlackRoutes(mux)
 	s.eventsRoutes(mux)
 
 	s.oauthRoutes(mux)

@@ -21,9 +21,10 @@ operator token go through the same policy and approval queue as any other
 call; the approval card names the token.
 
 Never available to operator tokens, whatever the scope: `/reveal` routes,
-login, logout, first-user setup, changing a person's role, and transferring
-ownership (`POST /v1/users/{id}/make-owner`): those need a person signed in to
-the dashboard. Secret values are never returned by any route.
+login, logout, first-user setup, changing a person's role, transferring
+ownership (`POST /v1/users/{id}/make-owner`), and changing the Inbox's Slack
+channel or a person's Slack account (`POST /v1/chat/slack/*`,
+`POST /v1/me/slack/*`): those need a person signed in to the dashboard. Secret values are never returned by any route.
 
 ## Getting a token
 

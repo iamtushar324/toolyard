@@ -115,6 +115,8 @@ func memberAllowlist() map[string]bool {
 		"POST /v1/agents/x/rotate", "POST /v1/agents/x/disable", "POST /v1/agents/x/enable",
 		"DELETE /v1/agents/x",
 		"GET /v1/me/servers",
+		// Their own Slack account for their own Inbox.
+		"GET /v1/me/slack", "POST /v1/me/slack/connect", "POST /v1/me/slack/disconnect", "POST /v1/me/slack/test", "POST /v1/me/slack/passkey",
 		// Connected apps and per-agent scopes; the handlers act only on the
 		// member's own apps and agents.
 		"GET /v1/me/apps", "GET /v1/me/apps/config", "POST /v1/me/apps/rename", "POST /v1/me/apps/scope",

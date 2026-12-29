@@ -49,6 +49,8 @@ const (
 	loopKeyRemoval     = "identity-key-removal-retry"
 	loopTelegramPoller = "telegram-poller"
 	loopChatReconciler = "chat-reconciler"
+	loopSlackSocket    = "inbox-slack-socket"
+	loopSlackSync      = "inbox-slack-sync"
 	loopEventsPoller   = "events-poller"
 	loopEventsRetain   = "events-retention"
 	loopMemWebhookJobs = "memwebhook-jobs"

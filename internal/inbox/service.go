@@ -754,10 +754,18 @@ type Decision struct {
 	// Passkey is a WebAuthn assertion, required to allow high-risk tools
 	// once the owner has registered a passkey (see passkey.go).
 	Passkey *PasskeyAssertion `json:"passkey,omitempty"`
+	// PasskeyWaived: the person said on the dashboard, signed in, that
+	// decisions from this instrument need no passkey (the Slack channel,
+	// which cannot ask for one). Never read from a request body.
+	PasskeyWaived bool `json:"-"`
 	// By is the display label for DecidedBy (a username). Decider says
 	// who decided and how; when it is empty By stands in as the name.
 	By      string        `json:"-"`
 	Decider actor.Decider `json:"-"`
+	// Check, when set, sees the pending item inside the decision's
+	// transaction and can refuse the decision: a caller uses it to make
+	// sure that the person decides on what they saw.
+	Check func(*Request) error `json:"-"`
 }
 
 // decider is the structured actor of the decision: Decider when set, else
@@ -788,6 +796,8 @@ func deciderSuffix(d actor.Decider) string {
 		return " from a notification"
 	case actor.ViaPasskey:
 		return " with a passkey"
+	case actor.ViaSlack:
+		return " in Slack"
 	}
 	return ""
 }
@@ -842,7 +852,7 @@ func (s *Service) Decide(ctx context.Context, id string, d Decision) (*Request, 
 	// the credential's sign count) and is re-checked inside it, in case
 	// the judge flagged a tool in between.
 	passkeyOn, verified := false, false
-	if d.Action == "approve" && s.opts.Passkeys != nil {
+	if d.Action == "approve" && s.opts.Passkeys != nil && !d.PasskeyWaived {
 		var err error
 		if gate, ok := s.opts.Passkeys.(interface {
 			CheckEnabledFor(context.Context, string) (bool, error)
@@ -905,6 +915,11 @@ func (s *Service) Decide(ctx context.Context, id string, d Decision) (*Request, 
 		}
 		if err := s.checkSystemDecider(r, d.Action, dec); err != nil {
 			return err
+		}
+		if d.Check != nil {
+			if err := d.Check(r); err != nil {
+				return err
+			}
 		}
 		if r.Kind == KindAccess && d.Action == "approve" {
 			if d.RequestRevision != r.Revision || d.SubmissionID == "" || len(d.SubmissionID) > 128 {
@@ -1048,6 +1063,11 @@ func (s *Service) Decide(ctx context.Context, id string, d Decision) (*Request, 
 				return errors.New("snooze_minutes must be between 1 and 10080")
 			}
 			r.SnoozedUntil = now + int64(mins)*60000
+			// With the snooze itself: what waits to be sent ends now, and only
+			// this notification brings the item back.
+			if err := queuePush(ctx, tx, r, "snooze_end", r.ID, time.UnixMilli(r.SnoozedUntil)); err != nil {
+				return err
+			}
 			r.addActivity(now, fmt.Sprintf("Snoozed until %s", time.UnixMilli(r.SnoozedUntil).Format("Mon 15:04")))
 		default:
 			return fmt.Errorf("unknown action %q", d.Action)
@@ -1072,9 +1092,6 @@ func (s *Service) Decide(ctx context.Context, id string, d Decision) (*Request, 
 		s.opts.LegacyDecided(ctx, id)
 	}
 	s.wake(id)
-	if d.Action == "snooze" {
-		s.enqueuePush(ctx, out, "snooze_end", out.ID, time.UnixMilli(out.SnoozedUntil))
-	}
 	// A system item's handler acts on the committed decision (system.go).
 	out = s.afterSystemDecision(ctx, out)
 	s.publish("inbox", s.cardView(ctx, out))

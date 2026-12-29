@@ -1002,7 +1002,7 @@ const CLIENT_KIND_LABEL = {
 const AGENT_KIND_LABEL = { dashboard: 'Dashboard', voice: 'Voice', cli: 'CLI', system: 'System', identity: 'Beknown key' };
 const DECIDED_VIA_LABEL = {
   dashboard: 'dashboard', dashboard_batch: 'batch', push_token: 'notification tap', passkey: 'passkey',
-  telegram: 'Telegram', auto_rule: 'auto-rule', policy: 'policy rule', inbox_grant: 'inbox grant',
+  telegram: 'Telegram', slack: 'Slack', auto_rule: 'auto-rule', policy: 'policy rule', inbox_grant: 'inbox grant',
   agent_cancel: 'cancelled by agent', expiry: 'expired', operator: 'operator token',
 };
 
@@ -4709,6 +4709,149 @@ async function loadChatStatus() {
   try { state.chat = await api('/v1/chat/status'); render(); } catch (_) {}
 }
 
+// ---- Slack ------------------------------------------------------------------
+//
+// The Inbox in Slack: an admin stores the two tokens of the workspace's Slack
+// app once (Settings › Notifications), then each person connects their own
+// Slack account from the Inbox. The tokens stay in memory until they are saved
+// and are never written to browser storage.
+
+const slackUI = { mine: null, loading: false, busy: false, error: '', open: false, poll: 0, bot: '', app: '', replace: false, adminBusy: false, adminError: '' };
+
+function slackReset() {
+  clearTimeout(slackUI.poll);
+  Object.assign(slackUI, { mine: null, loading: false, busy: false, error: '', open: false, poll: 0, bot: '', app: '', replace: false, adminBusy: false, adminError: '' });
+}
+
+// slackMine applies the caller's own connection. While Slack waits for the
+// person's click it is asked again every few seconds.
+function slackMine(st) {
+  slackUI.mine = st || {};
+  clearTimeout(slackUI.poll);
+  if (slackUI.mine.state === 'pending') slackUI.poll = setTimeout(loadMySlack, 4000);
+}
+async function loadMySlack() {
+  if (slackUI.loading) return;
+  slackUI.loading = true;
+  const before = slackUI.mine && slackUI.mine.state;
+  try {
+    slackMine(await api('/v1/me/slack'));
+    slackUI.error = '';
+    if (before === 'pending' && slackUI.mine.state === 'active') toast('Slack is connected.');
+  } catch (e) {
+    slackUI.mine = slackUI.mine || {};
+    slackUI.error = e.message;
+    clearTimeout(slackUI.poll);
+    // No answer yet (no state), or Slack waits for the person: ask again.
+    if ([undefined, 'pending'].includes(slackUI.mine.state) && e.status !== 401) slackUI.poll = setTimeout(loadMySlack, 15000);
+  } finally { slackUI.loading = false; }
+  if (state.route === 'settings' || (state.route === 'inbox' && !state.inbox.openId)) render();
+}
+async function mySlackAction(action, body, done) {
+  if (slackUI.busy) return;
+  slackUI.busy = true; slackUI.error = ''; render();
+  try { slackMine(await api('/v1/me/slack/' + action, { method: 'POST', body: body || {} })); if (done) toast(done); }
+  catch (e) { slackUI.error = e.message; }
+  slackUI.busy = false; render();
+}
+
+// renderMySlackPanel connects the signed-in person's own Slack account.
+function renderMySlackPanel() {
+  if (!slackUI.mine) { loadMySlack(); return el('p', { class: 'meta' }, 'Loading…'); }
+  const st = slackUI.mine, busy = slackUI.busy;
+  const act = (label, action, attrs = {}, body, done) => el('button', { ...attrs, disabled: busy, on: { click: () => mySlackAction(action, body, done) } }, label);
+  const open = st.open_url ? el('a', { class: 'btn', href: st.open_url, target: '_blank', rel: 'noopener noreferrer' }, 'Open Slack') : null;
+  let body;
+  if (!st.available) {
+    body = el('p', { class: 'meta' }, st.state === 'active'
+      ? 'Your Slack account is connected, but Slack is off for this workspace. Nothing is sent.'
+      : 'Slack is not set up for this workspace. An admin can do that in Settings › Notifications.');
+  } else if (st.state === 'active') {
+    body = el('div', { class: 'ib-slack-body' },
+      el('p', { class: 'meta' }, 'Connected' + (st.account ? ' as ' + st.account : '') + (st.team ? ' in ' + st.team : '') + '. Your Inbox items come to you as direct messages. You can answer them there or here.'),
+      el('div', { class: 'ib-inline' }, open, act('Send a test', 'test', {}, null, 'Test sent'),
+        act('Disconnect', 'disconnect', { class: 'danger' }, null, 'Slack is disconnected.')),
+      st.has_passkey ? el('label', { class: 'ib-check' },
+        el('input', { type: 'checkbox', checked: !!st.skip_passkey, disabled: busy, on: { change: e => mySlackAction('passkey', { skip: e.target.checked }) } }),
+        el('span', {}, 'Accept high-risk calls in Slack without my passkey. When this is off, you can reject them in Slack, and you accept them on this page.')) : null);
+  } else if (st.state === 'pending') {
+    body = el('div', { class: 'ib-slack-body' },
+      el('p', { class: 'meta' }, 'We sent a message to ' + (st.account || 'your Slack account') + (st.team ? ' in ' + st.team : '') + '. Press Connect in that message.'),
+      el('div', { class: 'ib-inline' }, open, act('Send it again', 'connect'), act('Cancel', 'disconnect')));
+  } else {
+    body = el('div', { class: 'ib-slack-body' },
+      el('p', { class: 'meta' }, 'Get your Inbox items as direct messages' + (st.team ? ' in ' + st.team : '') + ' and answer them there. We find your Slack account by your email address, then you confirm in Slack.'),
+      el('div', { class: 'ib-inline' }, act(busy ? 'Looking for your account…' : 'Connect Slack', 'connect', { class: 'primary' })));
+  }
+  return el('div', {}, body, slackUI.error ? el('div', { class: 'settings-notice error', role: 'alert' }, slackUI.error) : null);
+}
+
+// ibSlackButton opens the panel from the Inbox: the one page every member
+// has. It stays away while the workspace has no Slack app.
+function ibSlackButton() {
+  if (!slackUI.mine) { loadMySlack(); return null; }
+  if (!slackUI.mine.available) return null;
+  const label = { active: 'Slack connected', pending: 'Confirm in Slack' }[slackUI.mine.state] || 'Connect Slack';
+  return el('button', { 'aria-expanded': String(slackUI.open), on: { click: () => { slackUI.open = !slackUI.open; render(); } } }, label);
+}
+
+const SLACK_CONNECTION = {
+  connected: ['Connected', true], connecting: ['Connecting…', false], elsewhere: ['Connected on another replica', true],
+  error: ['Not connected', false], off: ['Off', false],
+};
+
+// renderSlackCard is the admin card: the workspace's Slack app.
+function renderSlackCard() {
+  if (!state.chatLoaded) { loadChatStatus(); }
+  const st = (state.chat && state.chat.slack) || {};
+  const [label, ok] = !st.configured ? ['Not configured', false] : !st.enabled ? ['Off', false] : (SLACK_CONNECTION[st.connection] || SLACK_CONNECTION.connecting);
+  const send = async (action, body, done) => {
+    if (slackUI.adminBusy) return;
+    slackUI.adminBusy = true; slackUI.adminError = ''; render();
+    try {
+      const out = await api('/v1/chat/slack/' + action, { method: 'POST', body: body || {} });
+      state.chat = Object.assign({}, state.chat, { slack: out.slack });
+      Object.assign(slackUI, { bot: '', app: '', replace: false, mine: null });
+      toast(done);
+    } catch (e) { slackUI.adminError = e.message; }
+    slackUI.adminBusy = false; render();
+  };
+  const token = (key, id, name, help, placeholder) => el('label', { class: 'settings-secret-field', for: id }, name,
+    el('input', { id, type: 'password', autocomplete: 'off', placeholder, value: slackUI[key], on: { input: e => { slackUI[key] = e.target.value; } } }),
+    el('span', { class: 'meta' }, help));
+  const form = !st.configured || slackUI.replace ? el('div', { class: 'ib-slack-body' },
+    el('ol', { class: 'ib-slack-steps' },
+      el('li', {}, st.manifest_url ? el('a', { href: st.manifest_url, target: '_blank', rel: 'noopener noreferrer' }, 'Create the Slack app') : 'Create the Slack app',
+        '. The link fills in everything. Pick your workspace and press Create.'),
+      el('li', {}, 'In that app, open Install App and install it to the workspace. Copy the Bot User OAuth Token.'),
+      el('li', {}, 'Open Basic Information › App-Level Tokens. Generate a token with the scope ', el('code', {}, 'connections:write'), ' and copy it.')),
+    token('bot', 'slack-bot-token', 'Bot token', 'Starts with xoxb-.', 'xoxb-…'),
+    token('app', 'slack-app-token', 'App token', 'Starts with xapp-.', 'xapp-…'),
+    el('div', { class: 'ib-inline' },
+      el('button', { class: 'primary', disabled: slackUI.adminBusy, on: { click: () => {
+        if (!slackUI.bot.trim() || !slackUI.app.trim()) { slackUI.adminError = 'Paste both tokens.'; render(); return; }
+        return send('configure', { bot_token: slackUI.bot.trim(), app_token: slackUI.app.trim() }, 'Slack is set up');
+      } } }, slackUI.adminBusy ? 'Checking…' : 'Save and turn on'),
+      st.configured ? el('button', { on: { click: () => { Object.assign(slackUI, { bot: '', app: '', replace: false, adminError: '' }); render(); } } }, 'Cancel') : null)) : null;
+  return el('div', { class: 'card' },
+    el('h2', {}, 'Slack ', el('span', { class: 'badge' + (ok ? ' allow' : '') }, label)),
+    el('p', { class: 'meta' }, 'Send each person their Inbox items as Slack direct messages. They can answer questions and accept or reject calls there, and each decision is recorded like one on this page. Titles, texts, tool parameters and pictures of the items go to your Slack workspace.'),
+    st.configured && !slackUI.replace ? el('div', { class: 'ib-slack-body' },
+      el('p', { class: 'meta' }, [st.team ? 'Workspace: ' + st.team : '', (st.people || 0) + (st.people === 1 ? ' connected account' : ' connected accounts'),
+        st.failed ? st.failed + ' messages refused in the last day' : ''].filter(Boolean).join(' · ')),
+      el('div', { class: 'ib-inline' },
+        st.enabled ? el('button', { disabled: slackUI.adminBusy, on: { click: () => send('disable', null, 'Slack is off') } }, 'Turn off')
+          : el('button', { class: 'primary', disabled: slackUI.adminBusy, on: { click: () => send('enable', null, 'Slack is on') } }, 'Turn on'),
+        el('button', { on: { click: () => { slackUI.replace = true; render(); } } }, 'Replace tokens'),
+        el('button', { class: 'danger', disabled: slackUI.adminBusy, on: { click: () => {
+          if (confirm('Remove the Slack app from toolyard? The tokens and every connected account are deleted.')) return send('remove', null, 'Slack is removed');
+        } } }, 'Remove'))) : null,
+    form,
+    st.error || slackUI.adminError ? el('div', { class: 'settings-notice error', role: 'alert' }, slackUI.adminError || st.error) : null,
+    st.enabled ? el('div', { class: 'ib-set' }, el('h4', {}, 'Your Slack account'), renderMySlackPanel()) : null,
+  );
+}
+
 // renderOperatorTokensCard lists the CLI operator tokens (toolyard admin /
 // toolyard api) and lets the owner revoke them. New tokens are minted with
 // `toolyard operator-token create` on the host or POST /v1/operator-tokens.
@@ -6172,7 +6315,7 @@ function ibAccessDraft(r) {
 function ibSaveAccessDraft(r,d) { d.at=Date.now(); try { sessionStorage.setItem(ibAccessDraftKey(r),JSON.stringify(d)); } catch {} }
 function ibSelectCalls(r, allow) { const d=ibAccessDraft(r); r.tools.forEach((t,k)=>{d.allow[ibCallID(t,k)]=!!allow[k];}); state.inbox.allow[r.id]=allow.slice(); ibSaveAccessDraft(r,d); }
 function ibDropAccessDraft(r) { const key=ibAccessDraftKey(r);ibAccessDrafts.delete(key);try{sessionStorage.removeItem(key);}catch{} delete state.inbox.allow[r.id];delete state.inbox.notes?.[r.id]; }
-function ibClearDrafts() { settingsClearDrafts(); ibDrafts.clear();ibAccessDrafts.clear();ibAnswerDrafts.clear(); state.inbox.notes={};state.inbox.allow={};state.inbox.narrow={};state.inbox.ttl={}; try {Object.keys(sessionStorage).filter(k=>k.startsWith('toolyard.answer.')||k.startsWith('toolyard.decision.')).forEach(k=>sessionStorage.removeItem(k));}catch{} }
+function ibClearDrafts() { settingsClearDrafts(); slackReset(); ibDrafts.clear();ibAccessDrafts.clear();ibAnswerDrafts.clear(); state.inbox.notes={};state.inbox.allow={};state.inbox.narrow={};state.inbox.ttl={}; try {Object.keys(sessionStorage).filter(k=>k.startsWith('toolyard.answer.')||k.startsWith('toolyard.decision.')).forEach(k=>sessionStorage.removeItem(k));}catch{} }
 
 function ibAnswerForm(r) {
   if (r.status !== 'pending') return el('div', { class: 'ib-sec answer-section' }, ibResultEl(r));
@@ -6857,7 +7000,9 @@ function viewInbox() {
         el('h2', {}, 'Inbox'),
         el('div', { class: 'meta' }, state.inbox.loaded ? `${lists.needs.length} need${lists.needs.length === 1 ? 's' : ''} you` : 'Loading…'),
       ),
+      ibSlackButton(),
     ),
+    slackUI.open && slackUI.mine && slackUI.mine.available ? el('div', { class: 'card ib-slack' }, el('b', {}, 'Your Inbox in Slack'), renderMySlackPanel()) : null,
     el('div', { class: 'ib-chips' }, chip('needs', 'Needs you'), chip('snoozed', 'Snoozed'), chip('updates', 'Updates'), chip('done', 'Resolved')),
     tools,
     body,
