@@ -209,6 +209,81 @@ func TestASnoozedUpdateLeavesTheWaitingDigest(t *testing.T) {
 	}
 }
 
+// The button of a digest reads what its message lists, also when the gateway
+// stopped before it wrote down what it sent.
+func TestTheButtonOfADigestReadsWhatItLists(t *testing.T) {
+	e := ready(t)
+	one, two := e.send(e.adaAgent, update("Update 1")).ID, e.send(e.adaAgent, update("Update 2")).ID
+	e.svc.Deliver(e.ctx, inbox.Push{Reason: "digest", RequestIDs: []string{one, two}})
+	e.snooze(one, 60)
+	e.svc.Sync(e.ctx)
+	ms := e.slack.shown("D-U1")
+	if got := words(ms); len(ms) != 2 || strings.Contains(got, "Update 1") || !strings.Contains(got, "Update 2") {
+		t.Fatalf("%d messages: %s", len(ms), got)
+	}
+	ids, _ := json.Marshal([]string{one, two})
+	if _, err := e.db.Exec(`UPDATE inbox_slack_messages SET state = ?, request_ids = ? WHERE kind = ?`, msgPending, string(ids), kindDigest); err != nil {
+		t.Fatal(err)
+	}
+	e.press("U1", actReadAll, elements(ms[1])[actReadAll]["value"].(string))
+	if a, b := e.get(one), e.get(two); !a.IsOpen() || b.IsOpen() {
+		t.Fatalf("the snoozed update is %s, the other one %s", a.Status, b.Status)
+	}
+}
+
+// A snooze ends what waits to be sent, also when the channel was off until
+// the snooze was over. The end of the snooze brings the item, once.
+func TestASnoozeThatIsOverStillCounts(t *testing.T) {
+	e := ready(t)
+	u, q := e.send(e.adaAgent, update("Update 1")).ID, e.send(e.adaAgent, question(inbox.UrgencyNow)).ID
+	e.svc.Deliver(e.ctx, inbox.Push{Reason: "digest", RequestIDs: []string{u}})
+	turn := func(on bool) {
+		t.Helper()
+		if err := e.svc.SetEnabled(e.ctx, on); err != nil {
+			t.Fatal(err)
+		}
+	}
+	turn(false)
+	e.snooze(u, 60)
+	e.snooze(q, 60)
+	e.advance(time.Hour + time.Minute)
+	e.inbox.Tick(e.ctx) // the snoozes end, and nobody listens
+	turn(true)
+	for range 3 {
+		e.svc.Sync(e.ctx)
+		e.advance(2 * time.Minute)
+	}
+	if ms := e.slack.shown("D-U1"); len(ms) != 3 || strings.Count(words(ms), "Update 1") != 1 || !strings.Contains(words(ms), "Back, as you asked") {
+		t.Fatalf("%d messages: %s", len(ms), words(ms))
+	}
+}
+
+// A snooze that ends in quiet hours brings its item after them. What waited
+// before the snooze does not come earlier.
+func TestASnoozeThatEndsInQuietHours(t *testing.T) {
+	e := ready(t)
+	q := e.send(e.adaAgent, question(inbox.UrgencyNow)).ID
+	e.snooze(q, 60)
+	e.mu.Lock()
+	e.rules.QuietHours = e.at.Add(30*time.Minute).Format("15:04") + "-" + e.at.Add(2*time.Hour).Format("15:04")
+	e.mu.Unlock()
+	pass := func(d time.Duration, count int) {
+		t.Helper()
+		e.advance(d)
+		e.inbox.Tick(e.ctx)
+		e.svc.Sync(e.ctx)
+		if ms := e.slack.shown("D-U1"); len(ms) != count {
+			t.Fatalf("%d messages, want %d: %s", len(ms), count, words(ms))
+		}
+	}
+	pass(61*time.Minute, 1)
+	pass(2*time.Minute, 1)
+	pass(time.Hour, 2)
+	if got := words(e.newest("D-U1")); !strings.Contains(got, "Back, as you asked") {
+		t.Fatalf("the card: %s", got)
+	}
+}
+
 // A card that waits for its next try ends when a reminder goes out first, or
 // waits too.
 func TestOneCardAfterTroubleAndAReminder(t *testing.T) {
@@ -356,6 +431,100 @@ func TestABlockCountsInTheMiddleOfAPass(t *testing.T) {
 				t.Fatalf("%d messages, %d pictures: %s", len(ms), len(e.slack.files), bobs())
 			}
 		})
+	}
+}
+
+// It takes time to collect what a press shows. A person who is blocked in
+// that time sees nothing of it.
+func TestABlockCountsWhileAnAnswerIsPrepared(t *testing.T) {
+	e := ready(t)
+	r := e.send(e.bobAgent, access(inbox.UrgencyNow))
+	e.press("U2", actReview, r.ID)
+	old := e.slack.window(t)
+	e.warn(r.ID)
+	status := func(s string) {
+		if err := e.ids.SetStatus(e.ctx, e.bob.ID, s, "left"); err != nil {
+			t.Error(err)
+		}
+	}
+	e.svc.AgentName = func(context.Context, string) string { status(identity.StatusBlocked); return "An agent" }
+	blocked := func(what, shown string) {
+		t.Helper()
+		if u, err := e.ids.GetUserByID(e.ctx, e.bob.ID); err != nil || u.Status != identity.StatusBlocked {
+			t.Fatalf("%s: nobody was blocked: %v", what, err)
+		}
+		if strings.Contains(shown, "Ship billing v2") || strings.Contains(shown, "Deletes data") {
+			t.Fatalf("%s: %s", what, shown)
+		}
+		status(identity.StatusActive)
+	}
+	blocked("the Home tab", e.home("U2"))
+	windows := len(e.slack.windows)
+	e.press("U2", actReview, r.ID)
+	blocked("a window", words(e.slack.windows[windows:]))
+	blocked("a changed window", words(e.submit("U2", old, map[string]any{"call:0:0": pick(pickAccept), "call:0:1": pick(pickAccept)})["view"]))
+	if !e.get(r.ID).IsOpen() {
+		t.Fatal("the window decided")
+	}
+}
+
+// The items of a deleted agent belong to nobody. Their cards lose the
+// buttons, and no picture follows.
+func TestTheCardsOfADeletedAgentClose(t *testing.T) {
+	e := ready(t)
+	r := e.send(e.adaAgent, question(inbox.UrgencyNow))
+	e.patch(r.ID, func(doc map[string]any) { doc["attachments"] = images("aaaaaaaaaaaa") })
+	e.slack.failNext("files.getUploadURLExternal", "internal_error")
+	e.svc.Sync(e.ctx)
+	if elements(e.newest("D-U1"))[actReview] == nil {
+		t.Fatalf("no card: %s", words(e.newest("D-U1")))
+	}
+	if err := e.ids.DeleteAgent(e.ctx, e.ada.ID, e.adaAgent); err != nil {
+		t.Fatal(err)
+	}
+	e.slack.failNext("chat.update", "internal_error") // the picture is due while the card is still there
+	for range 2 {
+		e.advance(maxWait)
+		e.svc.Sync(e.ctx)
+	}
+	if c := e.newest("D-U1"); len(elements(c)) != 0 || !strings.Contains(words(c), "not in your Inbox") || len(e.slack.files) != 0 {
+		t.Fatalf("%d pictures: %s", len(e.slack.files), words(c))
+	}
+}
+
+// The messages of a person who disconnected cannot change any more. They take
+// no place in a pass, however many there are.
+func TestADisconnectedPersonHoldsUpNobody(t *testing.T) {
+	e := ready(t)
+	var ids []string
+	for i := range 5 { // as many as one pass sends pictures for
+		q := question(inbox.UrgencyNow)
+		q.Title = fmt.Sprintf("Question %d", i)
+		ids = append(ids, e.send(e.bobAgent, q).ID)
+	}
+	e.svc.Deliver(e.ctx, inbox.Push{Reason: "new", RequestIDs: ids})
+	ids = append(ids, e.send(e.adaAgent, question(inbox.UrgencyNow)).ID)
+	e.svc.Sync(e.ctx)
+	if n := len(e.slack.shown("D-U2")); n != 6 {
+		t.Fatalf("%d messages for bob", n)
+	}
+	e.advance(time.Second)
+	for _, id := range ids {
+		e.patch(id, func(doc map[string]any) { doc["attachments"] = images("aaaaaaaaaaaa") })
+	}
+	if err := e.svc.Disconnect(e.ctx, e.bob); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.Exec(`UPDATE inbox_slack_messages SET pictures = 1`); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-e.svc.wake:
+	default:
+	}
+	e.svc.Sync(e.ctx)
+	if len(e.slack.files) != 1 || len(e.svc.wake) != 0 {
+		t.Fatalf("%d pictures, another pass asked for: %v", len(e.slack.files), len(e.svc.wake) != 0)
 	}
 }
 

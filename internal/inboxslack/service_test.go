@@ -71,6 +71,7 @@ type testEnv struct {
 	at     time.Time
 	deaf   bool     // the Inbox's notifications get lost
 	events []string // the audit rows
+	rules  inbox.AttentionConfig
 
 	ada, bob           *identity.User // ada has a Slack account U1, bob U2
 	adaAgent, bobAgent string
@@ -78,7 +79,8 @@ type testEnv struct {
 
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
-	e := &testEnv{t: t, ctx: context.Background(), db: storetest.Open(t), slack: newFakeSlack(t), passkeys: passkeys{}, at: time.Now().UTC().Truncate(time.Second)}
+	e := &testEnv{t: t, ctx: context.Background(), db: storetest.Open(t), slack: newFakeSlack(t), passkeys: passkeys{}, at: time.Now().UTC().Truncate(time.Second),
+		rules: inbox.AttentionConfig{Location: time.UTC, DigestTimes: []string{}}}
 	e.gate = &gate{passkeys: e.passkeys}
 	now := func() time.Time { e.mu.Lock(); defer e.mu.Unlock(); return e.at }
 	var err error
@@ -99,9 +101,7 @@ func newTestEnv(t *testing.T) *testEnv {
 				e.svc.Deliver(ctx, p)
 			}
 		},
-		Attention: func() inbox.AttentionConfig {
-			return inbox.AttentionConfig{Location: time.UTC, DigestTimes: []string{}}
-		},
+		Attention: func() inbox.AttentionConfig { e.mu.Lock(); defer e.mu.Unlock(); return e.rules },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -719,6 +719,26 @@ func TestDenyWithANote(t *testing.T) {
 	}
 }
 
+// Slack can deliver a submitted window twice. The second copy shows what
+// happened, not that it failed.
+func TestAWindowThatComesTwice(t *testing.T) {
+	e := ready(t)
+	for _, c := range []struct {
+		sub             *inbox.Submission
+		action, outcome string
+	}{{question(inbox.UrgencyNow), actDeny, "Dismissed by "}, {update("Update 1"), actReview, "Read by "}} {
+		r := e.send(e.adaAgent, c.sub)
+		e.press("U1", c.action, r.ID)
+		w := e.slack.window(t)
+		if ans := e.submit("U1", w, nil); ans["response_action"] != "clear" {
+			t.Fatalf("%s: %v", r.Kind, ans)
+		}
+		if got := words(e.submit("U1", w, nil)["view"]); !strings.Contains(got, c.outcome) || strings.Contains(got, "Not done") {
+			t.Fatalf("%s, the second copy: %s", r.Kind, got)
+		}
+	}
+}
+
 func TestReminderMovesTheCardDown(t *testing.T) {
 	e := ready(t)
 	r := e.send(e.adaAgent, question(inbox.UrgencyNow))
@@ -800,6 +820,54 @@ func TestALongDigestComesInParts(t *testing.T) {
 	e.press("U1", actReadAll, elements(ms[1])[actReadAll]["value"].(string))
 	if a, b := e.get(ids[maxDigest-1]), e.get(ids[maxDigest]); a.IsOpen() || !b.IsOpen() {
 		t.Fatalf("the last one listed is %s, the next one %s", a.Status, b.Status)
+	}
+}
+
+// The Inbox itself sends the digest, at its time: the updates that asked for
+// it, and no others.
+func TestTheDigestOfTheInboxComes(t *testing.T) {
+	e := ready(t)
+	e.mu.Lock()
+	e.rules.DigestTimes = []string{e.at.Add(time.Hour).Format("15:04")}
+	e.mu.Unlock()
+	ids := make([]string, maxDigest+1)
+	for i := range ids {
+		u := update(fmt.Sprintf("Update %d.", i+1))
+		u.Urgency = inbox.UrgencyDigest
+		ids[i] = e.send(e.adaAgent, u).ID
+	}
+	other := e.send(e.adaAgent, update("Only on the page")).ID
+	pass := func(count int) []message {
+		t.Helper()
+		e.inbox.Tick(e.ctx)
+		e.svc.Sync(e.ctx)
+		ms := e.slack.shown("D-U1")
+		if len(ms) != count {
+			t.Fatalf("%d messages, want %d: %s", len(ms), count, words(ms))
+		}
+		return ms
+	}
+	pass(1)
+	e.advance(time.Hour)
+	ms := pass(3)
+	for i := range ids {
+		if n := strings.Count(words(ms), fmt.Sprintf("Update %d.", i+1)); n != 1 {
+			t.Fatalf("update %d is there %d times: %s", i+1, n, words(ms))
+		}
+	}
+	if strings.Contains(words(ms), "Only on the page") {
+		t.Fatalf("an update that did not ask for the digest is in it: %s", words(ms))
+	}
+	for _, m := range ms[1:] {
+		e.press("U1", actReadAll, elements(m)[actReadAll]["value"].(string))
+	}
+	for _, id := range ids {
+		if s := e.get(id).Status; s != inbox.StatusRead {
+			t.Fatalf("%s: %s", id, s)
+		}
+	}
+	if !e.get(other).IsOpen() {
+		t.Fatal("the button read an update that the digest does not list")
 	}
 }
 

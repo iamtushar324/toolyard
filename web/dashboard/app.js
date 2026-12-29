@@ -4741,7 +4741,9 @@ async function loadMySlack() {
   } catch (e) {
     slackUI.mine = slackUI.mine || {};
     slackUI.error = e.message;
-    if (slackUI.mine.state === 'pending' && e.status !== 401) slackUI.poll = setTimeout(loadMySlack, 15000);
+    clearTimeout(slackUI.poll);
+    // No answer yet (no state), or Slack waits for the person: ask again.
+    if ([undefined, 'pending'].includes(slackUI.mine.state) && e.status !== 401) slackUI.poll = setTimeout(loadMySlack, 15000);
   } finally { slackUI.loading = false; }
   if (state.route === 'settings' || (state.route === 'inbox' && !state.inbox.openId)) render();
 }

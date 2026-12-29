@@ -11,12 +11,14 @@ const (
 	maxHome   = 45
 )
 
-// digestForms is the message with the updates that need no decision.
-func digestForms(id string, items []item, page string) []message {
-	unread := 0
+// digestForms is the message with the updates that need no decision. Its
+// button names the updates that it reads: the unread ones in this message,
+// whatever the next version of the message lists.
+func digestForms(items []item, page string) []message {
+	var unread []string
 	for _, it := range items {
 		if it.R.IsOpen() {
-			unread++
+			unread = append(unread, it.R.ID)
 		}
 	}
 	bs := []block{header("Updates from your agents")}
@@ -31,8 +33,8 @@ func digestForms(id string, items []item, page string) []message {
 		bs = append(bs, b)
 	}
 	var els []map[string]any
-	if unread > 0 {
-		els = append(els, button(actReadAll, "Mark all as read", id, "primary"))
+	if len(unread) > 0 {
+		els = append(els, button(actReadAll, "Mark all as read", strings.Join(unread, ","), "primary"))
 	}
 	if page != "" {
 		els = append(els, linkButton("Open in Toolyard", page))

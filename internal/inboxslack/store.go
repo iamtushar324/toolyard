@@ -153,6 +153,10 @@ func (s *Service) messages(ctx context.Context, where string, args ...any) ([]ms
 	return out, rows.Err()
 }
 
+// ofConnected selects the messages of people who are connected. Nothing can
+// change the messages of the others, and they must not fill a pass.
+const ofConnected = `JOIN inbox_slack_links l ON l.user_id = m.user_id AND l.state = '` + linkActive + `' `
+
 func (s *Service) queueCard(ctx context.Context, userID, requestID, reason string) error {
 	return s.queue(ctx, userID, kindCard, requestID, "", reason)
 }
@@ -222,6 +226,12 @@ func (s *Service) owner(ctx context.Context, r *inbox.Request) (string, error) {
 	}
 	return uid.String, err
 }
+
+// ownedSQL is the rule of owner in SQL: request r belongs to the person of
+// link l.
+var ownedSQL = `(EXISTS (SELECT 1 FROM legacy_inbox_owners o WHERE o.request_id = r.id AND o.owner_user_id = l.user_id)
+	OR NOT EXISTS (SELECT 1 FROM legacy_inbox_owners o WHERE o.request_id = r.id)
+		AND (r.agent_id = '` + inbox.SystemAgentID("") + `' || l.user_id OR EXISTS (SELECT 1 FROM agents a WHERE a.id = r.agent_id AND a.owner_user = l.user_id)))`
 
 // senders are the agent IDs whose items a person may see.
 func (s *Service) senders(ctx context.Context, userID string) ([]string, error) {

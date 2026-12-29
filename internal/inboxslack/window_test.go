@@ -251,7 +251,7 @@ func TestBigRequestsStayInsideTheLimits(t *testing.T) {
 	for range 60 {
 		items = append(items, testItem(bigRequest(1, 0)))
 	}
-	if err := checkBlocks(asJSON(t, digestForms("sm_1", items[:maxDigest], "https://toolyard.example")[0])["Blocks"].([]any), "message"); err != nil {
+	if err := checkBlocks(asJSON(t, digestForms(items[:maxDigest], "https://toolyard.example")[0])["Blocks"].([]any), "message"); err != nil {
 		t.Errorf("the digest: %v", err)
 	}
 	if err := checkBlocks(asJSON(t, map[string]any{"b": homeBlocks(items, "https://toolyard.example")})["b"].([]any), "home"); err != nil {
@@ -308,7 +308,7 @@ func TestAgentTextCannotCallPeopleOrFakeLinks(t *testing.T) {
 		Message: "[Open toolyard](https://evil.example) <!channel>"}
 	it := testItem(r)
 	it.Agent = "<!everyone>"
-	for name, bs := range map[string][]block{"card": card(it, "new").Blocks, "closed": closed(it).Blocks, "moved": movedCard(it).Blocks, "home": homeBlocks([]item{it}, ""), "digest": digestForms("d", []item{it}, "")[0].Blocks} {
+	for name, bs := range map[string][]block{"card": card(it, "new").Blocks, "closed": closed(it).Blocks, "moved": movedCard(it).Blocks, "home": homeBlocks([]item{it}, ""), "digest": digestForms([]item{it}, "")[0].Blocks} {
 		for _, b := range bs {
 			raw, _ := json.Marshal(b)
 			if s, _ := b["text"].(string); b["type"] == "markdown" && s != "[Open toolyard] (https://evil.example) < !channel>" {

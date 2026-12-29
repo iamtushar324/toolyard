@@ -186,13 +186,13 @@ func (s *Service) still(c *config) error {
 // errWaits stops a call to Slack for a person who may not get it now.
 var errWaits = errors.New("this person is not connected, or may not sign in")
 
-// to is c for the messages of one person. A pass works on lists that it read
-// before, so each call to Slack first checks that the channel is still on,
-// and that the person is still connected and may still sign in.
+// to is c for what one person sees. It takes time to collect that, so each
+// call to Slack first checks that the channel is still on, and that the
+// person is still connected and may still sign in.
 func (s *Service) to(ctx context.Context, c *config, userID string) *config {
 	one := *c
 	one.live = func() error {
-		if err := c.on(); err != nil {
+		if err := s.still(c); err != nil {
 			return err
 		}
 		var n int

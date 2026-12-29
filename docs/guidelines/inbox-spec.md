@@ -432,8 +432,7 @@ Slack](../self-hosting.md#the-inbox-in-slack)). The rules:
   three are checked again on every press. A blocked person gets nothing new.
 - **Nothing is hidden to make it fit.** An item whose calls or questions
   exceed Slack's limits, or whose answers would look equal there, is decided
-  on the dashboard.
-  Evidence that does not fit is named, with a link.
+  on the dashboard. Evidence that does not fit is named, with a link.
 - **Agent text stays text.** It cannot mention people, make a link that
   hides its address, or imitate the message's own parts. A code block shows
   its content unchanged, so a diff is the real diff.

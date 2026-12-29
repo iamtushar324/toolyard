@@ -129,6 +129,7 @@ func (s *Service) press(ctx context.Context, c *config, in *interaction, a press
 	if err != nil {
 		return say("Toolyard", explain(err), "")
 	}
+	c = s.to(ctx, c, p.ID)
 	switch name {
 	case actAcceptAll, actRejectAll:
 		return s.pickAll(ctx, c, in, p, name)
@@ -178,7 +179,7 @@ func (s *Service) press(ctx context.Context, c *config, in *interaction, a press
 		return fmt.Errorf("unknown action %q", a.ActionID)
 	}
 	if _, err := s.decide(ctx, p, id, d); err != nil {
-		return say("Not done", explain(err), it.URL)
+		return c.openView(ctx, in.TriggerID, s.refusal(ctx, p, it, err))
 	}
 	return nil
 }
@@ -238,17 +239,12 @@ func (s *Service) pickAll(ctx context.Context, c *config, in *interaction, p *pe
 
 const changedWarning = "Toolyard changed a warning or a value of this request after you opened it. Read it again, then decide."
 
-func (s *Service) readAll(ctx context.Context, p *person, messageID string) error {
-	ms, err := s.messages(ctx, `WHERE m.id = ? AND m.user_id = ?`, messageID, p.ID)
-	if err != nil {
-		return err
-	}
-	for _, m := range ms {
-		for _, id := range m.RequestIDs {
-			if _, err := s.decide(ctx, p, id, inbox.Decision{Action: "read"}); err != nil && !errors.Is(err, inbox.ErrNotPending) &&
-				!errors.Is(err, errNotYours) && !errors.Is(err, inbox.ErrExpired) {
-				return err
-			}
+// readAll marks the updates as read that the button of a digest names.
+func (s *Service) readAll(ctx context.Context, p *person, ids string) error {
+	for _, id := range strings.Split(ids, ",") {
+		if _, err := s.decide(ctx, p, id, inbox.Decision{Action: "read"}); err != nil && !errors.Is(err, inbox.ErrNotPending) &&
+			!errors.Is(err, errNotYours) && !errors.Is(err, inbox.ErrExpired) {
+			return err
 		}
 	}
 	return nil
@@ -352,7 +348,11 @@ func (s *Service) submitted(ctx context.Context, c *config, in *interaction, rec
 	shown := time.Now()
 	v := late(<-result)
 	time.Sleep(time.Until(shown.Add(settle)))
-	if err := c.updateView(ctx, in.View.ID, "", v); err != nil {
+	l, err := s.linkBy(ctx, in.teamID(), in.User.ID)
+	if err == nil && l != nil {
+		err = s.to(ctx, c, l.UserID).updateView(ctx, in.View.ID, "", v)
+	}
+	if err != nil {
 		s.log.Warn("the window was not updated", "err", err)
 	}
 }
@@ -399,7 +399,7 @@ func (s *Service) submit(ctx context.Context, in *interaction) map[string]any {
 		d = inbox.Decision{Action: "deny", Note: in.View.State.Values.text(fieldNote), RequestRevision: m.Revision, SubmissionID: m.Submission}
 	case viewReview:
 		if r.IsOpen() && seen(r) != m.Seen {
-			return s.readAgain(it, m)
+			return s.readAgain(ctx, in, it, m)
 		}
 		var problems map[string]string
 		if d, problems = decisionFrom(r, m, in.View.State.Values, s.loc()); len(problems) > 0 {
@@ -422,7 +422,7 @@ func (s *Service) submit(ctx context.Context, in *interaction) map[string]any {
 		if r, err = s.request(ctx, p, m.ID); err != nil {
 			return stop(err)
 		}
-		return s.readAgain(s.item(ctx, r), m)
+		return s.readAgain(ctx, in, s.item(ctx, r), m)
 	}
 	if err == nil {
 		return map[string]any{"response_action": "clear"}
@@ -431,18 +431,22 @@ func (s *Service) submit(ctx context.Context, in *interaction) map[string]any {
 	if decided(err) {
 		action = "update"
 	}
-	return respondView(action, s.refusal(it, err))
+	return respondView(action, s.refusal(ctx, p, it, err))
 }
 
 var errChanged = errors.New("this request changed after the window opened")
 
 // readAgain shows a request again that changed after its window opened. The
 // person decides on what the new window shows.
-func (s *Service) readAgain(it item, m meta) map[string]any {
+func (s *Service) readAgain(ctx context.Context, in *interaction, it item, m meta) map[string]any {
 	m.All, m.Seen, m.Gen = "", seen(it.R), m.Gen+1
 	v, err := reviewWindow(it, m, changedWarning)
 	if err != nil {
 		v = notice("Open in Toolyard", tooLarge, it.URL)
+	}
+	// Somebody who was blocked meanwhile does not see what is new.
+	if _, err := s.person(ctx, in.teamID(), in.User.ID); err != nil {
+		v = notice("Toolyard", explain(err), "")
 	}
 	return respondView("update", v)
 }
@@ -452,7 +456,14 @@ func decided(err error) bool {
 	return errors.Is(err, inbox.ErrNotPending) || errors.Is(err, inbox.ErrExpired) || errors.Is(err, inbox.ErrNotFound) || errors.Is(err, errNotYours)
 }
 
-func (s *Service) refusal(it item, err error) view {
+// refusal says why a decision was not recorded. Slack can send one window
+// twice: the second copy finds the item closed, and shows its outcome.
+func (s *Service) refusal(ctx context.Context, p *person, it item, err error) view {
+	if errors.Is(err, inbox.ErrNotPending) {
+		if r, rerr := s.request(ctx, p, it.R.ID); rerr == nil && !r.IsOpen() {
+			return notice("Nothing to do", closedText(r), it.URL)
+		}
+	}
 	title := "Not done"
 	if errors.Is(err, inbox.ErrPasskeyRequired) {
 		title = "Passkey needed"
@@ -530,7 +541,7 @@ func (s *Service) homeOpened(ctx context.Context, c *config, teamID string, ev h
 	if err != nil {
 		return err
 	}
-	return s.showHome(ctx, c, p.link, sig)
+	return s.showHome(ctx, s.to(ctx, c, p.ID), p.link, sig)
 }
 
 // handle works on one envelope from Slack, which arrived at received. The

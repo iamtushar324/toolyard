@@ -83,6 +83,18 @@ test('the page notices when the person confirms in Slack, and stops asking', asy
   assert.equal(nodes(h.run('renderMySlackPanel()'), 'input').length, 0, 'no passkey choice without a passkey');
 });
 
+test('a first question that fails is asked again, without a reload', async () => {
+  const answers = [() => { throw Object.assign(new Error('the gateway restarts'), { status: 502 }); }, () => ({ available: true, state: '', team: 'Acme' })];
+  const h = harness({ '/v1/me/slack': () => answers.shift()() });
+  h.run('viewInbox()'); await tick();
+  assert.equal(labels(h.run('viewInbox()')).some(l => /Slack/.test(l)), false);
+  const again = h.timers.filter(t => t.fn === h.run('loadMySlack'));
+  assert.equal(again.length, 1);
+  await again[0].fn(); await tick();
+  button(h.run('viewInbox()'), 'Connect Slack');
+  assert.equal(h.calls.filter(c => c.path === '/v1/me/slack').length, 2);
+});
+
 test('a person with a passkey chooses if Slack may accept high-risk calls', async () => {
   const h = harness({ '/v1/me/slack': { available: true, state: 'active', account: 'ada.l', has_passkey: true, skip_passkey: false },
     '/v1/me/slack/passkey': b => ({ available: true, state: 'active', has_passkey: true, skip_passkey: b.skip }) });

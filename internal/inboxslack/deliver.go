@@ -145,12 +145,9 @@ func (s *Service) queueLegacy(ctx context.Context) error {
 func (s *Service) queueMissed(ctx context.Context) error {
 	now := s.now()
 	from, to := now.Add(-missedFor).UnixMilli(), now.Add(-missedAfter).UnixMilli()
-	// Open items with their connected owner (the rule of owner), and a
-	// notification p of that time.
-	items := `SELECT r.id FROM inbox_requests r
-		JOIN inbox_slack_links l ON l.state = ? AND (EXISTS (SELECT 1 FROM legacy_inbox_owners o WHERE o.request_id = r.id AND o.owner_user_id = l.user_id)
-			OR NOT EXISTS (SELECT 1 FROM legacy_inbox_owners o WHERE o.request_id = r.id)
-				AND (r.agent_id = '` + inbox.SystemAgentID("") + `' || l.user_id OR EXISTS (SELECT 1 FROM agents a WHERE a.id = r.agent_id AND a.owner_user = l.user_id)))
+	// Open items with their connected owner, and a notification p of that
+	// time.
+	items := `SELECT r.id FROM inbox_requests r JOIN inbox_slack_links l ON l.state = ? AND ` + ownedSQL + `
 		WHERE r.status = ? AND r.expires_at > ? AND `
 	notified := `EXISTS (SELECT 1 FROM inbox_pushes p WHERE p.request_id = r.id AND p.outcome IN ('sending', 'sent', 'grouped')
 		AND p.sent_at >= l.confirmed_at AND p.sent_at BETWEEN ? AND ?`
@@ -209,7 +206,8 @@ func (s *Service) RunSync(ctx context.Context) {
 		s.Sync(ctx)
 		if s.now().Sub(cleaned) > time.Hour {
 			cleaned = s.now()
-			_, _ = s.db.ExecContext(ctx, `DELETE FROM inbox_slack_messages WHERE state IN (?, ?) AND created_at < ?`, msgDone, msgFailed, s.now().Add(-keepMessages).UnixMilli())
+			_, _ = s.db.ExecContext(ctx, `DELETE FROM inbox_slack_messages WHERE created_at < ? AND (state IN (?, ?)
+				OR NOT EXISTS (SELECT 1 FROM inbox_slack_links l WHERE l.user_id = inbox_slack_messages.user_id))`, s.now().Add(-keepMessages).UnixMilli(), msgDone, msgFailed)
 			_, _ = s.db.ExecContext(ctx, `DELETE FROM inbox_slack_links WHERE state = ? AND nonce_expires_at < ?`, linkPending, s.now().UnixMilli())
 		}
 		select {
@@ -368,9 +366,8 @@ func (s *Service) sendOne(ctx context.Context, c *config, m msg) error {
 		if err != nil {
 			return err
 		}
-		// What was read or snoozed before the digest was sent is not in it,
-		// and its button does not read it.
-		items = slices.DeleteFunc(items, func(it item) bool { return !it.R.IsOpen() || it.R.SnoozedUntil > s.now().UnixMilli() })
+		// What was read or snoozed before the digest was sent is not in it.
+		items = slices.DeleteFunc(items, func(it item) bool { return !it.R.IsOpen() || snoozedSince(it.R, m) })
 		if len(items) == 0 {
 			return s.setMsg(ctx, m.ID, `state = ?`, msgDone)
 		}
@@ -382,7 +379,7 @@ func (s *Service) sendOne(ctx context.Context, c *config, m msg) error {
 		if err != nil {
 			return err
 		}
-		listed, versions = string(b), digestForms(m.ID, items, s.page("updates"))
+		listed, versions = string(b), digestForms(items, s.page("updates"))
 	} else {
 		r, err := s.inbox.Get(ctx, m.RequestID)
 		if err != nil && !errors.Is(err, inbox.ErrNotFound) {
@@ -399,8 +396,8 @@ func (s *Service) sendOne(ctx context.Context, c *config, m msg) error {
 			return err
 		}
 		// Decided, somebody else's, or snoozed before it was sent, or a
-		// reminder came meanwhile. The end of a snooze brings its own card.
-		if !mine || newer || r.SnoozedUntil > s.now().UnixMilli() {
+		// reminder came meanwhile.
+		if !mine || newer || snoozedSince(r, m) {
 			return s.setMsg(ctx, m.ID, `state = ?`, msgDone)
 		}
 		if len(picturesOf(r)) > 0 {
@@ -418,16 +415,21 @@ func (s *Service) sendOne(ctx context.Context, c *config, m msg) error {
 	return s.setMsg(ctx, m.ID, `state = ?, channel_id = ?, ts = ?, synced_at = ?, request_ids = ?, pictures = ?, attempts = 0, next_at = 0, error = ''`, msgSent, l.ChannelID, ts, at, listed, pictures)
 }
 
+// snoozedSince reports whether the person snoozed an item after m was queued:
+// nothing is queued for a snoozed item. The Inbox sends the item again when
+// the snooze ends, so m is not needed, also when it has ended already.
+func snoozedSince(r *inbox.Request, m msg) bool { return r.SnoozedUntil > m.CreatedAt }
+
 func (s *Service) owns(ctx context.Context, userID string, r *inbox.Request) (bool, error) {
 	uid, err := s.owner(ctx, r)
 	return uid == userID, err
 }
 
 // refreshCards updates every card whose item changed since it was shown,
-// needs nobody any more, or was sent again further down.
+// needs nobody any more, has another owner, or was sent again further down.
 func (s *Service) refreshCards(ctx context.Context, c *config) error {
-	ms, err := s.messages(ctx, `LEFT JOIN inbox_requests r ON r.id = m.request_id
-		WHERE m.kind = ? AND m.state = ? AND m.next_at <= ? AND (r.id IS NULL OR r.updated_at <> m.synced_at OR r.status <> ?
+	ms, err := s.messages(ctx, ofConnected+`LEFT JOIN inbox_requests r ON r.id = m.request_id
+		WHERE m.kind = ? AND m.state = ? AND m.next_at <= ? AND (r.id IS NULL OR r.updated_at <> m.synced_at OR r.status <> ? OR NOT `+ownedSQL+`
 			OR EXISTS (SELECT 1 FROM inbox_slack_messages n WHERE n.user_id = m.user_id AND n.request_id = m.request_id AND n.kind = m.kind AND n.state = m.state AND n.id > m.id))
 		ORDER BY m.created_at, m.id LIMIT 200`,
 		kindCard, msgSent, s.now().UnixMilli(), inbox.StatusPending)
@@ -519,7 +521,7 @@ func (s *Service) digestItems(ctx context.Context, m msg) (items []item, err err
 }
 
 func (s *Service) refreshDigests(ctx context.Context, c *config) error {
-	ms, err := s.messages(ctx, `WHERE m.kind = ? AND m.state = ? AND m.next_at <= ? ORDER BY m.created_at, m.id`, kindDigest, msgSent, s.now().UnixMilli())
+	ms, err := s.messages(ctx, ofConnected+`WHERE m.kind = ? AND m.state = ? AND m.next_at <= ? ORDER BY m.created_at, m.id`, kindDigest, msgSent, s.now().UnixMilli())
 	if err != nil {
 		return err
 	}
@@ -548,7 +550,7 @@ func (s *Service) refreshDigests(ctx context.Context, c *config) error {
 		if err != nil {
 			return err
 		}
-		if err := s.show(ctx, c, m, digestForms(m.ID, items, s.page("updates")), state, at); err != nil {
+		if err := s.show(ctx, c, m, digestForms(items, s.page("updates")), state, at); err != nil {
 			return err
 		}
 	}
@@ -675,7 +677,7 @@ func (s *Service) sendPictures(ctx context.Context, c *config) error {
 	if s.Picture == nil {
 		return nil
 	}
-	ms, err := s.messages(ctx, `WHERE m.pictures > 0 AND m.pictures_at <= ? AND m.state = ? ORDER BY m.created_at, m.id LIMIT 5`, s.now().UnixMilli(), msgSent)
+	ms, err := s.messages(ctx, ofConnected+`WHERE m.pictures > 0 AND m.pictures_at <= ? AND m.state = ? ORDER BY m.created_at, m.id LIMIT 5`, s.now().UnixMilli(), msgSent)
 	if err != nil {
 		return err
 	}
@@ -697,7 +699,13 @@ func (s *Service) sendPicturesOf(ctx context.Context, c *config, m msg) error {
 	}
 	var left []picture
 	if err == nil {
-		left = picturesLeft(r, m)
+		mine, err := s.owns(ctx, m.UserID, r)
+		if err != nil {
+			return err
+		}
+		if mine {
+			left = picturesLeft(r, m)
+		}
 	}
 	due, next := 0, int64(0)
 	for _, p := range left {
