@@ -247,8 +247,8 @@ func (f *fakeSlack) window(t *testing.T) map[string]any {
 // words is every text of v (a message, a window, blocks), one per line.
 func words(v any) string {
 	b, _ := json.Marshal(v)
-	var any any
-	_ = json.Unmarshal(b, &any)
+	var tree any
+	_ = json.Unmarshal(b, &tree)
 	var out []string
 	var walk func(v any)
 	walk = func(v any) {
@@ -267,15 +267,15 @@ func words(v any) string {
 			}
 		}
 	}
-	walk(any)
+	walk(tree)
 	return strings.Join(out, "\n")
 }
 
 // elements collects every element with an action_id, by that id.
 func elements(v any) map[string]map[string]any {
 	b, _ := json.Marshal(v)
-	var any any
-	_ = json.Unmarshal(b, &any)
+	var tree any
+	_ = json.Unmarshal(b, &tree)
 	out := map[string]map[string]any{}
 	var walk func(v any)
 	walk = func(v any) {
@@ -293,7 +293,7 @@ func elements(v any) map[string]map[string]any {
 			}
 		}
 	}
-	walk(any)
+	walk(tree)
 	return out
 }
 
