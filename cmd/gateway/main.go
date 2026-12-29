@@ -20,6 +20,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -63,6 +64,7 @@ import (
 	"github.com/tusharbhardwaj/toolyard/internal/identity"
 	"github.com/tusharbhardwaj/toolyard/internal/identitykeys"
 	"github.com/tusharbhardwaj/toolyard/internal/inbox"
+	"github.com/tusharbhardwaj/toolyard/internal/inboxslack"
 	"github.com/tusharbhardwaj/toolyard/internal/jobs"
 	"github.com/tusharbhardwaj/toolyard/internal/keyguard"
 	"github.com/tusharbhardwaj/toolyard/internal/logx"
@@ -901,6 +903,17 @@ func runServe(argv []string) error {
 	}
 	bus.SetEventSink(callbackSvc)
 	leaderLoop(ctx, clusterSvc, approval.SweeperLoop, time.Minute, func(ctx context.Context) { bus.RunSweeper(ctx, 30*time.Second) })
+	inboxLocation := func() *time.Location {
+		if tz := settingsSvc.GetString(settings.InboxTimezone, ""); tz != "" {
+			if loc, err := time.LoadLocation(tz); err == nil {
+				return loc
+			}
+		}
+		return time.Local
+	}
+	// The Slack channel is made right after the Inbox it belongs to; the
+	// two hooks below run only once the loops start, after that.
+	var slackSvc *inboxslack.Service
 	inboxSvc, err := inbox.New(ctx, inbox.Options{
 		Callbacks:         callbackSvc,
 		Cluster:           clusterSvc,
@@ -917,8 +930,13 @@ func runServe(argv []string) error {
 		SnapshotEnabled:   func() bool { return settingsSvc.GetBoolDefault(settings.InboxSnapshotEnabled, true) },
 		RichEnabled:       func() bool { return settingsSvc.GetBoolDefault(settings.InboxV3Enabled, true) },
 		AllowPrivateMedia: *inboxFetchPrivate,
-		Publish:           func(t string, d any) { hub.Publish(realtime.Event{Type: t, Data: d}) },
-		AgentName:         agentName,
+		Publish: func(t string, d any) {
+			hub.Publish(realtime.Event{Type: t, Data: d})
+			if slackSvc != nil {
+				slackSvc.Nudge()
+			}
+		},
+		AgentName: agentName,
 		// A notification tap needs no session: it counts only while the
 		// person it was sent to is still active.
 		UserActive: func(ctx context.Context, uid string) bool {
@@ -926,6 +944,11 @@ func runServe(argv []string) error {
 			return err == nil && u.Status == identity.StatusActive
 		},
 		Notify: func(ctx context.Context, p inbox.Push) {
+			// Slack goes to the owner of each item's agent; the push below
+			// goes to the install's owner.
+			if slackSvc != nil {
+				slackSvc.Deliver(ctx, p)
+			}
 			user, err := idSvc.ActiveOwnerOrAdmin(ctx)
 			if err != nil {
 				return
@@ -968,17 +991,27 @@ func runServe(argv []string) error {
 					}
 				}
 			}
-			if tz := settingsSvc.GetString(settings.InboxTimezone, ""); tz != "" {
-				if loc, err := time.LoadLocation(tz); err == nil {
-					c.Location = loc
-				}
-			}
+			c.Location = inboxLocation()
 			return c
 		},
 	})
 	if err != nil {
 		return fmt.Errorf("inbox: %w", err)
 	}
+	slackSvc = inboxslack.New(inboxslack.Options{
+		DB:        db,
+		Settings:  settingsSvc,
+		Cipher:    secretsCipher,
+		Inbox:     inboxSvc,
+		PublicURL: *publicURL,
+		AgentName: agentName,
+		User:      idSvc.GetUserByID,
+		Location:  inboxLocation,
+		Picture: func(ctx context.Context, sha string) (io.ReadCloser, string, error) {
+			return inboxSnaps.Open(ctx, sha)
+		},
+		HasPasskey: passkeySvc.CheckEnabledFor,
+	})
 	// TEC-1626: a legacy sync problem no longer stops the start. Malformed
 	// rows are skipped and logged at ERROR, the rest is committed, and
 	// the supervised loop below tries again (LegacySyncPass logs and
@@ -1651,6 +1684,7 @@ func runServe(argv []string) error {
 		Voice:           voiceSvc,
 		Secrets:         secretsSvc,
 		ChatTelegram:    telegramSvc,
+		InboxSlack:      slackSvc,
 		Events:          evSvc,
 		MemWebhooks:     memWebhookSvc,
 		Inbox:           inboxSvc,
@@ -1675,6 +1709,12 @@ func runServe(argv []string) error {
 
 	// Rate limits and the connect-t3 lock hold across replicas.
 	apiSrv.SetCluster(clusterSvc)
+	// The Inbox in Slack: one connection to Slack and one writer of the
+	// cards, each on one replica. A decision made there is audited as one
+	// made on the page.
+	slackSvc.Decided, slackSvc.LinkChanged = apiSrv.AuditSlackDecision, apiSrv.AuditSlackLink
+	leaderLoop(ctx, clusterSvc, loopSlackSocket, time.Minute, slackSvc.RunSocket)
+	leaderLoop(ctx, clusterSvc, loopSlackSync, time.Minute, slackSvc.RunSync)
 	mux := http.NewServeMux()
 	apiSrv.Routes(mux)
 	apiSrv.MCPOAuthRoutes(mux, mcpAuthSvc)

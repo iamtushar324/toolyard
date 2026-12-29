@@ -31,7 +31,7 @@ func DeciderFromLegacy(decidedBy string) actor.Decider {
 			return actor.Decider{Via: actor.ViaTelegram, Ref: ref}
 		case "agent":
 			return actor.Decider{Via: actor.ViaAgentCancel, Ref: ref}
-		case actor.ViaDashboard, actor.ViaDashboardBatch, actor.ViaPushToken, actor.ViaPasskey,
+		case actor.ViaDashboard, actor.ViaDashboardBatch, actor.ViaPushToken, actor.ViaPasskey, actor.ViaSlack,
 			actor.ViaAutoRule, actor.ViaPolicy, actor.ViaInboxGrant, actor.ViaAgentCancel, actor.ViaOperator:
 			return actor.Decider{Via: via, Ref: ref}
 		}

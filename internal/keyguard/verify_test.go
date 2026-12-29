@@ -108,6 +108,22 @@ func sealSkillSource(t *testing.T, e *env, key []byte, column, aadPrefix string)
 	}
 }
 
+// sealSlackToken stores a token of the Inbox's Slack app the way
+// internal/inboxslack does: sealed under its AAD, saved as a JSON string.
+func sealSlackToken(setting, aad string) func(t *testing.T, e *env, key []byte) {
+	return func(t *testing.T, e *env, key []byte) {
+		t.Helper()
+		sealed, err := cipherFor(t, key).Seal([]byte("slack-token"), []byte(aad))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := json.Marshal(sealed)
+		if _, err := e.db.Exec(`INSERT INTO system_settings(key, value, updated_at) VALUES(?, ?, 1)`, setting, string(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // sealSkillsDefaultToken stores the skills hub's default GitHub token
 // setting as internal/skillhub does: sealed under "skillhub-default-token",
 // saved as a JSON string.
@@ -135,6 +151,8 @@ func TestAdoptionRequiresTheKeyToOpenExistingData(t *testing.T) {
 		{"oauth token", OAuthKey, sealOAuthToken},
 		{"secret", SecretsKey, func(t *testing.T, e *env, key []byte) { sealSecret(t, e, "API_KEY", key, time.Now()) }},
 		{"telegram bot token", SecretsKey, sealTelegramToken},
+		{"slack bot token", SecretsKey, sealSlackToken("slack_bot_token", "toolyard.inbox.slack.v1|bot_token")},
+		{"slack app token", SecretsKey, sealSlackToken("slack_app_token", "toolyard.inbox.slack.v1|app_token")},
 		{"skill source token", SecretsKey, func(t *testing.T, e *env, key []byte) {
 			sealSkillSource(t, e, key, "token_sealed", "skillhub-token|")
 		}},
@@ -268,6 +286,7 @@ func TestSealedProbeFormatsMatchTheirPackages(t *testing.T) {
 		"../federation/local_connections.go": {`[]byte("local|" + env + "|" + user)`},
 		"../federation/host_connections.go":  {`[]byte("host|" + env + "|" + user + "|" + key)`},
 		"../chatnotify/telegram/telegram.go": {`"toolyard.chat.v1|telegram|bot_token"`, `s.cipher.Open(sealed, []byte(tokenAAD))`},
+		"../inboxslack/service.go":           {`"toolyard.inbox.slack.v1|bot_token"`, `"toolyard.inbox.slack.v1|app_token"`},
 		"../identitykeys/identitykeys.go":    {`s.cipher.Seal([]byte(token), []byte(userID))`, `s.cipher.Open(sealed, []byte(userID))`},
 		"../skillhub/sync.go":                {`[]byte("skillhub-token|" + id)`, `[]byte("skillhub-webhook|" + id)`},
 		"../skillhub/github_access.go":       {`[]byte("skillhub-default-token")`, `settings.SkillsGitHubToken`},
@@ -292,6 +311,7 @@ func TestSealedProbeFormatsMatchTheirPackages(t *testing.T) {
 		"A", // identity keys: the user id
 		"toolyard.secrets.v1|A|value", "callback|A", "federation|A|B", "local|A|B", "host|A|B|C",
 		"toolyard.chat.v1|telegram|bot_token",
+		"toolyard.inbox.slack.v1|bot_token", "toolyard.inbox.slack.v1|app_token",
 		"skillhub-token|A", "skillhub-webhook|A", "skillhub-default-token",
 		string(oauth.AAD("A", "access")), string(oauth.UserAAD("A", "B", "refresh")),
 	} {

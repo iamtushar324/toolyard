@@ -1,0 +1,266 @@
+package inboxslack
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/tusharbhardwaj/toolyard/internal/inbox"
+	"github.com/tusharbhardwaj/toolyard/internal/store"
+)
+
+const (
+	linkPending = "pending"
+	linkActive  = "active"
+
+	kindCard   = "card"
+	kindDigest = "digest"
+
+	msgPending = "pending"
+	msgSent    = "sent"
+	msgDone    = "done"
+	msgFailed  = "failed"
+)
+
+// link is one person's connected Slack account.
+type link struct {
+	UserID, TeamID, SlackUserID, SlackName, ChannelID string
+	State, Nonce, ConfirmTS                           string
+	NonceExpires                                      int64
+	SkipPasskey                                       bool
+	HomeSeen                                          int64
+	HomeShown                                         string
+	CreatedAt, ConfirmedAt                            int64
+}
+
+const linkColumns = `user_id, team_id, slack_user_id, slack_name, channel_id, state, nonce, confirm_ts, nonce_expires_at, skip_passkey, home_seen_at, home_shown, created_at, confirmed_at`
+
+func scanLink(row interface{ Scan(...any) error }) (*link, error) {
+	var l link
+	var skip int64
+	err := row.Scan(&l.UserID, &l.TeamID, &l.SlackUserID, &l.SlackName, &l.ChannelID, &l.State, &l.Nonce, &l.ConfirmTS, &l.NonceExpires, &skip, &l.HomeSeen, &l.HomeShown, &l.CreatedAt, &l.ConfirmedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	l.SkipPasskey = skip != 0
+	return &l, nil
+}
+
+// linkOf is a person's link, nil when they have none.
+func (s *Service) linkOf(ctx context.Context, userID string) (*link, error) {
+	return scanLink(s.db.QueryRowContext(ctx, `SELECT `+linkColumns+` FROM inbox_slack_links WHERE user_id = ?`, userID))
+}
+
+// linkBy is the active link of a Slack account, nil when it has none.
+func (s *Service) linkBy(ctx context.Context, teamID, slackUserID string) (*link, error) {
+	return scanLink(s.db.QueryRowContext(ctx, `SELECT `+linkColumns+` FROM inbox_slack_links WHERE team_id = ? AND slack_user_id = ? AND state = ?`, teamID, slackUserID, linkActive))
+}
+
+// saveLink stores a pending link. It never replaces an active one.
+func (s *Service) saveLink(ctx context.Context, l link) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO inbox_slack_links(user_id, team_id, slack_user_id, slack_name, channel_id, state, nonce, confirm_ts, nonce_expires_at, created_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(user_id) DO UPDATE SET team_id = excluded.team_id, slack_user_id = excluded.slack_user_id, slack_name = excluded.slack_name,
+			channel_id = excluded.channel_id, state = excluded.state, nonce = excluded.nonce, confirm_ts = excluded.confirm_ts,
+			nonce_expires_at = excluded.nonce_expires_at, created_at = excluded.created_at
+		WHERE inbox_slack_links.state = excluded.state`,
+		l.UserID, l.TeamID, l.SlackUserID, l.SlackName, l.ChannelID, linkPending, l.Nonce, l.ConfirmTS, l.NonceExpires, l.CreatedAt)
+	return err
+}
+
+var errAccountTaken = errors.New("this Slack account is already connected to another toolyard account")
+
+// confirmLink makes the pending link with this nonce active. Only the Slack
+// account that the Connect message went to can confirm it.
+func (s *Service) confirmLink(ctx context.Context, teamID, slackUserID, nonce string) (*link, error) {
+	if nonce == "" {
+		return nil, nil
+	}
+	now := s.now().UnixMilli()
+	res, err := s.db.ExecContext(ctx, `UPDATE inbox_slack_links SET state = ?, nonce = '', nonce_expires_at = 0, confirmed_at = ?
+		WHERE team_id = ? AND slack_user_id = ? AND nonce = ? AND nonce_expires_at > ? AND state = ?`,
+		linkActive, now, teamID, slackUserID, nonce, now, linkPending)
+	if store.IsUniqueViolation(err) {
+		return nil, errAccountTaken
+	}
+	if err != nil {
+		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return nil, err
+	}
+	return s.linkBy(ctx, teamID, slackUserID)
+}
+
+// refuseLink deletes the pending link with this nonce.
+func (s *Service) refuseLink(ctx context.Context, teamID, slackUserID, nonce string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM inbox_slack_links WHERE team_id = ? AND slack_user_id = ? AND nonce = ? AND nonce <> '' AND state = ?`, teamID, slackUserID, nonce, linkPending)
+	return err
+}
+
+// ---- messages ----
+
+type msg struct {
+	ID, UserID, Kind, RequestID, Reason, ChannelID, TS string
+	RequestIDs                                         []string
+	SyncedAt                                           int64
+	Attempts                                           int
+	CreatedAt                                          int64
+}
+
+const msgColumns = `m.id, m.user_id, m.kind, m.request_id, m.request_ids, m.reason, m.channel_id, m.ts, m.synced_at, m.attempts, m.created_at`
+
+// messages reads the message rows that where selects. The rows are read in
+// full before the caller works on them: SQLite has one connection.
+func (s *Service) messages(ctx context.Context, where string, args ...any) ([]msg, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+msgColumns+` FROM inbox_slack_messages m `+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []msg
+	for rows.Next() {
+		var m msg
+		var ids string
+		if err := rows.Scan(&m.ID, &m.UserID, &m.Kind, &m.RequestID, &ids, &m.Reason, &m.ChannelID, &m.TS, &m.SyncedAt, &m.Attempts, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		if ids != "" {
+			_ = json.Unmarshal([]byte(ids), &m.RequestIDs)
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) queueCard(ctx context.Context, userID, requestID, reason string) error {
+	return s.queue(ctx, userID, kindCard, requestID, "", reason)
+}
+
+func (s *Service) queueDigest(ctx context.Context, userID string, requestIDs []string) error {
+	ids, err := json.Marshal(requestIDs)
+	if err != nil {
+		return err
+	}
+	return s.queue(ctx, userID, kindDigest, "", string(ids), "digest")
+}
+
+func (s *Service) queue(ctx context.Context, userID, kind, requestID, requestIDs, reason string) error {
+	id, err := uuid.NewV7() // sorts by time: messages go out in this order
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO inbox_slack_messages(id, user_id, kind, request_id, request_ids, reason, created_at) VALUES (?,?,?,?,?,?,?)`,
+		"sm_"+id.String(), userID, kind, requestID, requestIDs, reason, s.now().UnixMilli())
+	return err
+}
+
+// hasCard reports whether the person has a card of this item that is sent,
+// or that waits to be sent.
+func (s *Service) hasCard(ctx context.Context, userID, requestID string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_slack_messages WHERE user_id = ? AND request_id = ? AND state IN (?, ?)`,
+		userID, requestID, msgPending, msgSent).Scan(&n)
+	return n > 0, err
+}
+
+func (s *Service) setMsg(ctx context.Context, id, set string, args ...any) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE inbox_slack_messages SET `+set+` WHERE id = ?`, append(args, id)...)
+	return err
+}
+
+// ---- whose item it is ----
+
+// owner is the person an item belongs to: the rule of the Inbox page (the
+// owner of the agent; toolyard's own items name their person; an item of the
+// old approvals keeps its first owner). "" when nobody owns it.
+func (s *Service) owner(ctx context.Context, r *inbox.Request) (string, error) {
+	var uid sql.NullString
+	var err error
+	if r.ExecutionMode == "legacy" {
+		err = s.db.QueryRowContext(ctx, `SELECT owner_user_id FROM legacy_inbox_owners WHERE request_id = ?`, r.ID).Scan(&uid)
+	} else if u, ok := inbox.SystemAgentUser(r.AgentID); ok {
+		return u, nil
+	} else {
+		err = s.db.QueryRowContext(ctx, `SELECT owner_user FROM agents WHERE id = ?`, r.AgentID).Scan(&uid)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return uid.String, err
+}
+
+// senders are the agent IDs whose items a person may see.
+func (s *Service) senders(ctx context.Context, userID string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM agents WHERE owner_user = ? UNION SELECT agent_id FROM legacy_inbox_owners WHERE owner_user_id = ?`, userID, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{inbox.SystemAgentID(userID)}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// open lists a person's open items, newest first.
+func (s *Service) open(ctx context.Context, userID string) ([]inbox.Request, error) {
+	ids, err := s.senders(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	rs, err := s.inbox.List(ctx, inbox.ListFilter{Open: true, AgentIDs: ids, Limit: 500})
+	if err != nil {
+		return nil, err
+	}
+	out := rs[:0]
+	for i := range rs {
+		if uid, err := s.owner(ctx, &rs[i]); err == nil && uid == userID {
+			out = append(out, rs[i])
+		}
+	}
+	return out, nil
+}
+
+// openSignature changes whenever the person's open items change.
+func (s *Service) openSignature(ctx context.Context, userID string) (string, error) {
+	ids, err := s.senders(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+	args := []any{inbox.StatusPending}
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	var sig string
+	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) || ':' || COALESCE(SUM(updated_at), 0) FROM inbox_requests WHERE status = ? AND agent_id IN (?`+strings.Repeat(",?", len(ids)-1)+`)`, args...).Scan(&sig)
+	return sig, err
+}
+
+// lastChange is the newest change of these items, and how many are open.
+func (s *Service) lastChange(ctx context.Context, ids []string) (at int64, open int, err error) {
+	if len(ids) == 0 {
+		return 0, 0, nil
+	}
+	args := []any{inbox.StatusPending}
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(updated_at), 0), COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) FROM inbox_requests WHERE id IN (?`+strings.Repeat(",?", len(ids)-1)+`)`, args...).Scan(&at, &open)
+	return at, open, err
+}
+
+const day = 24 * time.Hour

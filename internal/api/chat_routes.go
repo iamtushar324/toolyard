@@ -40,7 +40,11 @@ func (s *Server) chatStatus(w http.ResponseWriter, r *http.Request) {
 		"include_details": s.settings.GetBoolDefault(settings.ChatIncludeDetails, true),
 		"wired":           s.chatTelegram != nil,
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"telegram": tg})
+	out := map[string]any{"telegram": tg}
+	if s.inboxSlack != nil {
+		out["slack"] = s.inboxSlack.Status(r.Context())
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) chatTelegramDispatch(w http.ResponseWriter, r *http.Request) {

@@ -79,6 +79,17 @@ const (
 	TelegramChatID       = "telegram_chat_id"
 	TelegramUserID       = "telegram_user_id"
 	TelegramUpdateOffset = "telegram_update_offset"
+	// Slack channel of the Inbox (internal/inboxslack): the bot token and
+	// the app-level (Socket Mode) token, sealed with secrets.key, and what
+	// Slack said they belong to. They are internal keys: only
+	// /v1/chat/slack/ writes them, and All never returns them.
+	SlackEnabled   = "slack_enabled"
+	SlackBotToken  = "slack_bot_token"
+	SlackAppToken  = "slack_app_token"
+	SlackTeamID    = "slack_team_id"
+	SlackTeamName  = "slack_team_name"
+	SlackAppID     = "slack_app_id"
+	SlackBotUserID = "slack_bot_user_id"
 	// ChatIncludeDetails gates whether approval reason + args appear in chat
 	// messages (default true).
 	ChatIncludeDetails = "chat_include_details"
@@ -182,6 +193,13 @@ var retiredKeys = map[string]struct{}{
 // them. They are not secret keys, so Reveal refuses them too.
 var internalKeys = map[string]struct{}{
 	SkillsGitHubToken: {},
+	SlackEnabled:      {},
+	SlackBotToken:     {},
+	SlackAppToken:     {},
+	SlackTeamID:       {},
+	SlackTeamName:     {},
+	SlackAppID:        {},
+	SlackBotUserID:    {},
 }
 
 // isInternalKey reports whether key is one of internalKeys.

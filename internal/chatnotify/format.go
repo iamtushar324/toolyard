@@ -102,6 +102,8 @@ func deciderLabel(d actor.Decider) string {
 		how = "notification tap"
 	case actor.ViaPasskey:
 		how = "passkey"
+	case actor.ViaSlack:
+		how = "Slack"
 	case actor.ViaTelegram:
 		// Unmapped Telegram deciders are named "Telegram user <id>"; that
 		// name is the whole label.

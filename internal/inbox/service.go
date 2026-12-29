@@ -754,6 +754,10 @@ type Decision struct {
 	// Passkey is a WebAuthn assertion, required to allow high-risk tools
 	// once the owner has registered a passkey (see passkey.go).
 	Passkey *PasskeyAssertion `json:"passkey,omitempty"`
+	// PasskeyWaived: the person said on the dashboard, signed in, that
+	// decisions from this instrument need no passkey (the Slack channel,
+	// which cannot ask for one). Never read from a request body.
+	PasskeyWaived bool `json:"-"`
 	// By is the display label for DecidedBy (a username). Decider says
 	// who decided and how; when it is empty By stands in as the name.
 	By      string        `json:"-"`
@@ -788,6 +792,8 @@ func deciderSuffix(d actor.Decider) string {
 		return " from a notification"
 	case actor.ViaPasskey:
 		return " with a passkey"
+	case actor.ViaSlack:
+		return " in Slack"
 	}
 	return ""
 }
@@ -842,7 +848,7 @@ func (s *Service) Decide(ctx context.Context, id string, d Decision) (*Request, 
 	// the credential's sign count) and is re-checked inside it, in case
 	// the judge flagged a tool in between.
 	passkeyOn, verified := false, false
-	if d.Action == "approve" && s.opts.Passkeys != nil {
+	if d.Action == "approve" && s.opts.Passkeys != nil && !d.PasskeyWaived {
 		var err error
 		if gate, ok := s.opts.Passkeys.(interface {
 			CheckEnabledFor(context.Context, string) (bool, error)

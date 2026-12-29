@@ -60,12 +60,16 @@ type AttentionConfig struct {
 
 // Push is one notification for the owner's devices.
 type Push struct {
-	Title     string       `json:"title"`
-	Body      string       `json:"body"`
-	Tag       string       `json:"tag"`
-	URL       string       `json:"url"`
-	RequestID string       `json:"request_id,omitempty"`
-	Actions   []PushAction `json:"actions,omitempty"`
+	Title     string `json:"title"`
+	Body      string `json:"body"`
+	Tag       string `json:"tag"`
+	URL       string `json:"url"`
+	RequestID string `json:"request_id,omitempty"`
+	// RequestIDs lists every request the notification is about (one, a
+	// session's group, or a digest's items). It is for channels that show
+	// each request on its own (Slack); it never goes into a push payload.
+	RequestIDs []string     `json:"-"`
+	Actions    []PushAction `json:"actions,omitempty"`
 	// TapToken lets the service worker act on a notification without a
 	// session cookie. It names one request and the actions offered.
 	// It is the unbound (legacy) form; the sender should prefer
@@ -440,7 +444,7 @@ func (s *Service) itemPush(ctx context.Context, c AttentionConfig, r *Request, r
 	if who == "" {
 		who = "An agent"
 	}
-	p := Push{Tag: r.ID, URL: "/#inbox/" + r.ID, RequestID: r.ID, Reason: reason}
+	p := Push{Tag: r.ID, URL: "/#inbox/" + r.ID, RequestID: r.ID, RequestIDs: []string{r.ID}, Reason: reason}
 	if c.Details {
 		p.Title = r.Title
 		p.Body = who + ": " + r.Summary
@@ -500,7 +504,7 @@ func (s *Service) groupPush(ctx context.Context, c AttentionConfig, key string, 
 	if from == "" {
 		from = "an agent"
 	}
-	p := Push{Title: fmt.Sprintf("%d requests from %s", len(rs), from), Tag: key, URL: "/#inbox", Reason: "grouped"}
+	p := Push{Title: fmt.Sprintf("%d requests from %s", len(rs), from), Tag: key, URL: "/#inbox", RequestIDs: requestIDs(rs), Reason: "grouped"}
 	p.Body = countPhrase(rs) + ". Tap to review."
 	if c.Details {
 		var titles []string
@@ -510,6 +514,14 @@ func (s *Service) groupPush(ctx context.Context, c AttentionConfig, key string, 
 		p.Body = strings.Join(titles, "\n")
 	}
 	return p
+}
+
+func requestIDs(rs []*Request) []string {
+	ids := make([]string, len(rs))
+	for i, r := range rs {
+		ids[i] = r.ID
+	}
+	return ids
 }
 
 // countPhrase describes a set of requests: "2 access requests and 1 question".
@@ -737,7 +749,7 @@ func (s *Service) runDigest(ctx context.Context) {
 	for _, r := range items {
 		_ = s.mutate(ctx, r.ID, func(x *Request) error { x.DigestedAt = now.UnixMilli(); return nil })
 	}
-	p := Push{Title: "Your toolyard digest", Tag: "digest", URL: "/#inbox/updates", Reason: "digest"}
+	p := Push{Title: "Your toolyard digest", Tag: "digest", URL: "/#inbox/updates", RequestIDs: requestIDs(items), Reason: "digest"}
 	p.Body = fmt.Sprintf("%s from %d agent%s.", capitalize(countPhrase(items)), len(agents), plural(len(agents)))
 	if c.Details {
 		for i, r := range items {

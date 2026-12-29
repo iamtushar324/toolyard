@@ -776,15 +776,16 @@ func (c *ChangeProposals) decide(ctx context.Context, r *inbox.Request) (string,
 		return "Proposal rejected; nothing was sent to GitHub.", nil
 	}
 	// Only the owner in person may approve a write with their GitHub
-	// account: the dashboard, their own notification, or a passkey (the
+	// account: the dashboard, their own notification, a passkey, or the
+	// Slack account they connected (the
 	// set the approval bus accepts for a personal GitHub write, without
 	// the batch click). Anything else, an empty or unknown instrument
 	// included, fails closed. The Inbox refuses these before they are
 	// recorded (HumanOnly); this is the second check.
 	switch r.DeciderVia {
-	case actor.ViaDashboard, actor.ViaPushToken, actor.ViaPasskey:
+	case actor.ViaDashboard, actor.ViaPushToken, actor.ViaPasskey, actor.ViaSlack:
 	default:
-		err := errors.New("a GitHub write needs the account owner's own decision in the dashboard, from their notification, or with a passkey")
+		err := errors.New("a GitHub write needs the account owner's own decision in the dashboard, in Slack, from their notification, or with a passkey")
 		_, _ = c.store.move(ctx, row.ID, []string{proposalPending}, proposalFailed, proposalUpdate{Error: err.Error()})
 		return "", err
 	}

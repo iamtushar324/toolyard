@@ -141,6 +141,11 @@ func operatorScopeFor(method, path string) (scope string, ok bool) {
 	if strings.HasPrefix(path, "/v1/users/") && strings.HasSuffix(path, "/make-owner") {
 		return "", false
 	}
+	// The Slack channel says where a person's decisions come from. Only the
+	// person, signed in, changes that.
+	if method != http.MethodGet && (strings.HasPrefix(path, mySlackPrefix) || strings.HasPrefix(path, chatSlackPrefix)) {
+		return "", false
+	}
 	if operatorNeverPaths[path] || strings.Contains(path, "/reveal") || strings.HasPrefix(path, connectLinkPath) || strings.HasPrefix(path, uploadsPathPrefix) ||
 		strings.HasPrefix(path, codePathPrefix) || strings.HasPrefix(path, sessionTokensPrefix) ||
 		path == jobsPath || strings.HasPrefix(path, jobsPrefix) || skillsAgentPath(path) {
@@ -629,6 +634,12 @@ var operatorCatalog = []operatorCatalogEntry{
 	{"/v1/push/rotate-vapid", "POST", "rotate web-push keys"},
 	{"/v1/chat/status", "GET", "chat channel status"},
 	{"/v1/chat/telegram/{id}", "GET POST", "Telegram approval channel setup"},
+	{"/v1/chat/slack/{id}", "POST", "set up the Inbox's Slack app: configure, enable, disable, remove (never via operator token)"},
+	{"/v1/me/slack", "GET", "the caller's own Slack account for their Inbox"},
+	{"/v1/me/slack/connect", "POST", "ask the caller's Slack account to confirm the connection (never via operator token)"},
+	{"/v1/me/slack/disconnect", "POST", "forget the caller's Slack account (never via operator token)"},
+	{"/v1/me/slack/test", "POST", "send the caller a Slack message (never via operator token)"},
+	{"/v1/me/slack/passkey", "POST", "whether the caller's high-risk calls need their passkey in Slack (never via operator token)"},
 	{"/v1/voice/sessions", "GET POST", "voice sessions"},
 	{"/v1/voice/ws", "GET", "voice websocket"},
 	{"/v1/voice/hangup", "POST", "end a voice session"},
