@@ -201,9 +201,14 @@ func TestQueuedJobTakesTheToolAsItIsWhenItStarts(t *testing.T) {
 			f.gw.mu.RUnlock()
 			tc.change(t, f, r, e)
 			release()
-			w := structured(t, f.call(t, f.agent, MetaJobsWait, map[string]any{"job_id": id, "timeout_seconds": 30}))
-			if w["final"] != true || !strings.Contains(asJSON(w), tc.want) {
-				t.Fatalf("job = %v", w)
+			// From the store: an agent whose access ended does not see the job.
+			done, _, err := f.gw.jobs.WaitFor(context.Background(), []string{id}, false, 30*time.Second)
+			if err != nil || len(done) != 1 || !done[0].Final() {
+				t.Fatalf("job = %+v (%v)", done, err)
+			}
+			out, err := f.gw.jobs.Result(context.Background(), done[0])
+			if err != nil || !strings.Contains(out+" "+done[0].Error, tc.want) {
+				t.Fatalf("job = %+v, result %s (%v)", done[0], out, err)
 			}
 			calls := f.up.calls(t)
 			if tc.event == "" {
@@ -400,31 +405,35 @@ func TestNoNoteAtTheLastMoment(t *testing.T) {
 	}
 }
 
-// Two ids above 2^53 stay two ids in the approval, the note and the log.
+// An id above 2^53 stays the same id in the held call, the note and the log.
+// (A request to the Inbox refuses such a number, see inbox.browserNumbersSafe:
+// no grant can pin one.)
 func TestLargeNumbersStayExact(t *testing.T) {
+	const id, neighbour = "9007199254740993", "9007199254740992"
 	f := newNoteFixture(t)
-	const approved, neighbour = "9007199254740993", "9007199254740992"
-	call := func(tok, n string) *mcp.CallToolResult {
-		return f.call(t, f.agent, "rel.start_release", map[string]any{"replicas": json.Number(n), GrantField: tok})
+	f.legacyBus()
+	var held []string
+	for _, n := range []string{id, neighbour} {
+		s := structured(t, f.call(t, f.agent, "rel.start_release", map[string]any{"replicas": json.Number(n)}))
+		approval, _ := s["approval_id"].(string)
+		if s["status"] != "pending_approval" || approval == "" {
+			t.Fatalf("want a held call, got %v", s)
+		}
+		held = append(held, approval)
 	}
-	tok, _ := f.grant(t, "rel.start_release", map[string]any{"replicas": json.Number(approved)}, ana)
-	if res := call(tok, neighbour); !res.IsError {
-		t.Fatalf("the approval of %s let %s run", approved, neighbour)
+	if held[0] == held[1] {
+		t.Fatalf("the calls with %s and %s are one held call", id, neighbour)
 	}
-	if res := call(tok, approved); res.IsError {
-		t.Fatalf("the approved call: %s", textOf(res))
-	}
+	f.decideAndRun(t, held[0])
 	calls := f.up.calls(t)
 	if len(calls) != 1 {
 		t.Fatalf("%d calls", len(calls))
 	}
-	if c := f.note(t, calls[0]); string(c.Args) != `{"replicas":`+approved+`}` || c.Approval == nil || !c.Approval.Exact {
+	want := `{"replicas":` + id + `}`
+	if c := f.note(t, calls[0]); string(c.Args) != want || c.Approval == nil || c.Approval.RequestID != held[0] {
 		t.Errorf("the note names %s, approval %+v", c.Args, c.Approval)
 	}
-	if rows := f.rows(t, "call.dispatch", "rel.start_release"); len(rows) != 1 || string(rows[0].Arguments) != `{"replicas":`+approved+`}` {
+	if rows := f.rows(t, "call.dispatch", "rel.start_release"); len(rows) != 1 || string(rows[0].Arguments) != want {
 		t.Errorf("dispatch rows = %+v", rows)
-	}
-	if rows := rowsWith(f.rows(t, audit.EventCallDenied, "rel.start_release"), neighbour); len(rows) != 1 {
-		t.Errorf("the refused call's row does not name %s", neighbour)
 	}
 }
