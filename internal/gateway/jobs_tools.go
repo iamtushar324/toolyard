@@ -587,6 +587,8 @@ var refusalStatuses = map[string]bool{
 	"server_restarting":             true,
 	"job_budget_exceeded":           true,
 	"agent_pending_budget_exceeded": true,
+	statusNoCallNote:                true,
+	statusNotByAPerson:              true,
 }
 
 // resultOutcomeUnknown reports whether an error result says its work may

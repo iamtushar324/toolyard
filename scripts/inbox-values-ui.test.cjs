@@ -103,6 +103,50 @@ test('the values follow what the owner narrowed on the card',()=>{
   assert.deepEqual(ofClass(block,'ib-valt').map(text),['"test"','"docs"']);
 });
 
+// Names that every plain object inherits a value for.
+const INHERITED=['constructor','toString','__proto__'];
+
+test('a parameter with an inherited name counts as narrowed only when the owner narrowed it',()=>{
+  const all={in:['web','docs']},params=JSON.parse('{'+INHERITED.map(p=>JSON.stringify(p)+':'+JSON.stringify(all)).join(',')+'}');
+  const values=INHERITED.flatMap(p=>all.in.map((v,i)=>({param:p,name:p,kind:'one_of',text:JSON.stringify(v),choice:i+1})));
+  const req=item(params,{protected:'ask',values});
+  const open="state.inbox.openParams={'rq_values:c1':true};";
+  const shows=(tree)=>ofClass(ofClass(tree,'ib-values')[0],'ib-valt').map(text);
+
+  const before=card(req,open);
+  assert.deepEqual(shows(before),values.map(v=>v.text),'no value is lost');
+  assert.equal(ofClass(before,'narrowed').length,0);
+  assert.equal(ofClass(before,'ib-was').length,0,'the parameters say nothing of a narrowing');
+  const settled=card(item(params,{protected:'ask',values},{status:'approved',tools:[{...req.tools[0],decision:'allowed',requested_params:{other:all}}]}),open);
+  assert.equal(ofClass(settled,'ib-was').length,0);
+
+  for(const p of INHERITED){
+    const h=harness();h.context.req=req;h.context.param=p;
+    h.run("state.inbox.detail.request=req;"+open+"ibAccessDraft(req);ibSetNarrow(req,0,param,{eq:'docs'})");
+    // Also after a reload, when the draft comes back as JSON.
+    h.run('ibAccessDrafts.clear()');
+    const tree=h.run('ibDecideEl(req,[])');
+    assert.deepEqual(shows(tree),INHERITED.flatMap(q=>q===p?['"docs"']:['"web"','"docs"']),p);
+    assert.equal(ofClass(tree,'narrowed').length,1);
+    assert.equal(ofClass(tree,'ib-was').length,1);
+    assert.equal(h.run('JSON.stringify(ibApproveBody(req,[true]).params)'),'{"0":{'+JSON.stringify(p)+':{"eq":"docs"}}}');
+    h.run('ibSetNarrow(req,0,param,null)');
+    assert.deepEqual(shows(h.run('ibDecideEl(req,[])')),values.map(v=>v.text),p+' after a reset');
+  }
+});
+
+test('each value inside a choice has its own line, before and after a narrowing',()=>{
+  const slow={mode:'slow',regions:['eu',{'a b':1}],off:{}},fast={mode:'fast'};
+  const line=(name,text,choice)=>({param:'plan',name,kind:choice?'one_of':'exact',text,...(choice?{choice}:{})});
+  const inside=(choice)=>[line('plan.mode','"slow"',choice),line('plan.off','{}',choice),line('plan.regions[0]','"eu"',choice),line('plan.regions[1]["a b"]','1',choice)];
+  const req=item({plan:{in:['none',slow,fast]}},{protected:'ask',values:[line('plan','"none"',1),...inside(2),line('plan.mode','"fast"',3)]});
+  const shows=(before)=>{const [b]=ofClass(card(req,before),'ib-values');const texts=ofClass(b,'ib-valt').map(text);return ofClass(b,'ib-valn').map((n,i)=>text(n)+' = '+texts[i]);};
+  const nested=(label)=>['plan.mode '+label+' = "slow"','plan.off '+label+' = {}','plan.regions[0] '+label+' = "eu"','plan.regions[1]["a b"] '+label+' = 1'];
+  assert.deepEqual(shows(''),['plan One of · choice 1 = "none"',...nested('One of · choice 2'),'plan.mode One of · choice 3 = "fast"']);
+  assert.deepEqual(shows('ibAccessDraft(req).narrow={0:{plan:{in:'+JSON.stringify([slow,fast])+'}}};'),[...nested('One of · choice 1'),'plan.mode One of · choice 2 = "fast"']);
+  assert.deepEqual(shows('ibAccessDraft(req).narrow={0:{plan:{eq:'+JSON.stringify(slow)+'}}};'),nested(''));
+});
+
 test('any other call looks as before',()=>{
   for(const extra of [{},{call_views:undefined}]){
     const tree=card(item({email:{prefix:'ada'}},null,extra));

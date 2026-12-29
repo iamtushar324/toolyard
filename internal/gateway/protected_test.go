@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -320,6 +321,96 @@ func TestRefusalRowOutlivesTheRequest(t *testing.T) {
 	}
 }
 
+// The row that links a granted call to its inbox request is written also when
+// the caller goes away right after the grant is used up.
+func TestAllowedRowOutlivesTheRequest(t *testing.T) {
+	f := newNoteFixture(t)
+	tok, gr := f.grant(t, "rel.start_release", map[string]any{"service": "web"}, ana)
+	ctx, cancel := context.WithCancel(f.agent)
+	defer cancel()
+	f.published = func(eventType string) {
+		if eventType == "grant" { // the last thing Redeem does
+			cancel()
+		}
+	}
+	f.call(t, ctx, "rel.start_release", map[string]any{"service": "web", GrantField: tok})
+	if ctx.Err() == nil {
+		t.Fatal("the caller did not go away")
+	}
+	rows := f.rows(t, audit.EventCallAllowed, "rel.start_release")
+	if len(rows) != 1 || rows[0].ApprovalID != gr.ID || rows[0].DecidedByEmail != "ana@example.com" ||
+		rows[0].ResultSummary != "inbox request "+gr.RequestID+", call deploy_api, approved via dashboard" {
+		t.Fatalf("allowed rows = %+v", rows)
+	}
+	mustNameOwnerAndSession(t, rows[0])
+}
+
+// hangingNotes makes good notes until left is used up. The next one hangs
+// until the call is stopped.
+type hangingNotes struct {
+	CallNoter
+	left    int
+	hanging chan struct{}
+}
+
+func (n *hangingNotes) Make(ctx context.Context, c callnote.Call) (string, error) {
+	if n.left > 0 {
+		n.left--
+		return n.CallNoter.Make(ctx, c)
+	}
+	close(n.hanging)
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+// A job that toolyard refuses while it shuts down never sent its call, and
+// its record says so: not that the outcome is unknown.
+func TestRefusedJobAtShutdownNeverRan(t *testing.T) {
+	for name, left := range map[string]int{"before the dispatch": 0, "right before the call": 1} {
+		t.Run(name, func(t *testing.T) {
+			f := newNoteFixture(t)
+			notes := &hangingNotes{CallNoter: f.notes, left: left, hanging: make(chan struct{})}
+			f.gw.callNotes = notes
+			id := jobIDOf(t, f.call(t, f.agent, MetaJobsStart, map[string]any{"tool": "rel.get_report", "arguments": map[string]any{"service": "web"}}))
+			select {
+			case <-notes.hanging:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the job did not start")
+			}
+			// The drain deadline is over: the server stops the job.
+			over, cancel := context.WithCancel(context.Background())
+			cancel()
+			f.gw.jobs.Wait(over)
+			done, _, err := f.gw.jobs.WaitFor(context.Background(), []string{id}, false, 30*time.Second)
+			if err != nil || len(done) != 1 || done[0].Status != jobs.StatusFailed || !done[0].NothingRan || !strings.Contains(done[0].Error, "nothing ran") {
+				t.Fatalf("job = %+v (%v)", done, err)
+			}
+			if n := len(f.up.calls(t)); n != 0 {
+				t.Fatalf("%d calls reached the upstream", n)
+			}
+		})
+	}
+}
+
+// Each answer to a call that toolyard did not send says so in structured form
+// too, with the same words.
+func TestRefusalsSayThatNothingRan(t *testing.T) {
+	f := newNoteFixture(t)
+	entry := f.gw.tools["rel.start_release"]
+	for status, res := range map[string]*mcp.CallToolResult{
+		statusNoCallNote:   noNoteResult(entry, "ag_ana", callnote.ErrOff, &metrics.Event{}),
+		statusNotByAPerson: f.gw.refuseNotByAPerson(f.agent, entry, nil, "ag_ana", testReason, "apr_1", "an operator token approved the call", &metrics.Event{}),
+	} {
+		want := map[string]any{"status": status, "executed": false, "tool": "rel.start_release", "message": textOf(res)}
+		if !res.IsError || !strings.Contains(textOf(res), "Nothing was sent.") || !reflect.DeepEqual(res.StructuredContent, any(want)) {
+			t.Errorf("%s: %s, structured %v", status, textOf(res), res.StructuredContent)
+		}
+		if out := jobOutcome(withDispatchID(res, "dispatch_1"), nil); out.Status != jobs.StatusFailed || !out.NothingRan {
+			t.Errorf("%s: job outcome %+v", status, out)
+		}
+	}
+}
+
 // The note is made when the connection is up, and made again for a retry, so
 // a slow reconnect uses up none of its minute. All notes of one call name the
 // same dispatch.
@@ -399,6 +490,10 @@ func TestNoNoteAtTheLastMoment(t *testing.T) {
 		failed[0].Decision != "refused" || !strings.Contains(failed[0].ResultSummary, callnote.ErrOwnerInactive.Error()) {
 		t.Fatalf("dispatch rows %+v, failed rows %+v", started, failed)
 	}
+	if string(failed[0].Arguments) != `{"service":"web"}` {
+		t.Errorf("the refusal's row holds the arguments %s", failed[0].Arguments)
+	}
+	mustNameOwnerAndSession(t, failed[0])
 	var none *noNoteError
 	if err := error(&noNoteError{cause: callnote.ErrTooLarge}); !errors.As(err, &none) || !errors.Is(err, callnote.ErrTooLarge) {
 		t.Errorf("noNoteError hides its cause")

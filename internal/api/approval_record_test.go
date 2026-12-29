@@ -175,7 +175,8 @@ func TestOpenedRequestShowsTheValuesOfItsCalls(t *testing.T) {
 		Tools: []inbox.SubmissionTool{
 			// The е of the service is a Cyrillic letter.
 			call("start", "rel.start_release", map[string]any{"service": "w\u0435b", "replicas": 3, "notes": map[string]any{"a b": []any{"x", true}}}),
-			call("remove", "rel.remove_release", map[string]any{"service": map[string]any{"in": []any{"web", "docs"}}}),
+			call("remove", "rel.remove_release", map[string]any{"service": map[string]any{"in": []any{"web", "docs"}},
+				"notes": map[string]any{"in": []any{map[string]any{"regions": []any{"eu", "us"}}, map[string]any{"regions": []any{"eu"}, "silent": true}}}}),
 			call("pinned", "memory.delete", map[string]any{"key": "old <b>"}),
 			call("open", "memory.set", map[string]any{"key": map[string]any{"prefix": "one"}, "value": "v"}),
 		}})
@@ -201,7 +202,14 @@ func TestOpenedRequestShowsTheValuesOfItsCalls(t *testing.T) {
 		exact("notes", `notes["a b"][0]`, `"x"`), exact("notes", `notes["a b"][1]`, "true"),
 		exact("replicas", "replicas", "3"), exact("service", "service", "\"w\u0435b\""),
 	}
-	oneOf := []callValue{{Param: "service", Name: "service", Kind: "one_of", Text: `"web"`}, {Param: "service", Name: "service", Kind: "one_of", Text: `"docs"`}}
+	choice := func(n int, param, name, text string) callValue {
+		return callValue{Param: param, Name: name, Kind: "one_of", Text: text, Choice: n}
+	}
+	oneOf := []callValue{
+		choice(1, "notes", "notes.regions[0]", `"eu"`), choice(1, "notes", "notes.regions[1]", `"us"`),
+		choice(2, "notes", "notes.regions[0]", `"eu"`), choice(2, "notes", "notes.silent", "true"),
+		choice(1, "service", "service", `"web"`), choice(2, "service", "service", `"docs"`),
+	}
 	pinned := &callView{Values: []callValue{exact("key", "key", `"old <b>"`)}}
 	want := []*callView{{Protected: "ask", Values: start}, {Protected: "human", Values: oneOf}, pinned, nil}
 	if got := views(); !reflect.DeepEqual(got, want) {
@@ -245,21 +253,24 @@ func TestValueLines(t *testing.T) {
 		"empty":     []any{},
 		"id":        json.Number("9007199254740993"),
 		"kind":      map[string]any{"in": []any{"a", json.Number("2")}},
+		"rule":      map[string]any{"in": []any{map[string]any{"a.b": []any{"x", map[string]any{"n": json.Number("1")}}, "on": true}, []any{}, []any{nil}, map[string]any{}}},
 		"line\nend": "a\nb\u202e",
 		"nested":    map[string]any{"a.b": "x", "none": nil, "obj": map[string]any{}},
 		"path":      map[string]any{"prefix": "docs/"},
 		"sha":       map[string]any{"limit": "the merge commit", "pattern": "^[0-9a-f]{40}$"},
 	}))
 	want := []callValue{
-		{"anything", "anything", "any", ""},
-		{"count", "count", "at_least", "1"}, {"count", "count", "at_most", "5"},
-		{"empty", "empty", "exact", "[]"},
-		{"id", "id", "exact", "9007199254740993"},
-		{"kind", "kind", "one_of", `"a"`}, {"kind", "kind", "one_of", "2"},
-		{"line\nend", `["line\nend"]`, "exact", "\"a\\nb\u202e\""},
-		{"nested", `nested["a.b"]`, "exact", `"x"`}, {"nested", "nested.none", "exact", "null"}, {"nested", "nested.obj", "exact", "{}"},
-		{"path", "path", "starts_with", `"docs/"`},
-		{"sha", "sha", "later", `"the merge commit"`}, {"sha", "sha", "matches", `"^[0-9a-f]{40}$"`},
+		{"anything", "anything", "any", "", 0},
+		{"count", "count", "at_least", "1", 0}, {"count", "count", "at_most", "5", 0},
+		{"empty", "empty", "exact", "[]", 0},
+		{"id", "id", "exact", "9007199254740993", 0},
+		{"kind", "kind", "one_of", `"a"`, 1}, {"kind", "kind", "one_of", "2", 2},
+		{"line\nend", `["line\nend"]`, "exact", "\"a\\nb\u202e\"", 0},
+		{"nested", `nested["a.b"]`, "exact", `"x"`, 0}, {"nested", "nested.none", "exact", "null", 0}, {"nested", "nested.obj", "exact", "{}", 0},
+		{"path", "path", "starts_with", `"docs/"`, 0},
+		{"rule", `rule["a.b"][0]`, "one_of", `"x"`, 1}, {"rule", `rule["a.b"][1].n`, "one_of", "1", 1}, {"rule", "rule.on", "one_of", "true", 1},
+		{"rule", "rule", "one_of", "[]", 2}, {"rule", "rule[0]", "one_of", "null", 3}, {"rule", "rule", "one_of", "{}", 4},
+		{"sha", "sha", "later", `"the merge commit"`, 0}, {"sha", "sha", "matches", `"^[0-9a-f]{40}$"`, 0},
 	}
 	if !reflect.DeepEqual(got, want) {
 		for i := range got {

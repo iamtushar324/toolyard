@@ -49,9 +49,11 @@ from their own notification. toolyard checks this again when the call runs.
 An approval that an operator token (a program), a learned auto-approval rule
 or a Telegram chat gave does not open a protected tool: nothing is sent, the
 audit log gets a `call.denied` row (decision `refused`) with the arguments,
-and the grant is used up. The approval card shows the real values of such a
-call open, above the agent's own words, and marks every character that is not
-plain English text.
+and the grant is used up. The answer's structured content has the `status`
+`approval_not_by_a_person` and `executed: false`.
+
+The approval card shows the real values of such a call open, above the agent's
+own words, and marks every character that is not plain English text.
 
 `tools.search`,
 `inbox.check`, `policies.list` and `policies.explain` show the same answer
@@ -167,7 +169,9 @@ the arguments. That happens when:
 - the server is not an HTTP server (a stdio process gets no headers);
 - toolyard has no usable signing key.
 
-A grant that let the call through is used up by a refusal. Ask again.
+The answer's structured content has the `status` `call_note_unavailable` and
+`executed: false`. A grant that let the call through is used up by a refusal.
+Ask again.
 
 The note itself is never logged, audited or returned to the agent. No server
 configuration can set the header: a static, OAuth or identity header with

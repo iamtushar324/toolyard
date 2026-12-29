@@ -36,6 +36,9 @@ type callValue struct {
 	// will be) with matches (the pattern it must match).
 	Kind string `json:"kind"`
 	Text string `json:"text,omitempty"`
+	// Choice is, for one_of, which choice of the list the line belongs to,
+	// from 1: a choice that is a list or an object has several lines.
+	Choice int `json:"choice,omitempty"`
 }
 
 // callViews has one entry for each call of req, nil for a call that the card
@@ -69,10 +72,10 @@ func callValues(params map[string]inbox.Constraint) []callValue {
 		}
 		switch c.Op {
 		case "eq":
-			exactValues(p, name, c.Eq, &out)
+			valuesInside(callValue{Param: p, Name: name, Kind: "exact"}, c.Eq, &out)
 		case "in":
-			for _, v := range c.In {
-				add("one_of", valueJSON(v))
+			for i, v := range c.In {
+				valuesInside(callValue{Param: p, Name: name, Kind: "one_of", Choice: i + 1}, v, &out)
 			}
 		case "prefix":
 			add("starts_with", valueJSON(c.Prefix))
@@ -95,25 +98,31 @@ func callValues(params map[string]inbox.Constraint) []callValue {
 	return out
 }
 
-// exactValues appends one line for each value inside v.
-func exactValues(param, name string, v any, out *[]callValue) {
+// valuesInside appends one line like l for each value inside v, named by its
+// path. The dashboard does the same for a parameter that the owner narrows on
+// the card (ibValuesInside in app.js).
+func valuesInside(l callValue, v any, out *[]callValue) {
+	path := l.Name
 	switch x := v.(type) {
 	case map[string]any:
 		if len(x) > 0 {
 			for _, k := range sortedKeys(x) {
-				exactValues(param, valueKey(name, k), x[k], out)
+				l.Name = valueKey(path, k)
+				valuesInside(l, x[k], out)
 			}
 			return
 		}
 	case []any:
 		if len(x) > 0 {
 			for i, e := range x {
-				exactValues(param, name+"["+strconv.Itoa(i)+"]", e, out)
+				l.Name = path + "[" + strconv.Itoa(i) + "]"
+				valuesInside(l, e, out)
 			}
 			return
 		}
 	}
-	*out = append(*out, callValue{Param: param, Name: name, Kind: "exact", Text: valueJSON(v)})
+	l.Text = valueJSON(v)
+	*out = append(*out, l)
 }
 
 var plainKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*$`)

@@ -102,6 +102,15 @@ func TestRedeemNamesIssuer(t *testing.T) {
 	if g.IssuedVia != actor.ViaDashboard || g.IssuedAt == 0 || g.IssuedAt != decided.DecidedAt {
 		t.Fatalf("issued via %q at %d, want dashboard at %d", g.IssuedVia, g.IssuedAt, decided.DecidedAt)
 	}
+	// Also when the caller goes away right after the use is on record.
+	gone, cancel := context.WithCancel(ctx)
+	cancel()
+	late := *g
+	late.IssuedByEmail, late.IssuedByName, late.IssuedVia, late.IssuedAt = "", "", "", 0
+	e.svc.noteGrantUse(gone, &late, map[string]any{"env": "prod", "migration": "0042"})
+	if late.Decider() != want || late.IssuedVia != actor.ViaDashboard || late.IssuedAt != decided.DecidedAt {
+		t.Fatalf("after the caller left: decider %+v, via %q at %d", late.Decider(), late.IssuedVia, late.IssuedAt)
+	}
 
 	if _, err := e.svc.db.ExecContext(ctx, `UPDATE inbox_grants SET issued_by = ? WHERE id = ?`, "u_other", views[0].Tools[1].GrantID); err != nil {
 		t.Fatal(err)

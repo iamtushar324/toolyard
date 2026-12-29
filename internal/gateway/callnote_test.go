@@ -166,6 +166,8 @@ type noteFixture struct {
 	up    *noteUpstream
 	notes *callnote.Service
 	agent context.Context
+	// published, when set, sees each event the Inbox sends to the dashboard.
+	published func(eventType string)
 }
 
 var (
@@ -226,7 +228,12 @@ func newNoteFixtureJobs(t *testing.T, opts jobs.Options) *noteFixture {
 		jobSvc.Wait(wctx)
 		_ = f.gw.Close()
 	})
-	if f.svc, err = inbox.New(ctx, inbox.Options{DB: db, Catalog: f.gw}); err != nil {
+	publish := func(eventType string, _ any) {
+		if f.published != nil {
+			f.published(eventType)
+		}
+	}
+	if f.svc, err = inbox.New(ctx, inbox.Options{DB: db, Catalog: f.gw, Publish: publish}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(f.svc.Flush)
@@ -1026,7 +1033,7 @@ func TestRefusedCallsNameTheirTarget(t *testing.T) {
 		m := r.(map[string]any)
 		if m["tool"] == "rel.get_plain" && m["event"] == audit.EventCallDenied {
 			a, _ := m["arguments"].(map[string]any)
-			found = a["service"] == "web"
+			found = a["service"] == "web" && m["client_session_id"] == "thread-1"
 		}
 	}
 	if !found || strings.Contains(asJSON(full), secret) {

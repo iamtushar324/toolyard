@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"strings"
-	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
@@ -220,8 +219,24 @@ func (g *Gateway) refuseNotByAPerson(ctx context.Context, entry toolEntry, args 
 	g.auditRefusedCall(ctx, entry, args, denied)
 	ev.Outcome = metrics.OutcomeDenied
 	ev.ErrorClass = "approval"
-	return mcp.NewToolResultErrorf("%s is a protected tool: only a person's own decision lets it run, and %s. Nothing was sent. "+
-		"Ask again, and let your owner decide on the dashboard, with a passkey or from their notification.", entry.tool.Name, why)
+	return nothingSent(entry, statusNotByAPerson, fmt.Sprintf("%s is a protected tool: only a person's own decision lets it run, and %s. Nothing was sent. "+
+		"Ask again, and let your owner decide on the dashboard, with a passkey or from their notification.", entry.tool.Name, why))
+}
+
+// The statuses of a call that dispatch refused before it sent anything
+// (refusalStatuses in jobs_tools.go has them too).
+const (
+	statusNoCallNote   = "call_note_unavailable"
+	statusNotByAPerson = "approval_not_by_a_person"
+)
+
+// nothingSent is the answer to such a call: the text for a reader, and the
+// same with executed: false in structured form, so that a job cut short by a
+// shutdown knows that its call never ran.
+func nothingSent(entry toolEntry, status, text string) *mcp.CallToolResult {
+	res := mcp.NewToolResultError(text)
+	res.StructuredContent = map[string]any{"status": status, "executed": false, "tool": entry.tool.Name, "message": text}
+	return res
 }
 
 // noteSession is the session a call claims: the client's own session id, else
@@ -312,8 +327,8 @@ func noNoteResult(entry toolEntry, agentID string, cause error, ev *metrics.Even
 	}
 	ev.Outcome = metrics.OutcomeError
 	ev.ErrorClass = "call_note"
-	return mcp.NewToolResultErrorf("%s needs a signed note of who makes the call, and toolyard could not make one: %s. Nothing was sent. %s",
-		entry.tool.Name, why, next)
+	return nothingSent(entry, statusNoCallNote, fmt.Sprintf("%s needs a signed note of who makes the call, and toolyard could not make one: %s. Nothing was sent. %s",
+		entry.tool.Name, why, next))
 }
 
 // auditRefusedCall writes e, the row of a call that did not run, with the
@@ -326,11 +341,7 @@ func (g *Gateway) auditRefusedCall(ctx context.Context, entry toolEntry, args ma
 	if args != nil {
 		e.Arguments, _ = json.Marshal(args)
 	}
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if err := g.audit.Write(wctx, e); err != nil {
-		auditWriteFailed("refusal", "", entry, err)
-	}
+	g.auditKept(ctx, "refusal", entry, e)
 }
 
 // refuseProtectedInternal refuses a gateway integration's own call

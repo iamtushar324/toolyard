@@ -218,7 +218,7 @@ func (g *Gateway) redeemAndDispatch(ctx context.Context, entry toolEntry, args m
 	// A grant that does not open a protected tool allowed nothing: dispatch
 	// refuses the call, and writes the row that says so.
 	if notByAPerson(entry, appr) == "" {
-		_ = g.audit.Write(ctx, allowed)
+		g.auditKept(ctx, "approval", entry, allowed)
 	}
 	ev.ApprovalOutcome = metrics.ApprovalApproved
 	ev.ApprovalVia = "grant"

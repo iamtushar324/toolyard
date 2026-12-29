@@ -284,10 +284,12 @@ member's agent is told which admins to ask.
 `since_minutes`; `dispatch_id` for the rows of one dispatch) returns your own
 recent rows: `ts`, `tool`, `server`, `event`, `outcome` (`started`,
 `succeeded` or `failed` for a dispatch row), `dispatch_id`, `decision`,
-`reason`, `via`, `approval_id`, `decided_via`, `decided_by`. It never shows
-another agent's rows, arguments or results. Use it to check what ran after a
-lost response, before you decide to repeat anything. An `outcome_unknown`
-answer and `try_call` name the `dispatch_id` to look up.
+`reason`, `via`, `approval_id`, `decided_via`, `decided_by`, `detail`, and
+`client_session_id`, the session your client named. `include_arguments: true`
+adds what each call was aimed at. It never shows another agent's rows, or a
+call's result. Use it to check what ran after a lost response, before you
+decide to repeat anything. An `outcome_unknown` answer and `try_call` name the
+`dispatch_id` to look up.
 
 ## Other built-in tools
 

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -306,6 +307,10 @@ func (s *Service) checkGrant(ctx context.Context, token, agentID, tool string, a
 // g from the request it loads for that, so naming the decider costs no
 // extra query.
 func (s *Service) noteGrantUse(ctx context.Context, g *Grant, args map[string]any) {
+	// The use is on record already: a caller who goes away now must not
+	// leave a grant that nobody seems to have decided.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	_ = s.mutate(ctx, g.RequestID, func(r *Request) error {
 		// issued_by was stamped from this request's decider; a different
 		// user id means the request no longer names the grant's issuer, so

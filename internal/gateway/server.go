@@ -796,6 +796,17 @@ func auditWriteFailed(stage, dispatchID string, entry toolEntry, err error) {
 		"tool", entry.tool.Name, "upstream", entry.upstream, "err", err.Error())
 }
 
+// auditKept writes a row that a caller who goes away must not erase: on a
+// context of its own, with a time limit. A write that fails is logged and
+// counted under stage.
+func (g *Gateway) auditKept(ctx context.Context, stage string, entry toolEntry, e audit.Event) {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := g.audit.Write(wctx, e); err != nil {
+		auditWriteFailed(stage, "", entry, err)
+	}
+}
+
 // InFlight returns the number of tool calls currently being routed. Used
 // by /v1/health and the dashboard to spot pile-ups; it is also a quick
 // signal during a hang ("how many calls are stuck").
@@ -1924,7 +1935,7 @@ func (g *Gateway) holdAndWait(ctx context.Context, entry toolEntry, args map[str
 			Reason:       reason,
 		}
 		allowed.SetDecider(decider)
-		_ = g.audit.Write(ctx, allowed)
+		g.auditKept(ctx, "approval", entry, allowed)
 		ev.ApprovalLatencyMs = int(time.Since(holdStart).Milliseconds())
 		if req.AutoDecidedBy != "" {
 			ev.ApprovalOutcome = metrics.ApprovalAuto
@@ -2336,8 +2347,10 @@ func (g *Gateway) dispatch(ctx context.Context, entry toolEntry, args map[string
 		outcome.EventType = audit.EventCallFailed
 		outcome.ResultSummary = auditText(err.Error(), summaryMaxBytes)
 		if errors.As(err, &noNote) {
-			// Not a failed call: it was never sent.
+			// Not a failed call: it was never sent. Its row says what it
+			// was aimed at, as every refusal does.
 			outcome.Decision = "refused"
+			outcome.Arguments = auditArgs
 		}
 	} else {
 		outcome.ResultSummary = summariseResult(res)

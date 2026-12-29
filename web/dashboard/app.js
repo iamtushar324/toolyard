@@ -7790,12 +7790,12 @@ function ibValuesEl(r, k) {
   const view = (r.call_views || [])[k];
   if (!view) return null;
   const whole = !!(view.protected || view.not_in_catalog);
-  const narrowed = r.status === 'pending' ? ibNarrowed(r, k) : {};
+  const narrowed = r.status === 'pending' ? ibNarrowed(r, k) : ibDict();
   const lines = [], done = new Set();
   for (const v of view.values || []) {
     const cur = narrowed[v.param];
     if (!cur) lines.push(v);
-    else if (!done.has(v.param)) { done.add(v.param); lines.push(...ibNarrowedValues(v, cur)); }
+    else if (!done.has(v.param)) { done.add(v.param); lines.push(...ibNarrowedValues(v.param, cur)); }
   }
   const shown = whole ? lines : lines.slice(0, IB_VALUE_LINES);
   const more = lines.length - shown.length;
@@ -7809,13 +7809,28 @@ function ibValuesEl(r, k) {
     more ? el('p', { class: 'ib-warn' }, '… ' + more + ' more values are not shown here. “Parameters” shows them all.') : null);
 }
 
-// ibNarrowedValues: the lines of a parameter the owner narrowed on this card.
-function ibNarrowedValues(v, c) {
-  const line = (kind, x) => ({ param: v.param, name: v.name, kind, text: JSON.stringify(x) });
-  if ('eq' in c) return [line('exact', c.eq)];
-  if ('in' in c) return c.in.map((x) => line('one_of', x));
+// ibNarrowedValues: the lines of a parameter the owner narrowed on this card,
+// by the server's rules (callValues in internal/api/inbox_values.go).
+function ibNarrowedValues(param, c) {
+  const name = ibValueKey('', param), line = (kind, x) => ({ param, name, kind, text: JSON.stringify(x) });
+  if ('eq' in c) return ibValuesInside({ param, name, kind: 'exact' }, c.eq);
+  if ('in' in c) return c.in.flatMap((x, i) => ibValuesInside({ param, name, kind: 'one_of', choice: i + 1 }, x));
   if ('prefix' in c) return [line('starts_with', c.prefix)];
   return [c.gte !== undefined ? line('at_least', c.gte) : null, c.lte !== undefined ? line('at_most', c.lte) : null].filter(Boolean);
+}
+
+// ibValuesInside is one line like v for each value inside x, named by its path.
+function ibValuesInside(v, x) {
+  const inside = Array.isArray(x) ? x.map((e, i) => [v.name + '[' + i + ']', e])
+    : x && typeof x === 'object' ? Object.keys(x).sort().map((k) => [ibValueKey(v.name, k), x[k]]) : [];
+  return inside.length ? inside.flatMap(([name, e]) => ibValuesInside({ ...v, name }, e)) : [{ ...v, text: JSON.stringify(x) }];
+}
+
+// ibValueKey is the path of key k under the value at path. A key that could
+// pass for a path, or that is not plain ASCII, is quoted.
+function ibValueKey(path, k) {
+  if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(k)) return path + '[' + ibEscapedText(JSON.stringify(k)) + ']';
+  return path ? path + '.' + k : k;
 }
 
 function ibValueLine(v, whole) {
@@ -7825,7 +7840,7 @@ function ibValueLine(v, whole) {
   // The text is JSON, so a control character is there as \n, \t or \u0000.
   const odd = /[^\x20-\x7e]/.test(text), control = text.replace(/\\["\\/]/g, '').includes('\\');
   return el('div', { class: 'ib-val' },
-    el('div', { class: 'ib-valn' }, v.name + ' ', v.kind === 'exact' ? null : el('span', { class: 'ib-lim' }, ibValueKinds[v.kind] || v.kind)),
+    el('div', { class: 'ib-valn' }, v.name + ' ', v.kind === 'exact' ? null : el('span', { class: 'ib-lim' }, (ibValueKinds[v.kind] || v.kind) + (v.choice ? ' · choice ' + v.choice : ''))),
     text ? el('code', { class: 'ib-valt' }, ...ibMarkedText(shown)) : null,
     cut ? el('p', { class: 'ib-warn' }, '… cut here: ' + cut + ' more characters. “Parameters” shows them all.') : null,
     odd ? el('p', { class: 'ib-warn' }, 'Not only plain English characters: a marked one can look like another letter. Written out: ', el('code', { class: 'ib-valt' }, ibEscapedText(shown) + (cut ? ' …' : '')))
@@ -7845,10 +7860,12 @@ function ibEscapedText(text) {
 
 // ---- scope editor: the owner can narrow parameters, never widen them ----
 
-function ibNarrowed(r, k) { return (state.inbox.narrow[r.id] || {})[k] || {}; }
+// Keyed by parameter name: no prototype, so a parameter named "constructor"
+// is narrowed only when the owner narrowed it.
+function ibNarrowed(r, k) { return ibDict((state.inbox.narrow[r.id] || {})[k]); }
 function ibSetNarrow(r, k, p, c) {
   const all = state.inbox.narrow[r.id] = state.inbox.narrow[r.id] || {};
-  const tool = all[k] = all[k] || {};
+  const tool = all[k] = ibDict(all[k]);
   if (c === null) delete tool[p]; else tool[p] = c;
   if (!Object.keys(tool).length) delete all[k];
   const d=ibAccessDraft(r);d.narrow=all;ibSaveAccessDraft(r,d);
@@ -7868,7 +7885,7 @@ function ibParamsEl(r, t, k, editable) {
   const key = r.id + ':' + k;
   const params = Object.keys(t.params || {}).sort();
   const narrowed = ibNarrowed(r, k);
-  const req = t.requested_params || null; // set once the owner narrowed (after approval)
+  const req = ibDict(t.requested_params); // filled once the owner narrowed (after approval)
   const rows = params.map((p) => {
     const orig = t.params[p], cur = narrowed[p];
     const editing = state.inbox.editing[key + ':' + p];
@@ -7877,7 +7894,7 @@ function ibParamsEl(r, t, k, editable) {
       : 'limit' in shown ? el('span', { class: 'ib-lim' }, 'Limit')
         : 'any' in shown ? el('span', { class: 'ib-lim' }, 'Any value') : el('span', { class: 'ib-ex' }, 'Bounded');
     const value = cur ? el('span', {}, el('b', {}, ibDescribe(cur)), el('small', { class: 'ib-was' }, ' was ' + ibDescribe(orig)))
-      : req && req[p] && JSON.stringify(req[p]) !== JSON.stringify(orig) ? el('span', {}, el('b', {}, ibDescribe(orig)), el('small', { class: 'ib-was' }, ' narrowed from ' + ibDescribe(req[p])))
+      : req[p] && JSON.stringify(req[p]) !== JSON.stringify(orig) ? el('span', {}, el('b', {}, ibDescribe(orig)), el('small', { class: 'ib-was' }, ' narrowed from ' + ibDescribe(req[p])))
         : ibDescribe(orig);
     const action = editable && ibNarrowable(orig)
       ? (cur ? el('button', { class: 'ib-link', on: { click: () => ibSetNarrow(r, k, p, null) } }, 'Reset')

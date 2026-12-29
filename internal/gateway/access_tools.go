@@ -199,7 +199,7 @@ func (g *Gateway) accessTools() []toolEntry {
 			obj([]string{"server"}, map[string]any{"server": map[string]any{"type": "string", "description": "Server name, as servers.list shows it."}}),
 			g.handleServersReconnect()),
 		accessEntry("audit.mine", auditUpstream,
-			"Your own recent calls and how toolyard decided them (tool, event, outcome, decision, reason, time, dispatch_id). Pass dispatch_id to see one dispatch: its start and, when it was saved, its outcome. Pass include_arguments to see what each call was aimed at and what your owner decided, call by call. Only your rows, never another agent's; no result bodies. Read-only.",
+			"Your own recent calls and how toolyard decided them (tool, event, outcome, decision, reason, time, dispatch_id, client session). Pass dispatch_id to see one dispatch: its start and, when it was saved, its outcome. Pass include_arguments to see what each call was aimed at and what your owner decided, call by call. Only your rows, never another agent's; no result bodies. Read-only.",
 			obj(nil, map[string]any{
 				"include_arguments": map[string]any{"type": "boolean", "description": "Add each row's arguments, with secrets redacted: what the call was made with, or, on an inbox.decide row, each call of the request with its params and verdict. Default false."},
 				"dispatch_id":       map[string]any{"type": "string", "description": "Only the rows of this dispatch (exact id, e.g. from an outcome_unknown answer or try_call's dispatch_id)."},
@@ -1053,6 +1053,8 @@ type auditMineRow struct {
 	ApprovalID string `json:"approval_id,omitempty"`
 	DecidedVia string `json:"decided_via,omitempty"`
 	DecidedBy  string `json:"decided_by,omitempty"`
+	// ClientSessionID is the session that the caller's client named.
+	ClientSessionID string `json:"client_session_id,omitempty"`
 	// Detail is toolyard's own word on a call that ran under a grant (which
 	// inbox request, and how the owner decided) or that toolyard refused.
 	Detail string `json:"detail,omitempty"`
@@ -1132,7 +1134,7 @@ func (g *Gateway) handleAuditMine() directHandler {
 				TS: time.UnixMilli(e.TS).UTC().Format(time.RFC3339Nano), Tool: e.ToolName, Server: e.UpstreamName,
 				Event: e.EventType, Decision: e.Decision, Reason: e.Reason, Via: e.Via, ApprovalID: e.ApprovalID,
 				DecidedVia: e.DecidedVia, DecidedBy: e.DecidedByEmail,
-				DispatchID: audit.DispatchIDOf(e.ID),
+				DispatchID: audit.DispatchIDOf(e.ID), ClientSessionID: e.ClientSessionID,
 			}
 			if r.DispatchID != "" {
 				switch e.EventType {
