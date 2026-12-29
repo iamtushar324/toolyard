@@ -215,11 +215,7 @@ func (g *Gateway) redeemAndDispatch(ctx context.Context, entry toolEntry, args m
 		ResultSummary: grantSummary(gr),
 	}
 	allowed.SetDecider(decider)
-	// A grant that does not open a protected tool allowed nothing: dispatch
-	// refuses the call, and writes the row that says so.
-	if notByAPerson(entry, appr) == "" {
-		g.auditKept(ctx, "approval", entry, allowed)
-	}
+	g.auditApproved(ctx, entry, appr, allowed)
 	ev.ApprovalOutcome = metrics.ApprovalApproved
 	ev.ApprovalVia = "grant"
 	ev.ApprovalDecider = decider.Legacy()

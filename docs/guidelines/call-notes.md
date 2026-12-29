@@ -48,12 +48,13 @@ What decides a call to a protected tool, in this order:
 from their own notification. toolyard checks this again when the call runs.
 An approval that an operator token (a program), a learned auto-approval rule
 or a Telegram chat gave does not open a protected tool: nothing is sent, the
-audit log gets a `call.denied` row (decision `refused`) with the arguments,
-and the grant is used up. The answer's structured content has the `status`
-`approval_not_by_a_person` and `executed: false`.
+audit log gets a `call.denied` row (decision `refused`) with the arguments and
+no `call.allowed` row, and the grant is used up. The answer's structured
+content has the `status` `approval_not_by_a_person` and `executed: false`.
 
 The approval card shows the real values of such a call open, above the agent's
-own words, and marks every character that is not plain English text.
+own words, and marks every character that is not plain English text. Spaces
+stay as they are, so `"a b"` and `"a  b"` look like the two names that they are.
 
 `tools.search`,
 `inbox.check`, `policies.list` and `policies.explain` show the same answer
@@ -170,8 +171,9 @@ the arguments. That happens when:
 - toolyard has no usable signing key.
 
 The answer's structured content has the `status` `call_note_unavailable` and
-`executed: false`. A grant that let the call through is used up by a refusal.
-Ask again.
+`executed: false`. It has them also when the audit row of the refusal could not
+be saved; the answer then ends with a warning that names the dispatch. A grant
+that let the call through is used up by a refusal. Ask again.
 
 The note itself is never logged, audited or returned to the agent. No server
 configuration can set the header: a static, OAuth or identity header with

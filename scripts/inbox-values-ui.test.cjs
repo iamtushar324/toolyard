@@ -147,6 +147,37 @@ test('each value inside a choice has its own line, before and after a narrowing'
   assert.deepEqual(shows('ibAccessDraft(req).narrow={0:{plan:{eq:'+JSON.stringify(slow)+'}}};'),nested(''));
 });
 
+test('names that differ only in their white space stay apart, before and after a narrowing',()=>{
+  const plan={'a b':1,'a  b':2,'a   b ':3},names=['plan["a   b "]','plan["a  b"]','plan["a b"]'];
+  const line=(name,text,choice)=>({param:'plan',name,kind:'one_of',text,choice});
+  const req=item({plan:{in:['none',plan]},'x  y':{eq:'p  q'},'x y':{eq:'p q'}},{protected:'ask',values:[line('plan','"none"',1),...names.map((n,i)=>line(n,String(3-i),2)),value('x  y','"p  q"'),value('x y','"p q"')]},{});
+  const tool=req.tools[0];tool.target='release  one';tool.expected_effects='';
+  const open="state.inbox.openParams={'rq_values:c1':true};";
+  const shown=(tree)=>ofClass(ofClass(tree,'ib-values')[0],'ib-valn').map(text);
+  const before=card(req,open),after=card(req,open+'ibAccessDraft(req).narrow={0:{plan:{eq:'+JSON.stringify(plan)+'}}};');
+  assert.deepEqual(shown(before),['plan One of · choice 1',...names.map(n=>n+' One of · choice 2'),'x  y ','x y ']);
+  assert.deepEqual(shown(after),[...names.map(n=>n+' '),'x  y ','x y ']);
+  for(const tree of [before,after]){
+    const [params]=ofClass(tree,'ib-params');
+    assert.deepEqual(nodes(params,n=>n.tag==='tr').map(row=>text(row.children[0])),['plan','x  y','x y']);
+    assert.match(text(params),/p  qExact/);
+    assert.deepEqual(nodes(ofClass(tree,'ib-trow')[0],n=>n.tag==='dd').map(text),['release  one']);
+    // What keeps its white space must have none that is only layout.
+    const kept=[...ofClass(tree,'ib-valt'),...ofClass(tree,'ib-was'),...nodes(tree,n=>n.tag==='td'||n.tag==='dd')];
+    for(const n of kept) assert.ok(!/^\s|\n/.test(text(n)),'stray white space in '+JSON.stringify(text(n)));
+  }
+  assert.deepEqual(ofClass(after,'ib-was').map(text),['was one of '+JSON.stringify(['none',plan])]);
+});
+
+test('the page shows that white space',()=>{
+  const css=fs.readFileSync(path.join(__dirname,'../web/dashboard/style.css'),'utf8').replace(/\/\*[^]*?\*\//g,'');
+  const rules=[...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([,selectors,body])=>({selectors:selectors.split(',').map(s=>s.trim()),space:(body.match(/white-space:\s*([a-z-]+)/)||[])[1]})).filter(r=>r.space);
+  for(const target of ['.ib-valn','.ib-valt','.ib-params td','.ib-facts dd','.ib-tsum','.ib-flagwhy','.ib-tycard p']){
+    const set=rules.filter(r=>r.selectors.some(s=>s===target||s.startsWith(target+':')));
+    assert.deepEqual(set.map(r=>r.space),['pre-wrap'],target);
+  }
+});
+
 test('any other call looks as before',()=>{
   for(const extra of [{},{call_views:undefined}]){
     const tree=card(item({email:{prefix:'ada'}},null,extra));

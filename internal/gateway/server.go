@@ -1935,7 +1935,7 @@ func (g *Gateway) holdAndWait(ctx context.Context, entry toolEntry, args map[str
 			Reason:       reason,
 		}
 		allowed.SetDecider(decider)
-		g.auditKept(ctx, "approval", entry, allowed)
+		g.auditApproved(ctx, entry, busApproval(req), allowed)
 		ev.ApprovalLatencyMs = int(time.Since(holdStart).Milliseconds())
 		if req.AutoDecidedBy != "" {
 			ev.ApprovalOutcome = metrics.ApprovalAuto
@@ -2376,6 +2376,19 @@ func (g *Gateway) dispatch(ctx context.Context, entry toolEntry, args map[string
 			auditWriteFailed("outcome_retry", dispatchID, entry, auditErr)
 		}
 	}
+	if noNote != nil {
+		// The call was never sent, so its outcome is known, also when its
+		// row could not be saved: the answer only warns of that.
+		warning := ""
+		if auditErr != nil {
+			warning = auditMissingWarning(dispatchID)
+		}
+		res := withDispatchID(noNoteResult(entry, agentID, noNote.cause, warning, ev), dispatchID)
+		if auditErr != nil {
+			markAuditMissing(res, warning+" Nothing was sent.")
+		}
+		return res, nil
+	}
 	auditMissing := false
 	if auditErr != nil {
 		if !isReadOnlyTool(entry) {
@@ -2388,9 +2401,6 @@ func (g *Gateway) dispatch(ctx context.Context, entry toolEntry, args map[string
 		// A read changes nothing, so its result is safe to hand back; it
 		// only carries a warning that the record is missing (TEC-1816).
 		auditMissing = true
-	}
-	if noNote != nil {
-		return withDispatchID(noNoteResult(entry, agentID, noNote.cause, ev), dispatchID), nil
 	}
 	if err != nil {
 		ev.Outcome = metrics.OutcomeError
@@ -2421,8 +2431,7 @@ func (g *Gateway) dispatch(ctx context.Context, entry toolEntry, args map[string
 		// Only the metadata carries the warning: the content and the
 		// structured content stay exactly as the upstream sent them, so
 		// code mode decodes the same value (it surfaces the warning itself).
-		res.Meta.AdditionalFields[AuditMissingMarker] = true
-		res.Meta.AdditionalFields[WarningMarker] = "Warning: the audit record for dispatch " + dispatchID + " was not saved. The result is complete."
+		markAuditMissing(res, auditMissingWarning(dispatchID)+" The result is complete.")
 	}
 	return res, nil
 }
@@ -2430,13 +2439,25 @@ func (g *Gateway) dispatch(ctx context.Context, entry toolEntry, args map[string
 // DispatchIDMarker is the result metadata key that names the dispatch a
 // result came from, so a caller (code mode's try_call) can look the call
 // up with audit.mine dispatch_id=… . AuditMissingMarker (value true) says
-// the completion audit row of a read-only call was not saved, and
-// WarningMarker carries the text that says so.
+// the completion audit row of a read-only call, or of a call that was not
+// sent, was not saved, and WarningMarker carries the text that says so.
 const (
 	DispatchIDMarker   = codemode.DispatchIDMarker
 	AuditMissingMarker = codemode.AuditMissingMarker
 	WarningMarker      = codemode.WarningMarker
 )
+
+// auditMissingWarning says that the completion row of a dispatch is missing.
+func auditMissingWarning(dispatchID string) string {
+	return "Warning: the audit record for dispatch " + dispatchID + " was not saved."
+}
+
+// markAuditMissing puts warning into the metadata of res, a result of
+// withDispatchID.
+func markAuditMissing(res *mcp.CallToolResult, warning string) {
+	res.Meta.AdditionalFields[AuditMissingMarker] = true
+	res.Meta.AdditionalFields[WarningMarker] = warning
+}
 
 // withDispatchID is res with the dispatch id in its metadata. It copies
 // the result and its metadata map, so a handler that returns a shared

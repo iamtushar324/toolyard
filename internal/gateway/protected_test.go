@@ -14,11 +14,15 @@ import (
 
 	"github.com/tusharbhardwaj/toolyard/internal/access"
 	"github.com/tusharbhardwaj/toolyard/internal/actor"
+	"github.com/tusharbhardwaj/toolyard/internal/approval"
 	"github.com/tusharbhardwaj/toolyard/internal/audit"
 	"github.com/tusharbhardwaj/toolyard/internal/callnote"
+	"github.com/tusharbhardwaj/toolyard/internal/codemode"
+	"github.com/tusharbhardwaj/toolyard/internal/inbox"
 	"github.com/tusharbhardwaj/toolyard/internal/jobs"
 	"github.com/tusharbhardwaj/toolyard/internal/metrics"
 	"github.com/tusharbhardwaj/toolyard/internal/policy"
+	"github.com/tusharbhardwaj/toolyard/internal/store/storetest"
 )
 
 // rowsWith are the rows that hold text in their arguments.
@@ -121,6 +125,91 @@ func TestProtectedToolNeedsAPersonsOwnDecision(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// decidedInLine calls tool on the approval bus with an in-line wait, lets d
+// allow it while the call waits, and returns the approval once its result is
+// on record, and what the caller that waited got.
+func (f *noteFixture) decidedInLine(t *testing.T, tool string, d actor.Decider) (*approval.Request, *mcp.CallToolResult) {
+	t.Helper()
+	f.legacyBus()
+	f.gw.inLineWait = 5 * time.Second
+	f.bus.SetExecutor(f.gw)
+	ctx := context.Background()
+	answer := make(chan *mcp.CallToolResult, 1)
+	go func() {
+		res, _ := f.gw.RouteCall(f.agent, "test", tool, map[string]any{ReasonField: testReason, "service": "web"})
+		answer <- res
+	}()
+	var pending []approval.Request
+	for deadline := time.Now().Add(5 * time.Second); len(pending) == 0 && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		pending, _ = f.bus.ListPendingByAgent(ctx, "ag_ana")
+	}
+	if len(pending) != 1 {
+		t.Fatalf("%d pending approvals", len(pending))
+	}
+	if _, err := f.bus.DecideAs(ctx, pending[0].ID, approval.StatusAllowed, d); err != nil {
+		t.Fatal(err)
+	}
+	var res *mcp.CallToolResult
+	select {
+	case res = <-answer:
+	case <-time.After(30 * time.Second):
+	}
+	req, err := f.bus.Get(ctx, pending[0].ID)
+	if err != nil || res == nil || req.ResultExecutedAt == 0 {
+		t.Fatalf("answer %v, approval %+v (%v)", res, req, err)
+	}
+	return req, res
+}
+
+// A call can wait in line for its decision on the approval bus. The audit log
+// then says one thing about that decision: that it let the call run, or that
+// it did not count. In the second case the caller gets the refusal itself.
+func TestDecisionInLineIsAllowedOrRefused(t *testing.T) {
+	const tool = "rel.start_release"
+	operator := ana
+	operator.Via = actor.ViaOperator
+	for _, tc := range []struct {
+		name            string
+		d               actor.Decider
+		allowed, denied int
+		state           string
+	}{
+		{"dashboard", ana, 1, 0, "succeeded"},
+		{"operator token", operator, 0, 1, "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newNoteFixture(t)
+			req, res := f.decidedInLine(t, tool, tc.d)
+			allowed, denied := f.rows(t, audit.EventCallAllowed, tool), f.rows(t, audit.EventCallDenied, tool)
+			if len(allowed) != tc.allowed || len(denied) != tc.denied || req.ExecutionState != tc.state {
+				t.Fatalf("allowed rows %+v, denied rows %+v, execution %s", allowed, denied, req.ExecutionState)
+			}
+			for _, r := range append(allowed, denied...) {
+				if r.ApprovalID != req.ID {
+					t.Errorf("row %+v names another approval than %s", r, req.ID)
+				}
+			}
+			if n := len(f.up.calls(t)); n != tc.allowed {
+				t.Fatalf("%d calls reached the upstream, want %d", n, tc.allowed)
+			}
+			if tc.denied == 0 {
+				if res.IsError || !strings.Contains(textOf(res), "ran ") {
+					t.Fatalf("answer = %s", textOf(res))
+				}
+				return
+			}
+			want := map[string]any{"status": statusNotByAPerson, "executed": false, "tool": tool, "message": textOf(res)}
+			if !res.IsError || !strings.Contains(textOf(res), "an operator token approved the call. Nothing was sent.") || !reflect.DeepEqual(structured(t, res), want) {
+				t.Fatalf("answer = %s, structured %v", textOf(res), res.StructuredContent)
+			}
+			if denied[0].Decision != "refused" {
+				t.Errorf("row = %+v", denied[0])
+			}
+			mustNameOwnerAndSession(t, denied[0])
+		})
 	}
 }
 
@@ -398,7 +487,7 @@ func TestRefusalsSayThatNothingRan(t *testing.T) {
 	f := newNoteFixture(t)
 	entry := f.gw.tools["rel.start_release"]
 	for status, res := range map[string]*mcp.CallToolResult{
-		statusNoCallNote:   noNoteResult(entry, "ag_ana", callnote.ErrOff, &metrics.Event{}),
+		statusNoCallNote:   noNoteResult(entry, "ag_ana", callnote.ErrOff, "", &metrics.Event{}),
 		statusNotByAPerson: f.gw.refuseNotByAPerson(f.agent, entry, nil, "ag_ana", testReason, "apr_1", "an operator token approved the call", &metrics.Event{}),
 	} {
 		want := map[string]any{"status": status, "executed": false, "tool": "rel.start_release", "message": textOf(res)}
@@ -498,6 +587,79 @@ func TestNoNoteAtTheLastMoment(t *testing.T) {
 	if err := error(&noNoteError{cause: callnote.ErrTooLarge}); !errors.As(err, &none) || !errors.Is(err, callnote.ErrTooLarge) {
 		t.Errorf("noNoteError hides its cause")
 	}
+}
+
+// The call never ran either when the row that says so cannot be saved. The
+// answer, the grant, the held call and the job all say that, and the answer
+// warns that the row is missing.
+func TestNoNoteAndNoRowOfIt(t *testing.T) {
+	storetest.SkipUnlessSQLite(t) // the trigger is in SQLite's words
+	const tool = "rel.start_release"
+	args := map[string]any{"service": "web"}
+	setup := func(t *testing.T) *noteFixture {
+		t.Helper()
+		f := newNoteFixture(t)
+		// Every completion row of the server's tools fails, the retry's too.
+		if _, err := f.db.Exec(`CREATE TRIGGER fail_audit BEFORE INSERT ON audit_events
+			WHEN NEW.id LIKE '%.completed' AND NEW.tool_name LIKE 'rel.%' BEGIN SELECT RAISE(ABORT,'test failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+		f.gw.callNotes = &failingNotes{CallNoter: f.notes, left: 1}
+		return f
+	}
+	check := func(t *testing.T, f *noteFixture, res *mcp.CallToolResult) {
+		t.Helper()
+		started := f.rows(t, "call.dispatch", tool)
+		if n := len(f.rows(t, audit.EventCallFailed, tool)); len(started) != 1 || n != 0 {
+			t.Fatalf("%d dispatch rows, %d failed rows", len(started), n)
+		}
+		if n := len(f.up.calls(t)); n != 0 {
+			t.Fatalf("%d calls reached the upstream", n)
+		}
+		id := audit.DispatchIDOf(started[0].ID)
+		warning := "Warning: the audit record for dispatch " + id + " was not saved."
+		s := structured(t, res)
+		if !res.IsError || s["status"] != statusNoCallNote || s["executed"] != false || s["message"] != textOf(res) ||
+			!strings.Contains(textOf(res), "Nothing was sent.") || !strings.HasSuffix(textOf(res), warning) {
+			t.Errorf("answer = %s, structured %v", textOf(res), s)
+		}
+		if res.Meta == nil {
+			t.Fatal("the answer has no metadata")
+		}
+		meta := res.Meta.AdditionalFields
+		if meta[DispatchIDMarker] != id || meta[AuditMissingMarker] != true || meta[WarningMarker] != warning+" Nothing was sent." || meta[codemode.OutcomeUnknownMarker] != nil {
+			t.Errorf("metadata = %v", meta)
+		}
+	}
+
+	t.Run("grant", func(t *testing.T) {
+		f := setup(t)
+		tok, gr := f.grant(t, tool, args, ana)
+		check(t, f, f.call(t, f.agent, tool, map[string]any{"service": "web", GrantField: tok}))
+		if x, err := f.svc.Execution(context.Background(), gr.ID, "ag_ana"); err != nil || x.State != inbox.ExecutionFailed {
+			t.Errorf("execution = %+v (%v)", x, err)
+		}
+	})
+	t.Run("approval bus", func(t *testing.T) {
+		f := setup(t)
+		req, res := f.decidedInLine(t, tool, ana)
+		check(t, f, res)
+		if req.ExecutionState != "failed" {
+			t.Errorf("execution = %s", req.ExecutionState)
+		}
+	})
+	t.Run("job", func(t *testing.T) {
+		f := setup(t)
+		f.setPolicy(t, "tool", tool, "allow")
+		id := jobIDOf(t, f.call(t, f.agent, MetaJobsStart, map[string]any{"tool": tool, "arguments": args}))
+		done, _, err := f.gw.jobs.WaitFor(context.Background(), []string{id}, false, 30*time.Second)
+		if err != nil || len(done) != 1 || done[0].Status != jobs.StatusFailed || !done[0].NothingRan {
+			t.Fatalf("job = %+v (%v)", done, err)
+		}
+		if n := len(f.up.calls(t)); n != 0 {
+			t.Fatalf("%d calls reached the upstream", n)
+		}
+	})
 }
 
 // An id above 2^53 stays the same id in the held call, the note and the log.

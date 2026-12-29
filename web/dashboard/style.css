@@ -801,7 +801,7 @@ code { background: var(--bg); padding: 1px 4px; border-radius: 3px; font-size: 1
 .ib-flagwhy { margin: 0; color: var(--danger); font-size: 14px; }
 .ib-rowlinks { display: flex; gap: 18px; flex-wrap: wrap; }
 .ib-params td { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-word; overflow-wrap: anywhere; }
-.ib-params td:first-child { color: var(--muted); white-space: nowrap; }
+.ib-params td:first-child { color: var(--muted); }
 .ib-lim, .ib-ex { font-size: 10.5px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
 .ib-lim { color: var(--warn); } .ib-ex { color: var(--muted); }
 .ib-actions { display: flex; flex-direction: column; gap: 10px; }
@@ -853,7 +853,7 @@ code { background: var(--bg); padding: 1px 4px; border-radius: 3px; font-size: 1
 .ib-was { display: block; color: var(--muted); font-weight: 400; font-size: 12px; overflow-wrap: anywhere; }
 .ib-params { overflow-x: auto; }
 .ib-params table { width: 100%; min-width: 0; table-layout: fixed; }
-.ib-params td:first-child { width: 7.5em; white-space: normal; }
+.ib-params td:first-child { width: 7.5em; }
 .ib-pmeta { display: flex; gap: 14px; align-items: center; margin-top: 3px; }
 .ib-pmeta .ib-link { font-size: 13px; }
 .ib-nrow td { padding-top: 0; }
@@ -861,7 +861,10 @@ code { background: var(--bg); padding: 1px 4px; border-radius: 3px; font-size: 1
 .ib-values.whole { border-color: var(--warn); }
 .ib-valhd { margin: 0; font-size: 13.5px; font-weight: 600; }
 .ib-valn { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
-.ib-valt { display: block; font: 14px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ib-valt { display: block; font: 14px ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+/* What a call does keeps its white space: "a b" and "a  b" are two names, and
+   without this they look the same. */
+.ib-valn, .ib-valt, .ib-params td, .ib-facts dd, .ib-tsum, .ib-flagwhy, .ib-tycard p { white-space: pre-wrap; }
 .ib-odd { unicode-bidi: isolate; padding: 0 2px; border-radius: 3px; background: var(--danger); color: #fff; }
 .ib-narrow { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; margin: 4px 0 8px; border-radius: 12px; background: var(--bg-elev-2); border: 1px solid var(--border); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; animation: ib-rise 0.25s ease both; }
 .ib-narrow input[type="text"], .ib-narrow input[type="number"] { font: 14px ui-monospace, SFMono-Regular, Menlo, monospace; }

@@ -209,6 +209,16 @@ func notByAPerson(entry toolEntry, appr *callnote.Approval) string {
 	return ""
 }
 
+// auditApproved writes allowed, the row of a decision that lets a call run.
+// An approval that does not open a protected tool (notByAPerson) allowed
+// nothing, so it gets no such row: dispatch refuses that call, and writes the
+// row that says so.
+func (g *Gateway) auditApproved(ctx context.Context, entry toolEntry, appr *callnote.Approval, allowed audit.Event) {
+	if notByAPerson(entry, appr) == "" {
+		g.auditKept(ctx, "approval", entry, allowed)
+	}
+}
+
 // refuseNotByAPerson is the terminal outcome of a call to a protected tool
 // whose approval does not count (notByAPerson): nothing is sent.
 func (g *Gateway) refuseNotByAPerson(ctx context.Context, entry toolEntry, args map[string]any,
@@ -316,19 +326,24 @@ func (g *Gateway) refuseWithoutNote(ctx context.Context, entry toolEntry, args m
 		EventType: audit.EventCallFailed, AgentID: agentID, Decision: "refused", Reason: reason, ApprovalID: approvalID,
 		ResultSummary: (&noNoteError{cause: cause}).Error(),
 	})
-	return noNoteResult(entry, agentID, cause, ev)
+	return noNoteResult(entry, agentID, cause, "", ev)
 }
 
 // noNoteResult is the answer to a call that was not sent for want of a note.
-func noNoteResult(entry toolEntry, agentID string, cause error, ev *metrics.Event) *mcp.CallToolResult {
+// warning, when there is one, ends its text.
+func noNoteResult(entry toolEntry, agentID string, cause error, warning string, ev *metrics.Event) *mcp.CallToolResult {
 	why, next, known := noteProblem(cause)
 	if !known {
 		log.Printf("call-note: tool=%s upstream=%s agent=%s refused: %v", entry.tool.Name, entry.upstream, agentID, cause)
 	}
 	ev.Outcome = metrics.OutcomeError
 	ev.ErrorClass = "call_note"
-	return nothingSent(entry, statusNoCallNote, fmt.Sprintf("%s needs a signed note of who makes the call, and toolyard could not make one: %s. Nothing was sent. %s",
-		entry.tool.Name, why, next))
+	text := fmt.Sprintf("%s needs a signed note of who makes the call, and toolyard could not make one: %s. Nothing was sent. %s",
+		entry.tool.Name, why, next)
+	if warning != "" {
+		text += " " + warning
+	}
+	return nothingSent(entry, statusNoCallNote, text)
 }
 
 // auditRefusedCall writes e, the row of a call that did not run, with the
