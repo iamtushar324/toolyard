@@ -169,6 +169,19 @@ func (g *Gateway) coach(ctx context.Context, entry toolEntry, args map[string]an
 	return res
 }
 
+// grantSummary names the decision behind a grant on its call.allowed row:
+// the inbox request, the call in it, and how the owner decided.
+func grantSummary(gr *inbox.Grant) string {
+	s := "inbox request " + gr.RequestID
+	if gr.CallID != "" {
+		s += ", call " + gr.CallID
+	}
+	if gr.IssuedVia != "" {
+		s += ", approved via " + gr.IssuedVia
+	}
+	return s
+}
+
 // redeemAndDispatch runs a restricted call under a grant.
 func (g *Gateway) redeemAndDispatch(ctx context.Context, entry toolEntry, args map[string]any, agentID, reason, token string, ev *metrics.Event) (*mcp.CallToolResult, error) {
 	if agentID == "" {
@@ -211,6 +224,8 @@ func (g *Gateway) redeemAndDispatch(ctx context.Context, entry toolEntry, args m
 		Decision:     "grant",
 		Reason:       reason,
 		ApprovalID:   gr.ID,
+		// The grant id alone does not lead a reader back to the decision.
+		ResultSummary: grantSummary(gr),
 	}
 	allowed.SetDecider(decider)
 	_ = g.audit.Write(ctx, allowed)
@@ -221,7 +236,7 @@ func (g *Gateway) redeemAndDispatch(ctx context.Context, entry toolEntry, args m
 	if gr.CreatedAt > 0 {
 		ev.ApprovalLatencyMs = int(time.Now().UnixMilli() - gr.CreatedAt)
 	}
-	result, dispatchErr := g.dispatch(ctx, entry, args, agentID, reason, gr.ID, ev)
+	result, dispatchErr := g.dispatch(withCallApproval(ctx, grantApproval(gr, args)), entry, args, agentID, reason, gr.ID, ev)
 	state, detail := inbox.ExecutionSucceeded, ""
 	if dispatchErr != nil || ev.ErrorClass == "upstream" || ev.ErrorClass == "audit_outcome_unknown" {
 		state, detail = inbox.ExecutionUnknown, "upstream transport failed after dispatch; inspect upstream state before any new permission"

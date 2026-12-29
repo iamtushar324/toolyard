@@ -449,6 +449,9 @@ func (g *Gateway) recheckJob(ctx context.Context, c jobCall) string {
 	d := g.decide(c.entry, c.agentID, c.intent, c.reason, c.args)
 	switch {
 	case d.Action == policy.ActionDeny:
+		denied := audit.Event{EventType: audit.EventCallDenied, AgentID: c.agentID, Decision: string(d.Action), Reason: c.reason}
+		denied.SetDecider(actor.Decider{Via: actor.ViaPolicy, Ref: d.RuleID})
+		g.auditRefusedCall(ctx, c.entry, c.args, denied)
 		return "denied by policy before the job started; nothing ran: " + d.Reason
 	case d.Action != policy.ActionAllow && !c.grant:
 		return "the call needs approval now (the policy changed while the job waited); nothing ran: ask with inbox.request"

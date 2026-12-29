@@ -486,6 +486,9 @@ func (s *Service) Submit(ctx context.Context, agentID string, sub *Submission) (
 		r.ExpiresAt = now.Add(UpdateTTL).UnixMilli()
 	}
 	r.DryRunCount, _ = s.countDryRunsTitled(ctx, agentID, r.Title)
+	if from, ok := actor.RaiserFrom(ctx); ok {
+		r.ClientSessionID, r.ClientSessionClaimed, r.ClientKind = from.ClientSessionID, from.ClientSessionClaimed, from.ClientKind
+	}
 	r.addActivity(r.CreatedAt, "Sent by "+s.agentName(ctx, agentID))
 	if r.DryRunCount > 0 {
 		r.addActivity(r.CreatedAt, fmt.Sprintf("%d dry run%s before sending", r.DryRunCount, plural(r.DryRunCount)))

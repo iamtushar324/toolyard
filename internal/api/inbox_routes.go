@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"sort"
@@ -384,20 +385,63 @@ func (s *Server) inboxDecide(w http.ResponseWriter, r *http.Request, uid, id str
 		return
 	}
 	if s.audit != nil && !req.Replayed {
-		// The recorded decider: the person, and passkey when one signed
-		// the decision.
-		ev := audit.Event{
-			EventType:  "inbox.decide",
-			AgentID:    req.AgentID,
-			Decision:   body.Action,
-			Reason:     body.Note,
-			ApprovalID: req.ID,
-		}
-		ev.SetDecider(req.Decider())
-		_ = s.audit.Write(r.Context(), ev)
+		_ = s.audit.Write(r.Context(), s.inboxDecideEvent(r.Context(), req, body.Action, body.Note))
 	}
 	card := s.cardFor(r.Context(), req, s.agentNames(r.Context(), uid), map[string]*inbox.Session{})
 	writeJSON(w, http.StatusOK, map[string]any{"request": card})
+}
+
+// decidedCall is one tool call of a decided inbox request, as its
+// inbox.decide audit row names it.
+type decidedCall struct {
+	CallID string `json:"call_id"`
+	Tool   string `json:"tool"`
+	// Params is null for a call to a personal GitHub tool: only its owner
+	// may read what it says (visibleAudit), and every admin reads this row.
+	Params map[string]inbox.Constraint `json:"params"`
+	// Requested are the agent's own params when the owner narrowed them.
+	Requested map[string]inbox.Constraint `json:"requested_params,omitempty"`
+	Verdict   string                      `json:"verdict"`
+	GrantID   string                      `json:"grant_id,omitempty"`
+}
+
+// inboxDecideEvent is the inbox.decide audit row of a decision on req,
+// whichever route it came by: who raised the request (the agent, its owner
+// and the session it named), who decided it and how (the recorded decider:
+// the person, and passkey when one signed), and, for each call of the
+// request, what it was for and what was decided. A call that never ran has
+// no other row that says so.
+func (s *Server) inboxDecideEvent(ctx context.Context, req *inbox.Request, action, reason string) audit.Event {
+	ev := audit.Event{EventType: "inbox.decide", AgentID: req.AgentID, Decision: action, Reason: reason, ApprovalID: req.ID}
+	ev.SetDecider(req.Decider())
+	ev.AgentSessionID = req.SessionID
+	ev.ClientSessionID, ev.ClientSessionClaimed, ev.ClientKind = req.ClientSessionID, req.ClientSessionClaimed, req.ClientKind
+	if s.identity != nil {
+		if ag, err := s.identity.AgentByID(ctx, req.AgentID); err == nil {
+			ev.AgentName, ev.AgentKind = ag.Name, ag.Kind
+			ev.OwnerUserID, ev.OwnerEmail, ev.OwnerName = ag.Owner, ag.OwnerEmail, ag.OwnerName()
+		}
+	}
+	var calls []decidedCall
+	for _, t := range req.Tools {
+		c := decidedCall{CallID: t.CallID, Tool: t.Tool, Params: t.Params, Requested: t.Requested, GrantID: t.GrantID}
+		switch t.Decision {
+		case inbox.ToolAllowed:
+			c.Verdict = "allowed"
+		case inbox.ToolRefused:
+			c.Verdict = "rejected"
+		default:
+			continue // not decided: a snooze
+		}
+		if personalGitHubTool(t.Tool) {
+			c.Params, c.Requested = nil, nil
+		}
+		calls = append(calls, c)
+	}
+	if len(calls) > 0 {
+		ev.Arguments, _ = json.Marshal(map[string]any{"calls": calls})
+	}
+	return ev
 }
 
 func (s *Server) inboxSummarize(w http.ResponseWriter, r *http.Request, id string) {
@@ -703,9 +747,7 @@ func (s *Server) inboxBatch(w http.ResponseWriter, r *http.Request, uid string) 
 		}
 		done++
 		if s.audit != nil {
-			ev := audit.Event{EventType: "inbox.decide", AgentID: req.AgentID, Decision: body.Action, Reason: "batch", ApprovalID: req.ID}
-			ev.SetDecider(req.Decider())
-			_ = s.audit.Write(r.Context(), ev)
+			_ = s.audit.Write(r.Context(), s.inboxDecideEvent(r.Context(), req, body.Action, "batch"))
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"done": done, "failed": failed})
@@ -741,17 +783,9 @@ func (s *Server) inboxDecideByToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.audit != nil {
-		// The token's bound recipient (or an anonymous push tap), as the
-		// inbox recorded it.
-		ev := audit.Event{
-			EventType:  "inbox.decide",
-			AgentID:    req.AgentID,
-			Decision:   body.Action,
-			Reason:     "notification",
-			ApprovalID: req.ID,
-		}
-		ev.SetDecider(req.Decider())
-		_ = s.audit.Write(r.Context(), ev)
+		// The decider is the token's bound recipient (or an anonymous push
+		// tap), as the inbox recorded it.
+		_ = s.audit.Write(r.Context(), s.inboxDecideEvent(r.Context(), req, body.Action, "notification"))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": req.Status, "snoozed_until": req.SnoozedUntil, "answer": req.Answer})
 }

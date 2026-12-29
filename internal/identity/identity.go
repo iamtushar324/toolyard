@@ -47,6 +47,7 @@ var (
 	ErrInvalidStatus     = errors.New("status must be active or blocked")
 	ErrEnrollNotFound    = errors.New("enrollment code not found or expired")
 	ErrAgentTokenInvalid = errors.New("agent token invalid")
+	ErrAgentNotFound     = errors.New("no such agent")
 	// ErrIdentityAgent: the generic agent actions (rotate, disable, enable,
 	// delete) refuse a user's identity agent; identitykeys owns its
 	// lifecycle so the registry stays in step with the token.
@@ -1109,6 +1110,27 @@ func (s *Service) VerifyAgentToken(ctx context.Context, token string) (*Agent, e
 	}
 	_, _ = s.db.ExecContext(ctx, `UPDATE agents SET last_seen = ? WHERE id = ?`,
 		time.Now().UnixMilli(), ag.ID)
+	return &ag, nil
+}
+
+// AgentByID returns an agent, enabled or not, with its owner's details,
+// whoever owns it: a record of what an agent did names it that way.
+// ErrAgentNotFound when there is none.
+func (s *Service) AgentByID(ctx context.Context, id string) (*Agent, error) {
+	var ag Agent
+	var disabled int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT a.id, a.name, a.owner_user, a.kind, COALESCE(a.disabled,0),
+                COALESCE(u.email,''), COALESCE(u.display_name,''), COALESCE(u.username,'')
+         FROM agents a LEFT JOIN users u ON u.id = a.owner_user WHERE a.id = ?`, id).
+		Scan(&ag.ID, &ag.Name, &ag.Owner, &ag.Kind, &disabled, &ag.OwnerEmail, &ag.OwnerDisplayName, &ag.OwnerUsername)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrAgentNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	ag.Disabled = disabled != 0
 	return &ag, nil
 }
 

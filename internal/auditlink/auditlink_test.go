@@ -98,6 +98,10 @@ func TestAuditLink_CreateAndDecideRows(t *testing.T) {
 	if decided.Decision != approval.StatusAllowed {
 		t.Errorf("decide row decision = %q, want allowed", decided.Decision)
 	}
+	// What was decided: the only row that says so when the call is denied.
+	if string(decided.Arguments) != `{"k":"github.create_issue"}` {
+		t.Errorf("decide row arguments = %s", decided.Arguments)
+	}
 	if decided.DecidedByUserID != "u_dec" || decided.DecidedByEmail != d.Email || decided.DecidedByName != "Dec" ||
 		decided.DecidedVia != actor.ViaDashboard || decided.DeciderRef != "sess_1" {
 		t.Errorf("decide row decider = %q/%q/%q via %q ref %q", decided.DecidedByUserID, decided.DecidedByEmail,
@@ -207,8 +211,8 @@ func TestAuditLinkEventFor_IgnoresUnknownAndNilRaiser(t *testing.T) {
 		t.Fatal("unknown event type produced a row")
 	}
 	ev, ok := EventFor(req, "approval.decide")
-	if !ok || ev.Raiser != (actor.Raiser{}) || ev.AgentID != "ag_x" {
-		t.Fatalf("decide without RaisedBy: ok=%v ev=%+v", ok, ev)
+	if !ok || ev.Raiser != (actor.Raiser{}) || ev.AgentID != "ag_x" || ev.Arguments != nil {
+		t.Fatalf("decide without RaisedBy or arguments: ok=%v ev=%+v", ok, ev)
 	}
 	if ev.DecidedVia != actor.ViaAutoRule || ev.DeciderRef != "ar_1" {
 		t.Errorf("legacy rule decider not mapped: via=%q ref=%q", ev.DecidedVia, ev.DeciderRef)

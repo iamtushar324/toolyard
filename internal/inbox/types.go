@@ -212,6 +212,12 @@ type Request struct {
 	Status    string `json:"status"`
 	Urgency   string `json:"urgency"`
 	RelatedID string `json:"related_id,omitempty"`
+	// ClientSessionID is the client's own session the item was sent from
+	// (actor.Raiser), Claimed when it is only the caller's word, and
+	// ClientKind the client. They are for the audit trail, not for checks.
+	ClientSessionID      string `json:"client_session_id,omitempty"`
+	ClientSessionClaimed bool   `json:"client_session_claimed,omitempty"`
+	ClientKind           string `json:"client_kind,omitempty"`
 
 	Title       string        `json:"title"`
 	Summary     string        `json:"summary"`

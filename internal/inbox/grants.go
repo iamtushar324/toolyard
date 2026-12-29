@@ -69,6 +69,28 @@ type Grant struct {
 	// inbox.decide audit row names. Only Redeem fills them.
 	IssuedByEmail string `json:"-"`
 	IssuedByName  string `json:"-"`
+	// IssuedVia is the instrument the owner decided the request with
+	// (actor.Decider.Via) and IssuedAt when (unix ms). Only Redeem fills
+	// them; both stay empty when the request's record cannot be read.
+	IssuedVia string `json:"-"`
+	IssuedAt  int64  `json:"-"`
+}
+
+// Exact reports whether the approval named this very call: the grant pins
+// each of its parameters to one value (eq), and args holds exactly those
+// parameters. A grant with a bound the agent filled in (in, prefix, a range,
+// a limit), or with a parameter the call leaves out, is not exact.
+func (g *Grant) Exact(args map[string]any) bool {
+	if len(args) != len(g.Params) {
+		return false
+	}
+	for k, c := range g.Params {
+		if _, ok := args[k]; !ok || c.Op != "eq" {
+			return false
+		}
+	}
+	ok, _ := MatchArgs(g.Params, args)
+	return ok
 }
 
 // Decider is who authorised a call run under g: the grant is the
@@ -280,8 +302,9 @@ func (s *Service) checkGrant(ctx context.Context, token, agentID, tool string, a
 }
 
 // noteGrantUse records the use on the request's activity timeline, and
-// copies the issuer's email and name onto g from the request it loads for
-// that, so naming the decider costs no extra query.
+// copies the issuer's email and name, and how and when they decided, onto
+// g from the request it loads for that, so naming the decider costs no
+// extra query.
 func (s *Service) noteGrantUse(ctx context.Context, g *Grant, args map[string]any) {
 	_ = s.mutate(ctx, g.RequestID, func(r *Request) error {
 		// issued_by was stamped from this request's decider; a different
@@ -289,6 +312,7 @@ func (s *Service) noteGrantUse(ctx context.Context, g *Grant, args map[string]an
 		// leave the fields empty rather than name someone else.
 		if d := r.Decider(); d.UserID == g.IssuedBy {
 			g.IssuedByEmail, g.IssuedByName = d.Email, d.Name
+			g.IssuedVia, g.IssuedAt = d.Via, r.DecidedAt
 		}
 		text := "Used " + g.Tool
 		for k, c := range g.Params {

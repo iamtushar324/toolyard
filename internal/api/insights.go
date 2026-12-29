@@ -198,6 +198,9 @@ func (s *Server) insightsToolPolicy(w http.ResponseWriter, r *http.Request) {
 	if (mode == "auto" || mode == "allow") && s.autoApproval.IsDestructive(ctx, tool) {
 		resp["destructive_veto"] = mode == "auto" // allow with force bypasses the veto intentionally
 	}
+	if n := s.gateway.PolicyNotice(policy.ScopeTool, tool, mode); n != "" {
+		resp["notice"] = n
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 

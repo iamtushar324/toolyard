@@ -101,6 +101,7 @@ var memberRoutes = map[string]string{
 	"/v1/health":                    http.MethodGet,
 	"/v1/auth/me":                   http.MethodGet,
 	"/v1/auth/config":               http.MethodGet,
+	callNoteKeyPath:                 http.MethodGet,
 	"/v1/auth/logout":               http.MethodPost,
 	"/v1/auth/login":                http.MethodPost,
 	"/v1/auth/clerk/session":        http.MethodPost,

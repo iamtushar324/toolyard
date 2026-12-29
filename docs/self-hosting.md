@@ -1053,6 +1053,15 @@ open to guests"), and a member without a key is refused as before. The
 invite's servers and tools still apply first. toolyard reads the marker
 from the server's tool list (it follows a catalog refresh).
 
+**Call notes and protected tools.** An upstream can ask, with two more
+`_meta` keys on a tool, for a signed note of who is behind each call
+(`toolyard/callNote`), and that a person decides each call
+(`toolyard/protect`: `"ask"` or `"human"`). There is nothing to switch on.
+`GET /v1/call-note/key` answers the public key for the server that checks the
+notes; it needs no session and holds no secret. A caller whose owner never
+signed in with Clerk cannot call such a tool. See
+[guidelines/call-notes.md](guidelines/call-notes.md).
+
 ### Daily caps on tool calls
 
 An admin can cap any tool by its full name: at most **N successful calls
@@ -1640,7 +1649,7 @@ session key:
 | --- | --- |
 | `identity.key` | per-person identity keys |
 | `oauth.key` | upstream OAuth client secrets and tokens |
-| `secrets.key` | the secrets broker, callback and connection credentials, the Telegram bot token |
+| `secrets.key` | the secrets broker, callback and connection credentials, the Telegram bot token, the call note signing key |
 | `session.key` | dashboard session cookies (signing only; nothing stored) |
 
 Each file holds the base64 encoding of 32 random bytes. Surrounding

@@ -117,6 +117,11 @@ var sealedSources = []sealedSource{
 		Query: `SELECT value FROM system_settings WHERE key = 'telegram_bot_token' AND value NOT IN ('', '""', 'null')`,
 		AAD:   func([]string) []byte { return []byte("toolyard.chat.v1|telegram|bot_token") },
 		JSON:  true}},
+	// internal/callnote: the private half of the call note signing key,
+	// sealed under its purpose. purpose is unique: one row at most.
+	{col: SealedColumn{Key: SecretsKey, Table: "server_keys",
+		Query: `SELECT private_key FROM server_keys WHERE purpose = 'call-note-v1'`,
+		AAD:   func([]string) []byte { return []byte("call-note-v1") }}},
 }
 
 // SealedColumns lists every column of values sealed with a master key

@@ -657,6 +657,10 @@ func unauthRouteLimit(path string) *unauthRouteRule {
 		// Code-mode discovery documents need no token: an agent fetches
 		// them once per session at most.
 		return &unauthRouteRule{"code-discovery", 600, time.Hour}
+	case path == callNoteKeyPath:
+		// The public key of the call notes: a constant answer an upstream
+		// reads once and keeps.
+		return &unauthRouteRule{"call-note-key", 600, time.Hour}
 	}
 	return nil
 }

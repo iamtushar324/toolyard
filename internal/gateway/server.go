@@ -143,6 +143,11 @@ type toolEntry struct {
 	// tool that enforces its own, longer deadline (executeToolCode). The
 	// calls it makes in turn are still capped through their own dispatch.
 	noCallTimeout bool
+	// callNote and protect are the marks the tool's server put on it
+	// (callnote.go): each call carries a signed note of who makes it, and
+	// only a person, or a policy on this very tool, lets it run.
+	callNote bool
+	protect  policy.Protection
 }
 
 // Gateway stitches the MCP server, policy, approval bus, memory, and upstream
@@ -169,6 +174,7 @@ type Gateway struct {
 	upstreamCallTimeout time.Duration
 	access              access.Resolver
 	identity            IdentityResolver
+	callNotes           CallNoter
 	upstreamProtocol    string
 	// toolCaps holds the admins' daily caps on successful tool calls
 	// (tool_caps.go); nil: no caps. Guarded by mu.
@@ -323,6 +329,10 @@ type Options struct {
 	// upstreams whose UpstreamConfig sets IdentityHeader. nil refuses every
 	// call to such an upstream.
 	Identity IdentityResolver
+	// CallNotes, when set, makes the signed note that a tool marked
+	// "toolyard/callNote" asks for (callnote.go). nil refuses every call to
+	// such a tool.
+	CallNotes CallNoter
 	// Owners, when set, resolves a caller to its dashboard user for
 	// per_user upstreams (peruser.go). Without it the user the ingress put
 	// on the raiser is used.
@@ -409,6 +419,7 @@ func New(opts Options) *Gateway {
 		upstreamCallTimeout: opts.UpstreamCallTimeout,
 		access:              opts.Access,
 		identity:            opts.Identity,
+		callNotes:           opts.CallNotes,
 		toolCaps:            opts.ToolCaps,
 		owners:              opts.Owners,
 		publicURL:           opts.PublicURL,
@@ -936,6 +947,7 @@ func (g *Gateway) registerUpstreamTools(name string, tools []mcp.Tool, ref *upst
 			originalName: original,
 			reasonField:  field,
 		}
+		entry.callNote, entry.protect = callNoteMarks(t)
 		if ref != nil {
 			entry.handle = func(name string) directHandler {
 				return func(ctx context.Context, args map[string]any) (*mcp.CallToolResult, error) {
@@ -1465,6 +1477,9 @@ func (g *Gateway) CallInternal(ctx context.Context, viaTool, targetName string, 
 	if g.surface != nil {
 		ev.SurfaceMode = g.surface.SurfaceMode(ctx)
 	}
+	if entry.protect != policy.ProtectNone {
+		return g.refuseProtectedInternal(ctx, entry, args, agentID, viaTool), nil
+	}
 	// We log the dispatch as already-allowed so the dashboard's audit feed
 	// shows the call. We deliberately omit the arguments blob because the
 	// ingest path treats whatever the agent posted as opaque — the redactor
@@ -1713,16 +1728,9 @@ func (g *Gateway) routeEntry(ctx context.Context, entry toolEntry, via string, a
 			return g.dispatch(ctx, e, cleanArgs, agentID, reason, "", ev)
 		})
 	case policy.ActionDeny:
-		denied := audit.Event{
-			EventType:    audit.EventCallDenied,
-			AgentID:      agentID,
-			UpstreamName: entry.upstream,
-			ToolName:     entry.tool.Name,
-			Decision:     string(decision.Action),
-			Reason:       reason,
-		}
+		denied := audit.Event{EventType: audit.EventCallDenied, AgentID: agentID, Decision: string(decision.Action), Reason: reason}
 		denied.SetDecider(policyDecider)
-		_ = g.audit.Write(ctx, denied)
+		g.auditRefusedCall(ctx, entry, cleanArgs, denied)
 		ev.Outcome = metrics.OutcomeDenied
 		ev.ErrorClass = "policy"
 		return mcp.NewToolResultError("denied by policy: " + decision.Reason), nil
@@ -1779,7 +1787,12 @@ func (g *Gateway) decide(entry toolEntry, agentID, intent, reason string, args m
 // req.UpstreamName and req.ToolName are filled in from t: the wrapped
 // catalog name, which matches tool_policies targets and the
 // IsReadOnlyName/IsWrite computation used everywhere else.
+//
+// A tool its server protects is decided by EvalProtected alone.
 func baseDecision(engine *policy.Engine, t policyTarget, req policy.Request) policy.Decision {
+	if t.protect != policy.ProtectNone {
+		return engine.EvalProtected(t.protect, t.name, t.upstream)
+	}
 	req.UpstreamName = t.upstream
 	req.ToolName = t.name
 	if t.denyOverridesForced {
@@ -1933,7 +1946,7 @@ func (g *Gateway) holdAndWait(ctx context.Context, entry toolEntry, args map[str
 			// client's disconnect does not cancel (as Execute does);
 			// otherwise the row stays allowed with result_executed_at IS
 			// NULL until recovery records it outcome_unknown.
-			res, derr := g.dispatch(ctx, entry, args, agentID, reason, req.ID, ev)
+			res, derr := g.dispatch(withCallApproval(ctx, busApproval(req)), entry, args, agentID, reason, req.ID, ev)
 			persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
 			defer cancel()
 			g.persistApprovalResult(persistCtx, req.ID, res, derr, ev.ErrorClass == "upstream" || ev.ErrorClass == "audit_outcome_unknown")
@@ -1947,17 +1960,9 @@ func (g *Gateway) holdAndWait(ctx context.Context, entry toolEntry, args map[str
 		// deferred `_approval_id` re-call uses.
 		return g.resumeDeferred(ctx, entry, req.ID, ev)
 	case approval.StatusDenied:
-		denied := audit.Event{
-			EventType:    audit.EventCallDenied,
-			AgentID:      agentID,
-			UpstreamName: entry.upstream,
-			ToolName:     entry.tool.Name,
-			Decision:     "deny",
-			ApprovalID:   req.ID,
-			Reason:       reason,
-		}
+		denied := audit.Event{EventType: audit.EventCallDenied, AgentID: agentID, Decision: "deny", ApprovalID: req.ID, Reason: reason}
 		denied.SetDecider(decider)
-		_ = g.audit.Write(ctx, denied)
+		g.auditRefusedCall(ctx, entry, args, denied)
 		ev.ApprovalOutcome = metrics.ApprovalDenied
 		ev.ApprovalLatencyMs = int(time.Since(holdStart).Milliseconds())
 		ev.Outcome = metrics.OutcomeDenied
@@ -2173,6 +2178,8 @@ func budgetExceededResponse(agentID string, current, max int) *mcp.CallToolResul
 func (g *Gateway) dispatch(ctx context.Context, entry toolEntry, args map[string]any,
 	agentID, reason, approvalID string, ev *metrics.Event) (*mcp.CallToolResult, error) {
 
+	// The approval, if any, is for this call only (callnote.go).
+	appr, ctx := takeCallApproval(ctx)
 	// u is the live upstream behind this entry; nil for built-ins, the
 	// fixture and anything else that isn't in the pool. pu is set instead
 	// when the entry's upstream is per_user: the connection is the
@@ -2279,6 +2286,18 @@ func (g *Gateway) dispatch(ctx context.Context, entry toolEntry, args map[string
 	callCtx = withCallReason(callCtx, reason)
 	// Each dispatch has a durable intent before the handler can change anything.
 	dispatchID := "dispatch_" + uuid.NewString()
+	// The call note (callnote.go) is the last thing made before the call:
+	// it names this dispatch and these arguments, and it expires within a
+	// minute. It rides on callCtx to the transport's header function and is
+	// written nowhere. Every execution path comes through here, so a tool
+	// that asks for a note is never called without one.
+	if entry.callNote {
+		note, err := g.makeCallNote(ctx, entry, cfg, args, agentID, dispatchID, approvalID != "", appr)
+		if err != nil {
+			return g.refuseWithoutNote(ctx, entry, args, agentID, reason, approvalID, err, ev), nil
+		}
+		callCtx = withCallNote(callCtx, note)
+	}
 	auditArgs, _ := json.Marshal(args)
 	intent := audit.Event{ID: dispatchID + ".started", EventType: "call.dispatch", AgentID: agentID, UpstreamName: entry.upstream, ToolName: entry.tool.Name, Reason: reason, ApprovalID: approvalID, Arguments: auditArgs, Raiser: actor.Raiser{OwnerUserID: asUser}}
 	if err := g.audit.Write(ctx, intent); err != nil {
@@ -2872,7 +2891,19 @@ func (g *Gateway) Execute(ctx context.Context, req *approval.Request) {
 	}
 	stampRaiser(ev, raiser)
 	approvalMetrics(ev, req)
-	res, dispatchErr := g.dispatch(execCtx, entry, req.Arguments, req.AgentID, req.Reason, req.ID, ev)
+	// A protected tool's rules hold until the moment it runs.
+	if why := g.protectedNow(entry, req); why != "" {
+		denied := audit.Event{EventType: audit.EventCallDenied, AgentID: req.AgentID, Decision: "deny", ApprovalID: req.ID, Reason: req.Reason, ResultSummary: why}
+		denied.SetDecider(actor.Decider{Via: actor.ViaPolicy, Ref: policy.RuleProtected})
+		g.auditRefusedCall(execCtx, entry, req.Arguments, denied)
+		ev.Outcome, ev.ErrorClass = metrics.OutcomeDenied, "policy"
+		if g.metrics != nil {
+			g.metrics.Record(*ev)
+		}
+		g.persistApprovalResult(ctx, req.ID, mcp.NewToolResultError("nothing ran: "+why), nil)
+		return
+	}
+	res, dispatchErr := g.dispatch(withCallApproval(execCtx, busApproval(req)), entry, req.Arguments, req.AgentID, req.Reason, req.ID, ev)
 	ev.TotalLatencyMs = int(time.Since(started).Milliseconds())
 	if g.metrics != nil {
 		g.metrics.Record(*ev)

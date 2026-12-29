@@ -48,7 +48,12 @@ func (s *Server) policiesCollection(w http.ResponseWriter, r *http.Request) {
 		if body.Scope == policy.ScopeTool && (body.Action == "ask" || body.Action == "deny") && s.autoApproval != nil {
 			_ = s.autoApproval.SetToolPolicy(r.Context(), body.Target, false)
 		}
-		writeJSON(w, http.StatusOK, p)
+		writeJSON(w, http.StatusOK, struct {
+			policy.ToolPolicy
+			// Notice says when the rule does less than its word, because
+			// the tool's server protects it.
+			Notice string `json:"notice,omitempty"`
+		}{*p, s.gateway.PolicyNotice(p.Scope, p.Target, p.Action)})
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "GET or POST only")
 	}

@@ -855,7 +855,9 @@ async function setToolPolicyMode(toolName, mode, force) {
     const resp = await api('/v1/insights/tools/' + encodeURIComponent(toolName) + '/policy', {
       method: 'POST', body: { mode, force: !!force },
     });
-    if (resp && resp.destructive_veto) {
+    if (resp && resp.notice) {
+      toast(resp.notice, 'warn');
+    } else if (resp && resp.destructive_veto) {
       toast(toolName + ': saved, but destructive tools still require human review.', 'warn');
     } else {
       toast(toolName + ' → ' + mode);
@@ -902,14 +904,16 @@ function renderPolicyRulesCard() {
 // setUpstreamPolicy is the per-server policy select handler (Servers tab).
 async function setUpstreamPolicy(upstream, action) {
   try {
+    let notice = '';
     if (action === 'default') {
       const p = (state.policies || []).find((x) => x.scope === 'upstream' && x.target === upstream);
       if (p) await api('/v1/policies/' + encodeURIComponent(p.id), { method: 'DELETE' });
     } else {
-      await api('/v1/policies', { method: 'POST', body: { scope: 'upstream', target: upstream, action } });
+      const saved = await api('/v1/policies', { method: 'POST', body: { scope: 'upstream', target: upstream, action } });
+      notice = (saved && saved.notice) || '';
     }
     state.policies = await api('/v1/policies').catch(() => state.policies);
-    toast(upstream + ' → ' + action);
+    toast(upstream + ' → ' + action + (notice ? '. ' + notice : ''));
     render();
   } catch (e) { toast(e.message, 'error'); }
 }

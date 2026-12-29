@@ -48,6 +48,7 @@ import (
 	"github.com/tusharbhardwaj/toolyard/internal/autoapproval"
 	"github.com/tusharbhardwaj/toolyard/internal/blobstore"
 	"github.com/tusharbhardwaj/toolyard/internal/callbacks"
+	"github.com/tusharbhardwaj/toolyard/internal/callnote"
 	"github.com/tusharbhardwaj/toolyard/internal/chatnotify"
 	"github.com/tusharbhardwaj/toolyard/internal/chatnotify/telegram"
 	"github.com/tusharbhardwaj/toolyard/internal/clerk"
@@ -758,6 +759,20 @@ func runServe(argv []string) error {
 	identityKeysSvc := identitykeys.New(db, identityCipher)
 	identityKeysSvc.SetAudit(auditSvc)
 
+	// The secrets cipher (secrets.key, loaded and checked above) seals the
+	// call note key here and the callback receivers' secrets below.
+	secretsCipher, err := sealbox.NewCipher(masterKeys[keyguard.SecretsKey])
+	if err != nil {
+		return fmt.Errorf("secrets cipher: %w", err)
+	}
+	// Call notes: the signed statement of who is behind a call, for the
+	// tools whose server asks for one. A key that cannot be used turns only
+	// that off: those tools are refused, everything else runs.
+	callNotes, err := callnote.New(ctx, db, secretsCipher)
+	if err != nil {
+		log.Printf("call notes are off: %v", err)
+	}
+
 	// Code-mode worker sandbox: TOOLYARD_CODEMODE_SANDBOX=auto (default),
 	// off or required. A value it does not know stops the gateway rather
 	// than fall back to a weaker mode than the operator asked for.
@@ -807,6 +822,7 @@ func runServe(argv []string) error {
 		UpstreamCallTimeout: *upstreamCallTimeout,
 		Access:              accessSvc,
 		Identity:            identityKeysSvc,
+		CallNotes:           callNotes,
 		Owners:              accessSvc,
 		PublicURL:           *publicURL,
 		UpstreamProtocol:    upstreamProtocol,
@@ -889,12 +905,8 @@ func runServe(argv []string) error {
 	}
 	// Callbacks are wired before the Inbox and the approval sweeper start
 	// any goroutine: both read their callbacks hook from those goroutines
-	// (Inbox mutations, approval expiry). The secrets cipher (secrets.key,
-	// loaded and checked above) also seals the receivers' secrets.
-	secretsCipher, err := sealbox.NewCipher(masterKeys[keyguard.SecretsKey])
-	if err != nil {
-		return fmt.Errorf("secrets cipher: %w", err)
-	}
+	// (Inbox mutations, approval expiry). The secrets cipher also seals the
+	// receivers' secrets.
 	callbackSvc := callbacks.New(db, secretsCipher)
 	callbackSvc.MaxReceivers = func() int {
 		return settingsSvc.GetInt(settings.CallbackMaxReceivers, callbacks.DefaultMaxReceiversPerAgent)
@@ -1656,6 +1668,7 @@ func runServe(argv []string) error {
 		Inbox:           inboxSvc,
 		Snapshots:       inboxSnaps,
 		Passkeys:        passkeySvc,
+		CallNotes:       callNotes,
 		IdentityKeys:    identityKeysSvc,
 		Guide:           inboxGuide,
 		WebhookMaxBytes: *webhookMaxBytes,

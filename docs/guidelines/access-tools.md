@@ -19,7 +19,7 @@ is for agents and for the admins who read the audit log.
 | `policies.clear_cap` | admin-owned enrolled agents | Remove a tool's cap. Audited (`tool_cap.change`). |
 | `servers.list` | everyone | The servers your owner may use: name, enabled, status (`ok`, `error`, `waiting_signin`, `disabled`), tool count, auth mode (`shared` or `per_user`) and, for servers with a stored sign-in, whether one exists (on a `per_user` server: whether *your owner* connected it). Never URLs, headers or secrets; a URL inside an error message is reduced to `scheme://host`. |
 | `servers.reconnect` | admin-owned enrolled agents | Drop a server's connection and dial again, e.g. after `servers.list` shows an error. Audited (`server.reconnect`). |
-| `audit.mine` | enrolled agents | Your own recent calls and how toolyard decided them (tool, event, outcome, dispatch_id, decision, reason, time, via). Only your rows, never another agent's; no arguments or result bodies. `limit` (default 50, max 200), `since` (RFC 3339) or `since_minutes`, `dispatch_id` (the rows of one dispatch). |
+| `audit.mine` | enrolled agents | Your own recent calls and how toolyard decided them (tool, event, outcome, dispatch_id, decision, reason, time, via). Only your rows, never another agent's; no result bodies. `limit` (default 50, max 200), `since` (RFC 3339) or `since_minutes`, `dispatch_id` (the rows of one dispatch), `include_arguments` (what each call was aimed at, see [below](#what-the-audit-log-keeps-of-a-restricted-call)). |
 | `access.whoami` | everyone | Your agent, its owner (email, role), the servers you were granted, the always-on groups, whether you may change policies, and `agent_limits` when your owner narrowed this agent (Connected apps). |
 
 A member sees only what is in their scope: `policies.list` and
@@ -178,7 +178,13 @@ Consequences worth knowing:
   an explicit `ask` on a write would make it an ask by default, so both are
   rejected. Clearing a `deny` (`deny → ask`) is fine.
 - A tool that is not registered yet is judged by its name, as the engine will
-  judge it once it appears.
+  judge it once it appears. A `deny` on it stays, though: its server may
+  protect it, and toolyard cannot tell before the server is back. The same
+  goes for a `deny` on a server with no registered tool.
+- **A tool its own server protects only gets stricter.** An agent may move it
+  one way, allow → ask → deny, and never writes an `allow` for it, not even
+  where another rule hides the effect. A person on the dashboard can change it
+  both ways. See [call-notes.md](call-notes.md#protected-tools).
 - An explicit `ask` or `deny`, on a tool or on a whole server, also disables
   the learned auto-approval rule of every tool it covers, as the dashboard's
   policy editor does for one tool.
@@ -188,6 +194,30 @@ Every change, rejection and refusal is an audit row of type `policy.change`
 agent, its owner, the agent's `_reason`, and the before/after access of every
 affected tool in `arguments`. An applied change is also published on the
 dashboard's live feed as a `policy` event.
+
+## What the audit log keeps of a restricted call
+
+A call that never ran has no `call.dispatch` row, so the row that stopped it
+says what it was aimed at. All of these carry the agent, its owner (user id,
+email, name) and the client session the caller named (`client_session_id`,
+with `client_session_claimed` when it is only the caller's word):
+
+| Row | `arguments` | What else |
+|---|---|---|
+| `call.denied` | the call's arguments | the policy that denied it |
+| `call.coached` | the call's arguments | the call needs permission; nothing was created |
+| `inbox.decide` | `calls`: for each call of the request its `call_id`, `tool`, `params`, `verdict` (`allowed` or `rejected`), its `grant_id`, and `requested_params` when the owner narrowed it | `approval_id` is the inbox request; `decided_by_*` and `decided_via` say who and how, on every route (dashboard, passkey, batch, notification, operator token) |
+| `approval.decide` | the held call's arguments | the same `decided_by_*` fields |
+| `call.allowed` | (none) | `approval_id` is the grant; the summary names the inbox request, the call in it, and how the owner decided |
+| `call.dispatch` | the arguments as sent | the dispatch id |
+| `call.failed`, decision `refused` | the arguments, when a [call note](call-notes.md) could not be made | the reason |
+
+`GET /v1/audit`, the exports and the Audit page show these rows to admins.
+`audit.mine` shows an agent its own, with `include_arguments: true` (a row
+with more than 8 KiB of arguments shows only their size). Two limits hold
+everywhere. Text that looks like a secret is redacted before a row is
+written. And a call to a personal GitHub tool stays with its owner: other
+admins do not see its rows, and an `inbox.decide` row leaves out its `params`.
 
 ## Code mode: the `toolyard` server
 
