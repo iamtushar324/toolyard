@@ -227,7 +227,7 @@ func (s *Service) readAll(ctx context.Context, p *person, messageID string) erro
 // answerConnect handles the two buttons of the Connect message.
 func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction, a pressedAction) error {
 	replace := func(text string) error {
-		return c.updateMessage(ctx, in.Container.ChannelID, in.Container.MessageTS, message{Text: text, Blocks: []block{section(text)}})
+		return c.updateMessage(ctx, in.Container.ChannelID, in.Container.MessageTS, message{Text: "Connect to toolyard", Blocks: []block{section(text)}})
 	}
 	if a.ActionID == actLinkNo {
 		if err := s.refuseLink(ctx, in.teamID(), in.User.ID, a.Value); err != nil {

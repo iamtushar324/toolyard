@@ -212,7 +212,7 @@ func (c *client) openDM(ctx context.Context, userID string) (string, error) {
 }
 
 // message is what the app shows in one Slack message: Text is the
-// notification line, Blocks the message itself.
+// notification line, as plain text, and Blocks the message itself.
 type message struct {
 	Text   string
 	Blocks []block
@@ -223,13 +223,13 @@ func (c *client) postMessage(ctx context.Context, channel string, m message) (ts
 		TS string `json:"ts"`
 	}
 	err = c.post(ctx, "chat.postMessage", map[string]any{
-		"channel": channel, "text": m.Text, "blocks": m.Blocks, "unfurl_links": false, "unfurl_media": false,
+		"channel": channel, "text": esc(m.Text), "blocks": m.Blocks, "unfurl_links": false, "unfurl_media": false,
 	}, &out)
 	return out.TS, err
 }
 
 func (c *client) updateMessage(ctx context.Context, channel, ts string, m message) error {
-	return c.post(ctx, "chat.update", map[string]any{"channel": channel, "ts": ts, "text": m.Text, "blocks": m.Blocks}, nil)
+	return c.post(ctx, "chat.update", map[string]any{"channel": channel, "ts": ts, "text": esc(m.Text), "blocks": m.Blocks}, nil)
 }
 
 func (c *client) openView(ctx context.Context, trigger string, v view) error {

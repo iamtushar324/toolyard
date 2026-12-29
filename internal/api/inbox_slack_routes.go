@@ -183,6 +183,7 @@ func (s *Server) AuditSlackLink(ctx context.Context, u *identity.User, event, ac
 	if s.audit == nil {
 		return
 	}
-	ev := audit.Event{EventType: "inbox.slack." + event, OwnerUserID: u.ID, OwnerEmail: u.Email, OwnerName: u.Label(), ResultSummary: account}
+	ev := audit.Event{EventType: "inbox.slack." + event, ResultSummary: account}
+	ev.OwnerUserID, ev.OwnerEmail, ev.OwnerName = u.ID, u.Email, u.Label()
 	_ = s.audit.Write(ctx, ev)
 }
