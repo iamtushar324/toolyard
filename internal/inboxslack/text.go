@@ -18,6 +18,7 @@ const (
 	maxSection       = 3000
 	maxLabel         = 2000
 	maxOptionText    = 75
+	maxButton        = 30 // Slack takes 75, and can cut what is over 30 on the screen
 	maxViewTitle     = 24
 	maxInputText     = 3000
 	maxMarkdown      = 12000 // all markdown blocks of one payload together

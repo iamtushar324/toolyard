@@ -26,7 +26,10 @@
 --   state        'pending' (to send), 'sent' (follows its item), 'done'
 --                (shows the outcome; not touched again), 'failed'
 --   synced_at    the item's updated_at that the message shows
---   pictures     1: the item's pictures still go to the message's thread
+--   pictures, pictures_at, pictures_done  the item's pictures go to the
+--                message's thread: 0 when nothing is due, else 1 plus the
+--                failed tries; when to try next; the pictures that are
+--                there or were given up (JSON list)
 --   attempts, next_at, error  retries
 -- Rows that are done or failed are deleted after 30 days.
 --
@@ -64,6 +67,8 @@ CREATE TABLE IF NOT EXISTS inbox_slack_messages (
     state       TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'sent', 'done', 'failed')),
     synced_at   BIGINT NOT NULL DEFAULT 0,
     pictures    BIGINT NOT NULL DEFAULT 0,
+    pictures_at BIGINT NOT NULL DEFAULT 0,
+    pictures_done TEXT NOT NULL DEFAULT '',
     attempts    BIGINT NOT NULL DEFAULT 0,
     next_at     BIGINT NOT NULL DEFAULT 0,
     error       TEXT NOT NULL DEFAULT '',

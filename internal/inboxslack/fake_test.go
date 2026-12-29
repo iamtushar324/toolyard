@@ -32,6 +32,8 @@ type fakeSlack struct {
 	users    map[string]map[string]any // by email
 	scopes   string
 	appID    string
+	botUser  string
+	onCall   func(method string) // runs before each call is handled
 	fail     map[string][]string // method: the errors of its next calls
 
 	conns   chan *websocket.Conn
@@ -45,7 +47,7 @@ type slackCall struct {
 
 func newFakeSlack(t *testing.T) *fakeSlack {
 	f := &fakeSlack{t: t, messages: map[string]message{}, homes: map[string][]any{}, users: map[string]map[string]any{},
-		scopes: strings.Join(Scopes, ","), appID: "A1", fail: map[string][]string{},
+		scopes: strings.Join(Scopes, ","), appID: "A1", botUser: "UBOT", fail: map[string][]string{},
 		conns: make(chan *websocket.Conn, 4), answers: make(chan map[string]any, 32)}
 	f.srv = httptest.NewServer(f)
 	t.Cleanup(f.srv.Close)
@@ -110,6 +112,12 @@ func (f *fakeSlack) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(out)
 	}
 	f.mu.Lock()
+	hook := f.onCall
+	f.mu.Unlock()
+	if hook != nil {
+		hook(method)
+	}
+	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, slackCall{method, body})
 	if q := f.fail[method]; len(q) > 0 {
@@ -130,7 +138,7 @@ func (f *fakeSlack) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch method {
 	case "auth.test":
 		w.Header().Set("X-OAuth-Scopes", f.scopes)
-		out["team_id"], out["team"], out["user_id"], out["bot_id"] = "T1", "Acme", "UBOT", "B1"
+		out["team_id"], out["team"], out["user_id"], out["bot_id"] = "T1", "Acme", f.botUser, "B1"
 	case "bots.info":
 		out["bot"] = map[string]any{"app_id": f.appID}
 	case "apps.connections.open":

@@ -2003,6 +2003,7 @@ func runServe(argv []string) error {
 			func(ctx context.Context) { waitGrantedCalls(ctx, gw, inboxSvc, shutdownGrace) },
 			codeRuns.Wait,
 			jobsSvc.Wait,
+			slackSvc.Wait,
 			// Leader units (a memory-webhook job, an OAuth refresh, a
 			// job retention pass) run on the root context: let them end
 			// before step 7 cancels it.

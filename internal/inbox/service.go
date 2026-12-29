@@ -762,6 +762,10 @@ type Decision struct {
 	// who decided and how; when it is empty By stands in as the name.
 	By      string        `json:"-"`
 	Decider actor.Decider `json:"-"`
+	// Check, when set, sees the pending item inside the decision's
+	// transaction and can refuse the decision: a caller uses it to make
+	// sure that the person decides on what they saw.
+	Check func(*Request) error `json:"-"`
 }
 
 // decider is the structured actor of the decision: Decider when set, else
@@ -911,6 +915,11 @@ func (s *Service) Decide(ctx context.Context, id string, d Decision) (*Request, 
 		}
 		if err := s.checkSystemDecider(r, d.Action, dec); err != nil {
 			return err
+		}
+		if d.Check != nil {
+			if err := d.Check(r); err != nil {
+				return err
+			}
 		}
 		if r.Kind == KindAccess && d.Action == "approve" {
 			if d.RequestRevision != r.Revision || d.SubmissionID == "" || len(d.SubmissionID) > 128 {

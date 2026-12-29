@@ -70,7 +70,7 @@ func decisionFrom(r *inbox.Request, m meta, f fields, loc *time.Location) (d inb
 	case inbox.KindUpdate:
 		return inbox.Decision{Action: "read"}, problems
 	case inbox.KindAccess:
-		d.Action = "approve"
+		d.Action = "submit" // as the page sends it, so the audit rows are equal
 		d.Verdicts = map[string]inbox.CallVerdict{}
 		for i, t := range r.Tools {
 			v := inbox.CallVerdict{Reason: strings.TrimSpace(f.text(reasonField(i)))}

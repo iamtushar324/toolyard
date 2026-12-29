@@ -23,6 +23,7 @@ package inboxslack
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -35,6 +36,7 @@ import (
 	"time"
 
 	"github.com/tusharbhardwaj/toolyard/internal/actor"
+	"github.com/tusharbhardwaj/toolyard/internal/goroutines"
 	"github.com/tusharbhardwaj/toolyard/internal/identity"
 	"github.com/tusharbhardwaj/toolyard/internal/inbox"
 	"github.com/tusharbhardwaj/toolyard/internal/logx"
@@ -78,6 +80,9 @@ type Options struct {
 	APIBase string
 	HTTP    *http.Client
 	Now     func() time.Time
+	// SubmitBudget is how long a submitted window may take before the
+	// person sees that toolyard still works on it.
+	SubmitBudget time.Duration
 }
 
 // Service is the Slack channel of the Inbox.
@@ -90,10 +95,13 @@ type Service struct {
 		Info(msg string, args ...any)
 	}
 	wake chan struct{}
+	work goroutines.Tracker // presses and submitted windows in progress
 
 	mu     sync.Mutex
 	socket socketState
-	pause  time.Time // Slack asked for no calls before this
+	pause  time.Time            // Slack asked for no calls before this
+	looked time.Time            // when queueMissed last ran
+	done   map[string]time.Time // presses already handled (pressedBefore)
 }
 
 // New builds the service. RunSocket and RunSync do its work.
@@ -107,7 +115,10 @@ func New(o Options) *Service {
 	if o.Location == nil {
 		o.Location = func() *time.Location { return time.Local }
 	}
-	return &Service{Options: o, db: o.DB, inbox: o.Inbox, log: logx.For("inbox-slack"), wake: make(chan struct{}, 1)}
+	if o.SubmitBudget <= 0 {
+		o.SubmitBudget = submitBudget
+	}
+	return &Service{Options: o, db: o.DB, inbox: o.Inbox, log: logx.For("inbox-slack"), wake: make(chan struct{}, 1), done: map[string]time.Time{}}
 }
 
 func (s *Service) now() time.Time { return s.Now() }
@@ -132,7 +143,8 @@ func (s *Service) Nudge() {
 // config is the stored app while the channel is on.
 type config struct {
 	client
-	teamID, team, appID string
+	teamID, team string
+	sealed       [2]string // the two tokens as they are stored
 }
 
 var errOff = errors.New("the Slack channel is off")
@@ -155,8 +167,18 @@ func (s *Service) config() (*config, error) {
 	return &config{
 		client: client{base: s.APIBase, http: s.HTTP, bot: string(b), app: string(a)},
 		teamID: s.Settings.GetString(settings.SlackTeamID, ""), team: s.Settings.GetString(settings.SlackTeamName, ""),
-		appID: s.Settings.GetString(settings.SlackAppID, ""),
+		sealed: [2]string{bot, app},
 	}, nil
+}
+
+// still returns errOff once an admin turned the channel off or changed the
+// app that c was read from.
+func (s *Service) still(c *config) error {
+	if !s.Settings.GetBool(settings.SlackEnabled) || s.Settings.GetString(settings.SlackBotToken, "") != c.sealed[0] ||
+		s.Settings.GetString(settings.SlackAppToken, "") != c.sealed[1] {
+		return errOff
+	}
+	return nil
 }
 
 // Configure checks the two tokens of the Slack app with Slack, stores them
@@ -206,20 +228,21 @@ func (s *Service) Configure(ctx context.Context, bot, app string) error {
 	if err != nil {
 		return err
 	}
-	// Accounts of another workspace cannot be reached with this app.
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM inbox_slack_links WHERE team_id <> ?`, who.TeamID); err != nil {
-		return err
-	}
-	for _, kv := range []struct {
-		k string
-		v any
-	}{
-		{settings.SlackBotToken, sealedBot}, {settings.SlackAppToken, sealedApp}, {settings.SlackTeamID, who.TeamID},
-		{settings.SlackTeamName, who.Team}, {settings.SlackAppID, appID}, {settings.SlackBotUserID, who.UserID}, {settings.SlackEnabled, true},
-	} {
-		if err := s.Settings.Set(ctx, kv.k, kv.v); err != nil {
-			return err
+	// Another app cannot write in the conversations of the first one, or to
+	// the accounts of another workspace: then everybody connects again.
+	sameApp := s.Settings.GetString(settings.SlackBotUserID, "") == who.UserID && s.Settings.GetString(settings.SlackTeamID, "") == who.TeamID
+	err = s.Settings.SetAll(ctx, map[string]any{
+		settings.SlackBotToken: sealedBot, settings.SlackAppToken: sealedApp, settings.SlackTeamID: who.TeamID, settings.SlackTeamName: who.Team,
+		settings.SlackAppID: appID, settings.SlackBotUserID: who.UserID, settings.SlackEnabled: true,
+	}, func(tx *sql.Tx) error {
+		if sameApp {
+			return nil
 		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM inbox_slack_links`)
+		return err
+	})
+	if err != nil {
+		return err
 	}
 	s.Nudge()
 	return nil
@@ -240,18 +263,13 @@ func (s *Service) SetEnabled(ctx context.Context, on bool) error {
 
 // Remove forgets the tokens and every connected account.
 func (s *Service) Remove(ctx context.Context) error {
-	if err := s.Settings.Set(ctx, settings.SlackEnabled, false); err != nil {
+	return s.Settings.SetAll(ctx, map[string]any{
+		settings.SlackEnabled: false, settings.SlackBotToken: "", settings.SlackAppToken: "", settings.SlackTeamID: "",
+		settings.SlackTeamName: "", settings.SlackAppID: "", settings.SlackBotUserID: "",
+	}, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM inbox_slack_links`)
 		return err
-	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM inbox_slack_links`); err != nil {
-		return err
-	}
-	for _, k := range []string{settings.SlackBotToken, settings.SlackAppToken, settings.SlackTeamID, settings.SlackTeamName, settings.SlackAppID, settings.SlackBotUserID} {
-		if err := s.Settings.Set(ctx, k, ""); err != nil {
-			return err
-		}
-	}
-	return nil
+	})
 }
 
 // Status is the state of the channel for an admin.
@@ -506,8 +524,12 @@ func (s *Service) person(ctx context.Context, teamID, slackUserID string) (*pers
 	return &person{u, l}, nil
 }
 
+// active is a person who may sign in, or errNotConnected.
 func (s *Service) active(ctx context.Context, userID string) (*identity.User, error) {
 	u, err := s.User(ctx, userID)
+	if errors.Is(err, identity.ErrNoUser) {
+		return nil, errNotConnected
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -69,6 +69,14 @@ func (s *Service) RunSocket(ctx context.Context) {
 	}
 }
 
+// Wait waits for the presses in progress until ctx is done, so that a
+// gateway that stops does not cut a decision off.
+func (s *Service) Wait(ctx context.Context) {
+	if left := s.work.Wait(ctx); len(left) > 0 {
+		s.log.Warn("presses are still in progress at the shutdown", "running", left)
+	}
+}
+
 func sleep(ctx context.Context, d time.Duration) {
 	t := time.NewTimer(d)
 	defer t.Stop()
@@ -117,16 +125,21 @@ func (s *Service) listen(ctx context.Context, c *config) error {
 		case <-time.After(drainOnClose):
 		}
 	}()
+	ended := func() error { // why rctx is done
+		if cause := context.Cause(rctx); !errors.Is(cause, errAppChanged) {
+			return cause
+		}
+		return nil
+	}
 	for {
 		_, frame, err := conn.Read(rctx)
+		if rctx.Err() != nil {
+			return ended()
+		}
 		if err != nil {
-			if cause := context.Cause(rctx); errors.Is(cause, errAppChanged) {
-				return nil
-			} else if cause != nil {
-				return cause
-			}
 			return fmt.Errorf("slack socket: %w", err)
 		}
+		received := time.Now()
 		var env envelope
 		if json.Unmarshal(frame, &env) != nil {
 			continue
@@ -141,14 +154,18 @@ func (s *Service) listen(ctx context.Context, c *config) error {
 			}
 			return nil
 		}
-		slots <- struct{}{}
+		select {
+		case slots <- struct{}{}:
+		case <-rctx.Done():
+			return ended()
+		}
 		work.Add(1)
 		goroutines.Go("inbox-slack-press", func() {
 			defer func() { <-slots; work.Done() }()
 			// A press goes on when the connection closes.
-			hctx, hcancel := context.WithTimeout(context.WithoutCancel(ctx), decideTimeout+callTimeout)
+			hctx, hcancel := context.WithTimeout(context.WithoutCancel(ctx), decideTimeout+2*callTimeout)
 			defer hcancel()
-			s.handle(hctx, c, env.Type, env.Payload, func(answer map[string]any) {
+			s.handle(hctx, c, env.Type, env.Payload, received, func(answer map[string]any) {
 				if env.ID == "" {
 					return
 				}
@@ -183,7 +200,7 @@ func (s *Service) keepAlive(ctx context.Context, conn *websocket.Conn, c *config
 		case <-ctx.Done():
 			return
 		case <-watch.C:
-			if now, err := s.config(); err != nil || now.bot != c.bot || now.app != c.app {
+			if s.still(c) != nil {
 				cancel(errAppChanged)
 				return
 			}

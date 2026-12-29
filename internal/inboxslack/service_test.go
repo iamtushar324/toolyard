@@ -40,6 +40,21 @@ func (p passkeys) VerifyCredential(context.Context, string, *inbox.PasskeyAssert
 	return "", fmt.Errorf("no passkey here")
 }
 
+// gate is passkeys with a hook: before runs once, in the middle of the next
+// decision, just before it is stored.
+type gate struct {
+	passkeys
+	before func()
+}
+
+func (g *gate) CheckEnabledFor(ctx context.Context, user string) (bool, error) {
+	if f := g.before; f != nil {
+		g.before = nil
+		f()
+	}
+	return g.passkeys.CheckEnabledFor(ctx, user)
+}
+
 type testEnv struct {
 	t        *testing.T
 	ctx      context.Context
@@ -50,9 +65,11 @@ type testEnv struct {
 	inbox    *inbox.Service
 	svc      *Service
 	passkeys passkeys
+	gate     *gate
 
 	mu     sync.Mutex
 	at     time.Time
+	deaf   bool     // the Inbox's notifications get lost
 	events []string // the audit rows
 
 	ada, bob           *identity.User // ada has a Slack account U1, bob U2
@@ -62,6 +79,7 @@ type testEnv struct {
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	e := &testEnv{t: t, ctx: context.Background(), db: storetest.Open(t), slack: newFakeSlack(t), passkeys: passkeys{}, at: time.Now().UTC().Truncate(time.Second)}
+	e.gate = &gate{passkeys: e.passkeys}
 	now := func() time.Time { e.mu.Lock(); defer e.mu.Unlock(); return e.at }
 	var err error
 	if e.settings, err = settings.New(e.ctx, e.db); err != nil {
@@ -72,8 +90,15 @@ func newTestEnv(t *testing.T) *testEnv {
 	e.bob, e.bobAgent = e.addPerson("bob")
 	e.slack.addUser("ada@example.com", "U1", "ada.l")
 	e.slack.addUser("bob@example.com", "U2", "bob.b")
-	e.inbox, err = inbox.New(e.ctx, inbox.Options{DB: e.db, Catalog: everyTool{}, Passkeys: e.passkeys, Now: now,
-		Notify: func(ctx context.Context, p inbox.Push) { e.svc.Deliver(ctx, p) },
+	e.inbox, err = inbox.New(e.ctx, inbox.Options{DB: e.db, Catalog: everyTool{}, Passkeys: e.gate, Now: now,
+		Notify: func(ctx context.Context, p inbox.Push) {
+			e.mu.Lock()
+			deaf := e.deaf
+			e.mu.Unlock()
+			if !deaf {
+				e.svc.Deliver(ctx, p)
+			}
+		},
 		Attention: func() inbox.AttentionConfig {
 			return inbox.AttentionConfig{Location: time.UTC, DigestTimes: []string{}}
 		},
@@ -202,7 +227,7 @@ func (e *testEnv) pressOn(c *config, team, slackID string, action, view map[stri
 	}
 	b, _ := json.Marshal(in)
 	acked := 0
-	e.svc.handle(e.ctx, c, "interactive", b, func(answer map[string]any) {
+	e.svc.handle(e.ctx, c, "interactive", b, time.Now(), func(answer map[string]any) {
 		if acked++; answer != nil {
 			e.t.Errorf("a press was answered with %v", answer)
 		}
@@ -214,6 +239,17 @@ func (e *testEnv) pressOn(c *config, team, slackID string, action, view map[stri
 
 // submit sends a window back with these fields and returns the answer.
 func (e *testEnv) submit(slackID string, window map[string]any, values map[string]any) map[string]any {
+	e.t.Helper()
+	var got map[string]any
+	acked := 0
+	e.submitTo(slackID, window, values, func(answer map[string]any) { got = answer; acked++ })
+	if acked != 1 {
+		e.t.Errorf("a window was answered %d times", acked)
+	}
+	return got
+}
+
+func (e *testEnv) submitTo(slackID string, window map[string]any, values map[string]any, ack func(map[string]any)) {
 	e.t.Helper()
 	c, err := e.svc.config()
 	if err != nil {
@@ -229,17 +265,45 @@ func (e *testEnv) submit(slackID string, window map[string]any, values map[strin
 	}
 	b, _ := json.Marshal(map[string]any{"type": "view_submission", "team": map[string]any{"id": "T1"}, "user": map[string]any{"id": slackID, "team_id": "T1"},
 		"view": map[string]any{"id": "V1", "hash": "h", "callback_id": window["callback_id"], "private_metadata": window["private_metadata"], "state": map[string]any{"values": state}}})
-	var got map[string]any
-	e.svc.handle(e.ctx, c, "interactive", b, func(answer map[string]any) { got = answer })
-	if v, ok := got["view"].(view); ok {
-		var back map[string]any
-		vb, _ := json.Marshal(v)
-		_ = json.Unmarshal(vb, &back)
-		if err := checkView(back); err != nil {
-			e.t.Errorf("the answer has a window that Slack refuses: %v", err)
+	e.svc.handle(e.ctx, c, "interactive", b, time.Now(), func(answer map[string]any) {
+		if v, ok := answer["view"].(view); ok {
+			var back map[string]any
+			vb, _ := json.Marshal(v)
+			_ = json.Unmarshal(vb, &back)
+			if err := checkView(back); err != nil {
+				e.t.Errorf("the answer has a window that Slack refuses: %v", err)
+			}
 		}
+		ack(answer)
+	})
+}
+
+// patch changes the stored item as the background check does.
+func (e *testEnv) patch(id string, change func(doc map[string]any)) {
+	e.t.Helper()
+	var raw string
+	if err := e.db.QueryRow(`SELECT doc FROM inbox_requests WHERE id = ?`, id).Scan(&raw); err != nil {
+		e.t.Fatal(err)
 	}
-	return got
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		e.t.Fatal(err)
+	}
+	at := e.svc.now().UnixMilli()
+	doc["updated_at"] = at
+	change(doc)
+	b, _ := json.Marshal(doc)
+	if _, err := e.db.Exec(`UPDATE inbox_requests SET doc = ?, updated_at = ? WHERE id = ?`, string(b), at, id); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// warn adds a warning to the first call.
+func (e *testEnv) warn(id string) {
+	e.t.Helper()
+	e.patch(id, func(doc map[string]any) {
+		doc["tools"].([]any)[0].(map[string]any)["flags"] = []any{map[string]any{"level": inbox.LevelRed, "label": "Deletes data", "why": "It drops a table."}}
+	})
 }
 
 func pick(v string) map[string]any {
@@ -533,7 +597,7 @@ func TestReviewWindowDecidesEachCall(t *testing.T) {
 	e.press("U1", actReview, r.ID)
 	w := e.slack.window(t)
 	got := words(w)
-	for _, want := range []string{"Ship billing v2", "db.migrate", "deploy.run", "Expected effects", "Invoices can stop.", `env = "staging"`, "text of 2 lines"} {
+	for _, want := range []string{"Ship billing v2", "db.migrate", "deploy.run", "Expected effects", "The agent runs the accepted calls", "Invoices can stop.", `env = "staging"`, "text of 2 lines"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the window misses %q:\n%s", want, got)
 		}
@@ -565,7 +629,7 @@ func TestReviewWindowDecidesEachCall(t *testing.T) {
 	if ans := e.submit("U1", all, map[string]any{"call:1:0": pick(pickAccept), "call:1:1": pick(pickReject), "why:1": write("Not this week."), "note": write("Migrate only."), "ttl": pick("300")}); ans["response_action"] != "clear" {
 		t.Fatalf("the second submission: %v", ans)
 	}
-	if n := strings.Count(e.log(), "decide "); n != 1 {
+	if n := strings.Count(e.log(), "decide "); n != 1 || !strings.Contains(e.log(), "decide ada@example.com submit via=slack") {
 		t.Fatalf("audit: %s", e.log())
 	}
 	e.svc.Sync(e.ctx)
@@ -580,20 +644,24 @@ func TestAChangedRequestMustBeReadAgain(t *testing.T) {
 	r := e.send(e.adaAgent, access(inbox.UrgencyNow))
 	e.press("U1", actReview, r.ID)
 	w := e.slack.window(t)
-	var doc map[string]any
-	var raw string
-	if err := e.db.QueryRow(`SELECT doc FROM inbox_requests WHERE id = ?`, r.ID).Scan(&raw); err != nil {
-		t.Fatal(err)
+	accept := map[string]any{"call:0:0": pick(pickAccept), "call:0:1": pick(pickAccept)}
+	again := func(ans map[string]any) {
+		t.Helper()
+		if ans["response_action"] != "update" || !strings.Contains(words(ans["view"]), "Read it again") || !strings.Contains(words(ans["view"]), "Deletes data") || !e.get(r.ID).IsOpen() {
+			t.Fatalf("answer: %v", words(ans["view"]))
+		}
 	}
-	_ = json.Unmarshal([]byte(raw), &doc)
-	doc["tools"].([]any)[0].(map[string]any)["flags"] = []any{map[string]any{"level": inbox.LevelRed, "label": "Deletes data", "why": "It drops a table."}}
-	b, _ := json.Marshal(doc)
-	if _, err := e.db.Exec(`UPDATE inbox_requests SET doc = ? WHERE id = ?`, string(b), r.ID); err != nil {
-		t.Fatal(err)
+	// The warning comes after toolyard read the fields, and before it stores
+	// the decision.
+	e.gate.before = func() { e.warn(r.ID) }
+	again(e.submit("U1", w, accept))
+	if e.gate.before != nil {
+		t.Fatal("the warning did not come in the middle of the decision")
 	}
-	ans := e.submit("U1", w, map[string]any{"call:0:0": pick(pickAccept), "call:0:1": pick(pickAccept)})
-	if ans["response_action"] != "update" || !strings.Contains(words(ans["view"]), "Read it again") || !strings.Contains(words(ans["view"]), "Deletes data") || !e.get(r.ID).IsOpen() {
-		t.Fatalf("answer: %v", words(ans["view"]))
+	// The warning is there when the window comes back.
+	again(e.submit("U1", w, accept))
+	if strings.Contains(e.log(), "decide") {
+		t.Fatalf("audit: %s", e.log())
 	}
 }
 
@@ -729,7 +797,24 @@ func TestOldApprovalsGetACard(t *testing.T) {
 	if len(ms) != 2 || !strings.Contains(words(ms[1]), "fixture.write") {
 		t.Fatalf("%d messages: %s", len(ms), words(ms))
 	}
+	// An old approval has yes and no only.
+	if elements(ms[1])[actDeny] == nil || elements(ms[1])[actReturn] != nil {
+		t.Fatalf("buttons: %v", elements(ms[1]))
+	}
+	e.press("U1", actReturn, "ap_1")
+	if !e.get("ap_1").IsOpen() || !strings.Contains(words(e.slack.window(t)), "cannot be sent back") {
+		t.Fatalf("send back: %s", words(e.slack.window(t)))
+	}
+	e.press("U1", actDeny, "ap_1")
+	forged := e.slack.window(t)
+	forged["private_metadata"] = strings.Replace(forged["private_metadata"].(string), `"deny"`, `"return"`, 1)
+	if ans := e.submit("U1", forged, nil); ans["response_action"] != "update" || !e.get("ap_1").IsOpen() {
+		t.Fatalf("send back: %v", ans)
+	}
 	e.press("U1", actReview, "ap_1")
+	if got := words(e.slack.window(t)); !strings.Contains(got, "Toolyard runs an accepted call right after you submit") {
+		t.Fatalf("the window does not say that toolyard runs the call: %s", got)
+	}
 	if ans := e.submit("U1", e.slack.window(t), map[string]any{"call:0:0": pick(pickAccept)}); ans["response_action"] != "clear" {
 		t.Fatalf("%v", ans)
 	}
@@ -806,20 +891,18 @@ func TestTheChannelCanBeTurnedOff(t *testing.T) {
 	}
 }
 
+func images(blobs ...string) []any {
+	out := make([]any, len(blobs))
+	for i, b := range blobs {
+		out[i] = map[string]any{"type": "image", "title": "Before", "blob": b, "content_type": "image/png"}
+	}
+	return out
+}
+
 func TestPicturesGoInTheThread(t *testing.T) {
 	e := ready(t)
 	r := e.send(e.adaAgent, question(inbox.UrgencyNow))
-	var raw string
-	if err := e.db.QueryRow(`SELECT doc FROM inbox_requests WHERE id = ?`, r.ID).Scan(&raw); err != nil {
-		t.Fatal(err)
-	}
-	var doc map[string]any
-	_ = json.Unmarshal([]byte(raw), &doc)
-	doc["attachments"] = []any{map[string]any{"type": "image", "title": "Before", "blob": "abcdef1234567890", "content_type": "image/png"}}
-	b, _ := json.Marshal(doc)
-	if _, err := e.db.Exec(`UPDATE inbox_requests SET doc = ? WHERE id = ?`, string(b), r.ID); err != nil {
-		t.Fatal(err)
-	}
+	e.patch(r.ID, func(doc map[string]any) { doc["attachments"] = images("abcdef1234567890") })
 	e.svc.Sync(e.ctx)
 	e.svc.Sync(e.ctx)
 	if len(e.slack.files) != 1 || string(e.slack.files[0]) != "picture abcdef1234567890" {
@@ -836,7 +919,7 @@ func TestHomeTabListsWhatWaits(t *testing.T) {
 	open := func(user string) string {
 		c, _ := e.svc.config()
 		b, _ := json.Marshal(map[string]any{"team_id": "T1", "event": map[string]any{"type": "app_home_opened", "user": user, "tab": "home"}})
-		e.svc.handle(e.ctx, c, "events_api", b, func(map[string]any) {})
+		e.svc.handle(e.ctx, c, "events_api", b, time.Now(), func(map[string]any) {})
 		return words(e.slack.homes[user])
 	}
 	if got := open("U1"); !strings.Contains(got, "Nothing waits for your answer") {

@@ -143,7 +143,7 @@ func buildReview(it item, m meta, warning string, reasons bool) (view, error) {
 	}
 
 	if r.Kind == inbox.KindAccess {
-		bottom = append(bottom, divider(), section("*"+plural(len(r.Tools), "call", "calls")+" to decide*"))
+		bottom = append(bottom, divider(), section("*"+plural(len(r.Tools), "call", "calls")+" to decide*"), contextLine(whoRuns(r)))
 		if len(r.Tools) > 1 {
 			bottom = append(bottom, block{"type": "actions", "elements": []map[string]any{
 				button(actAcceptAll, "Accept all", r.ID, ""), button(actRejectAll, "Reject all", r.ID, ""),
@@ -193,6 +193,15 @@ func buildReview(it item, m meta, warning string, reasons bool) (view, error) {
 		return nil, errPage
 	}
 	return v, nil
+}
+
+// whoRuns says what accepting a call does, as the page does: an item of the
+// old approvals runs at once.
+func whoRuns(r *inbox.Request) string {
+	if r.ExecutionMode == "legacy" {
+		return "⚠️ *Toolyard runs an accepted call right after you submit.* No separate permission is given."
+	}
+	return "The agent runs the accepted calls, with one permission for each call that works once."
 }
 
 func callBlocks(m meta, i int, t inbox.ToolRequest, reasons bool) []block {

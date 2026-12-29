@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/tusharbhardwaj/toolyard/internal/goroutines"
 	"github.com/tusharbhardwaj/toolyard/internal/inbox"
 	"github.com/tusharbhardwaj/toolyard/internal/settings"
 )
@@ -22,6 +25,11 @@ const (
 	// answered within 3 seconds.
 	submitBudget  = 2300 * time.Millisecond
 	decideTimeout = 90 * time.Second
+	// settle is how long Slack has to show "Working" before the result
+	// replaces it.
+	settle = time.Second
+	// repeatFor is how long the same press counts as a repeat.
+	repeatFor = 10 * time.Minute
 )
 
 // interaction is what Slack sends for a press or a submitted window.
@@ -53,6 +61,7 @@ type interaction struct {
 
 type pressedAction struct {
 	ActionID       string `json:"action_id"`
+	ActionTS       string `json:"action_ts"`
 	Value          string `json:"value"`
 	SelectedOption *struct {
 		Value string `json:"value"`
@@ -74,10 +83,35 @@ func (in *interaction) meta() (m meta, err error) {
 // pressed handles the buttons and menus.
 func (s *Service) pressed(ctx context.Context, c *config, in *interaction) {
 	for _, a := range in.Actions {
+		if s.pressedBefore(in, a) {
+			continue
+		}
 		if err := s.press(ctx, c, in, a); err != nil {
 			s.log.Warn("a press was not handled", "action", a.ActionID, "err", err)
 		}
 	}
+}
+
+// pressedBefore reports whether this press was handled already. Slack can
+// deliver one press twice, and "remind me in 1 hour" must not start again.
+func (s *Service) pressedBefore(in *interaction, a pressedAction) bool {
+	if a.ActionTS == "" {
+		return false
+	}
+	key := strings.Join([]string{in.teamID(), in.User.ID, a.ActionID, a.ActionTS}, "|")
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, at := range s.done {
+		if now.Sub(at) > repeatFor {
+			delete(s.done, k)
+		}
+	}
+	if _, repeat := s.done[key]; repeat {
+		return true
+	}
+	s.done[key] = now
+	return false
 }
 
 func (s *Service) press(ctx context.Context, c *config, in *interaction, a pressedAction) error {
@@ -123,6 +157,9 @@ func (s *Service) press(ctx context.Context, c *config, in *interaction, a press
 	case actReview:
 		return s.openReview(ctx, c, in, it)
 	case actDeny, actReturn:
+		if name == actReturn && !canReturn(r) {
+			return say("Not done", "The old approvals cannot be sent back. Accept or deny this call.", it.URL)
+		}
 		m := newMeta(r)
 		if m.Action = "deny"; name == actReturn {
 			m.Action = "return"
@@ -300,9 +337,53 @@ func respondView(action string, v view) map[string]any {
 	return map[string]any{"response_action": action, "view": v}
 }
 
-// submitted handles the Submit button of a window and returns the answer for
-// Slack. It answers in time, also when the decision takes longer.
-func (s *Service) submitted(ctx context.Context, c *config, in *interaction) map[string]any {
+// submitted handles the Submit button of a window. Slack waits only a short
+// time, counted from received: when the work takes longer, the window says
+// so, and the result replaces that text.
+func (s *Service) submitted(ctx context.Context, c *config, in *interaction, received time.Time, ack func(answer map[string]any)) {
+	result := make(chan map[string]any, 1)
+	goroutines.Go("inbox-slack-submit", func() {
+		answer := respondView("update", notice("Toolyard", "Something went wrong. Open the request again to see whether your decision is recorded.", ""))
+		defer func() { result <- answer }() // also after a panic
+		sctx, cancel := context.WithTimeout(ctx, decideTimeout)
+		defer cancel()
+		answer = s.submit(sctx, in)
+	})
+	select {
+	case answer := <-result:
+		ack(answer)
+		return
+	case <-time.After(time.Until(received.Add(s.SubmitBudget))):
+	}
+	ack(respondView("update", notice("Working", "Toolyard records your decision. This takes a few seconds.", "")))
+	shown := time.Now()
+	v := late(<-result)
+	time.Sleep(time.Until(shown.Add(settle)))
+	if err := c.updateView(ctx, in.View.ID, "", v); err != nil {
+		s.log.Warn("the window was not updated", "err", err)
+	}
+}
+
+// late is the window for an answer that came after the "Working" window
+// replaced the fields.
+func late(answer map[string]any) view {
+	if v, ok := answer["view"].(view); ok {
+		return v
+	}
+	if problems, ok := answer["errors"].(map[string]string); ok {
+		var lines []string
+		for _, id := range slices.Sorted(maps.Keys(problems)) {
+			if line := strings.TrimSuffix(problems[id], "."); !slices.Contains(lines, line) {
+				lines = append(lines, line)
+			}
+		}
+		return notice("Not done", clip("Nothing is recorded: "+strings.Join(lines, "; ")+". Open the request again and send it once more.", 2000), "")
+	}
+	return notice("Done", "Your decision is recorded.", "")
+}
+
+// submit decides on a submitted window and returns the answer for Slack.
+func (s *Service) submit(ctx context.Context, in *interaction) map[string]any {
 	stop := func(err error) map[string]any {
 		return respondView("update", notice("Toolyard", explain(err), ""))
 	}
@@ -322,55 +403,58 @@ func (s *Service) submitted(ctx context.Context, c *config, in *interaction) map
 	var d inbox.Decision
 	switch in.View.CallbackID {
 	case viewNote:
+		if m.Action == "return" && !canReturn(r) {
+			return stop(inbox.ErrBadDecision)
+		}
 		d = inbox.Decision{Action: m.Action, Note: in.View.State.Values.text(fieldNote), RequestRevision: m.Revision, SubmissionID: m.Submission}
 	case viewReview:
-		if now := seen(r); r.IsOpen() && now != m.Seen {
-			m.All, m.Seen, m.Gen = "", now, m.Gen+1
-			if v, err := reviewWindow(it, m, changedWarning); err == nil {
-				return respondView("update", v)
-			}
-			return respondView("update", notice("Open in Toolyard", tooLarge, it.URL))
+		if r.IsOpen() && seen(r) != m.Seen {
+			return s.readAgain(it, m)
 		}
 		var problems map[string]string
 		if d, problems = decisionFrom(r, m, in.View.State.Values, s.loc()); len(problems) > 0 {
 			return respondErrors(problems)
 		}
+		// Checked once more where the decision is stored: a warning can
+		// arrive in between.
+		d.Check = func(now *inbox.Request) error {
+			if seen(now) != m.Seen {
+				return errChanged
+			}
+			return nil
+		}
 	default:
 		return stop(fmt.Errorf("unknown window %q", in.View.CallbackID))
 	}
 
-	result := make(chan error, 1)
-	go func() {
-		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), decideTimeout)
-		defer cancel()
-		_, err := s.decide(dctx, p, r.ID, d)
-		result <- err
-	}()
-	select {
-	case err := <-result:
-		if err == nil {
-			return map[string]any{"response_action": "clear"}
+	_, err = s.decide(ctx, p, r.ID, d)
+	if errors.Is(err, errChanged) {
+		if r, err = s.request(ctx, p, m.ID); err != nil {
+			return stop(err)
 		}
-		action := "push" // the filled-in window stays below the notice
-		if decided(err) {
-			action = "update"
-		}
-		return respondView(action, s.refusal(it, err))
-	case <-time.After(submitBudget):
+		return s.readAgain(s.item(ctx, r), m)
 	}
-	go func() {
-		err := <-result
-		v := notice("Done", "Your decision is recorded.", it.URL)
-		if err != nil {
-			v = s.refusal(it, err)
-		}
-		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), callTimeout)
-		defer cancel()
-		if err := c.updateView(uctx, in.View.ID, "", v); err != nil {
-			s.log.Warn("the window was not updated", "err", err)
-		}
-	}()
-	return respondView("update", notice("Working", "Toolyard records your decision. This takes a few seconds.", ""))
+	if err == nil {
+		return map[string]any{"response_action": "clear"}
+	}
+	action := "push" // the filled-in window stays below the notice
+	if decided(err) {
+		action = "update"
+	}
+	return respondView(action, s.refusal(it, err))
+}
+
+var errChanged = errors.New("this request changed after the window opened")
+
+// readAgain shows a request again that changed after its window opened. The
+// person decides on what the new window shows.
+func (s *Service) readAgain(it item, m meta) map[string]any {
+	m.All, m.Seen, m.Gen = "", seen(it.R), m.Gen+1
+	v, err := reviewWindow(it, m, changedWarning)
+	if err != nil {
+		v = notice("Open in Toolyard", tooLarge, it.URL)
+	}
+	return respondView("update", v)
 }
 
 // decided reports whether err says that the item needs nobody any more.
@@ -405,6 +489,8 @@ func explain(err error) string {
 		return "This request was already decided."
 	case errors.Is(err, inbox.ErrExpired):
 		return "This request expired. The agent must ask again."
+	case errors.Is(err, context.DeadlineExceeded):
+		return "This took too long. Open the request again to see whether your decision is recorded."
 	case errors.Is(err, inbox.ErrConflict):
 		return "This request changed after you opened it. Close this window and open the request again."
 	}
@@ -457,9 +543,10 @@ func (s *Service) homeOpened(ctx context.Context, c *config, teamID string, ev h
 	return s.showHome(ctx, c, p.link, sig)
 }
 
-// handle works on one envelope from Slack. The answer goes back with the
-// acknowledgement; only a submitted window has one.
-func (s *Service) handle(ctx context.Context, c *config, kind string, payload json.RawMessage, ack func(answer map[string]any)) {
+// handle works on one envelope from Slack, which arrived at received. The
+// answer goes back with the acknowledgement; only a submitted window has one.
+func (s *Service) handle(ctx context.Context, c *config, kind string, payload json.RawMessage, received time.Time, ack func(answer map[string]any)) {
+	defer s.work.Add("Slack " + kind)()
 	switch kind {
 	case "interactive":
 		var in interaction
@@ -472,7 +559,7 @@ func (s *Service) handle(ctx context.Context, c *config, kind string, payload js
 			return
 		}
 		if in.Type == "view_submission" && in.View != nil {
-			ack(s.submitted(ctx, c, &in))
+			s.submitted(ctx, c, &in, received, ack)
 			return
 		}
 		ack(nil)

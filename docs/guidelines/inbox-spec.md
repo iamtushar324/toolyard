@@ -420,8 +420,13 @@ Slack](../self-hosting.md#the-inbox-in-slack)). The rules:
 - **A message follows its item.** Decided, expired, cancelled or withdrawn
   anywhere, the message shows the outcome and loses its buttons.
 - **A message never accepts a call.** One press answers a yes/no question or
-  one short choice. A call is accepted in the review window, after its exact
-  values, and only while the item is unchanged since the window opened.
+  one short choice of an agent, never an item of toolyard itself. A call is
+  accepted in the review window, after its exact values and who runs it, and
+  only while the item is unchanged since the window opened. The decision
+  checks that in its own transaction.
+- **Nothing gets lost.** The channel compares what was notified in the last
+  seven days with what it sent, and sends what is missing. A message that
+  moved, a late picture and a failed update are tried again.
 - **Only the owner of the agent.** Slack names the account that pressed. It
   must be connected to an active person, and the item must be theirs. All
   three are checked again on every press.

@@ -522,31 +522,42 @@ func (s *Service) Patch(ctx context.Context, updates map[string]any) error {
 			return errors.New("this setting is written only by its own endpoint: " + k)
 		}
 	}
-	updates = normalise(updates)
+	return s.SetAll(ctx, normalise(updates), nil)
+}
+
+// SetAll persists several keys in one transaction and then updates the
+// cache: a reader never sees half of them. also, when it is not nil, writes
+// what belongs to them in the same transaction. Like Set it takes any key;
+// what a caller may change is checked before it.
+func (s *Service) SetAll(ctx context.Context, values map[string]any, also func(*sql.Tx) error) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }()
 	now := time.Now().UnixMilli()
 	type row struct {
 		k string
 		b []byte
 	}
-	rows := make([]row, 0, len(updates))
-	for k, v := range updates {
+	rows := make([]row, 0, len(values))
+	for k, v := range values {
 		body, err := json.Marshal(v)
 		if err != nil {
-			_ = tx.Rollback()
 			return err
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO system_settings(key, value, updated_at) VALUES(?,?,?)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
 			k, string(body), now); err != nil {
-			_ = tx.Rollback()
 			return err
 		}
 		rows = append(rows, row{k, body})
+	}
+	if also != nil {
+		if err := also(tx); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err

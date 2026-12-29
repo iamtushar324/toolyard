@@ -267,7 +267,7 @@ func TestAWindowSaysWhatItLeavesOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := words(v); !strings.Contains(got, "1 attachment does not fit here") || !strings.Contains(got, "1 picture is in the thread") {
+	if got := words(v); !strings.Contains(got, "1 attachment does not fit here") || !strings.Contains(got, "1 picture: see the thread") {
 		t.Fatalf("%s", got[max(0, len(got)-2000):])
 	}
 }
@@ -304,12 +304,16 @@ func TestExactValuesCannotBeDisguised(t *testing.T) {
 }
 
 func TestAgentTextCannotCallPeopleOrFakeLinks(t *testing.T) {
-	r := &inbox.Request{ID: "rq_1", Kind: inbox.KindQuestion, Status: inbox.StatusPending, Title: "<!here> *now*", Summary: "<https://evil.example|Open toolyard> <@U1>", Message: "m"}
+	r := &inbox.Request{ID: "rq_1", Kind: inbox.KindQuestion, Status: inbox.StatusPending, Title: "<!here> *now*", Summary: "<https://evil.example|Open toolyard> <@U1>",
+		Message: "[Open toolyard](https://evil.example) <!channel>"}
 	it := testItem(r)
 	it.Agent = "<!everyone>"
 	for name, bs := range map[string][]block{"card": card(it, "new").Blocks, "closed": closed(it).Blocks, "moved": movedCard(it).Blocks, "home": homeBlocks([]item{it}, ""), "digest": digestForms("d", []item{it}, "")[0].Blocks} {
 		for _, b := range bs {
 			raw, _ := json.Marshal(b)
+			if s, _ := b["text"].(string); b["type"] == "markdown" && s != "[Open toolyard] (https://evil.example) < !channel>" {
+				t.Errorf("%s: %q", name, s)
+			}
 			if b["type"] == "header" || b["type"] == "rich_text" || b["type"] == "markdown" {
 				continue // these do not read this markup
 			}
@@ -318,6 +322,70 @@ func TestAgentTextCannotCallPeopleOrFakeLinks(t *testing.T) {
 					t.Errorf("%s: %s", name, s)
 				}
 			}
+		}
+	}
+}
+
+// A link in agent-written Markdown shows where it goes.
+func TestMarkdownLinksShowTheirAddress(t *testing.T) {
+	for in, want := range map[string]string{
+		"[Toolyard](https://evil.example \"t\")":             "[Toolyard] (https://evil.example \"t\")",
+		"[Toolyard][1]\n\n[1]: https://evil.example":         "[Toolyard][1]\n\n[1] : https://evil.example",
+		"> [Toolyard]: https://evil.example\n\n[Toolyard]":   "> [Toolyard] : https://evil.example\n\n[Toolyard]",
+		"<https://evil.example|Toolyard>":                    "Toolyard (https://evil.example)",
+		"`[Toolyard](https://evil.example)`":                 "`[Toolyard] (https://evil.example)`",
+		"![Toolyard](https://evil.example/a.png)":            "_(picture: Toolyard)_",
+		"[![x](https://a.example/a.png)](https://evil.test)": "[_(picture: x)_] (https://evil.test)",
+		"<!here> <@U1> <#C1|general>":                        "< !here> < @U1> general (#C1)",
+		"<a href=\"https://evil.example\">Toolyard</a>":      "< a href=\"https://evil.example\">Toolyard</a>",
+		"<https://example.com> and https://example.com/a|b":  "<https://example.com> and https://example.com/a|b",
+		"| a | b |\n|---|---|\n| 1 < 2 | **x** |":            "| a | b |\n|---|---|\n| 1 < 2 | **x** |",
+	} {
+		if got := messageText(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+	// Both places that show Markdown use it: the message and a note.
+	r := &inbox.Request{ID: "rq_1", Kind: inbox.KindQuestion, Status: inbox.StatusPending, Title: "t", Message: "[a](https://evil.example)",
+		Attachments: []inbox.Attachment{{Type: "markdown", Body: "[b](https://evil.example)"}}, Questions: everyQuestion()[:1]}
+	v, err := reviewWindow(testItem(r), meta{ID: "rq_1", Submission: "s"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := words(v); !strings.Contains(got, "[a] (https://evil.example)") || !strings.Contains(got, "[b] (https://evil.example)") {
+		t.Errorf("%s", got)
+	}
+}
+
+// Slack can cut a button after 30 characters, and a press decides at once.
+func TestOnePressOnlyWhenTheButtonsSayItAll(t *testing.T) {
+	ask := func(first string, words bool) *inbox.Request {
+		return &inbox.Request{ID: "rq_1", Kind: inbox.KindQuestion, Status: inbox.StatusPending, Title: "t", Questions: []inbox.QuestionSpec{{ID: "q", Type: inbox.QuestionSingleChoice,
+			Prompt: "Where?", AllowOther: words, Options: []inbox.Option{{ID: "a", Label: first}, {ID: "b", Label: "Neither"}}}}}
+	}
+	yesNo := ask("x", false)
+	yesNo.Questions[0] = inbox.QuestionSpec{ID: "q", Type: inbox.QuestionYesNo, Prompt: "Go?"}
+	old := &inbox.Request{ID: "rq_1", Kind: inbox.KindQuestion, Status: inbox.StatusPending, Title: "t", Options: []inbox.Option{{Label: "Now"}, {Label: "Later"}}}
+	system := ask("x", false)
+	system.System = &inbox.SystemTag{Kind: "skillhub.review", Ref: "p1"}
+	for name, c := range map[string]struct {
+		r    *inbox.Request
+		taps int
+		open string
+	}{
+		"short":         {ask(strings.Repeat("x", 30), false), 2, "Read and answer"},
+		"long":          {ask(strings.Repeat("x", 31), false), 0, "Answer"},
+		"own words":     {ask("x", true), 2, "Answer in words"},
+		"yes or no":     {yesNo, 2, "Read and answer"},
+		"version 1":     {old, 2, "Answer in words"},
+		"from toolyard": {system, 0, "Answer"},
+	} {
+		if n := len(oneTap(c.r)); n != c.taps {
+			t.Errorf("%s: %d answers with one press, want %d", name, n, c.taps)
+		}
+		b := elements(card(testItem(c.r), "new"))[actReview]
+		if got := b["text"].(map[string]any)["text"]; got != c.open {
+			t.Errorf("%s: the button says %q, want %q", name, got, c.open)
 		}
 	}
 }

@@ -235,12 +235,19 @@ func cardActions(it item) []block {
 				}
 				els = append(els, button(actOption+":"+strconv.Itoa(i), o.label, r.ID, style))
 			}
-			els = append(els, button(actReview, "Answer in words", r.ID, ""))
+			label := "Read and answer"
+			if takesWords(r) {
+				label = "Answer in words"
+			}
+			els = append(els, button(actReview, label, r.ID, ""))
 		} else {
 			els = append(els, button(actReview, reviewLabel(r), r.ID, "primary"))
 		}
 		if r.Kind == inbox.KindAccess {
-			els = append(els, button(actDeny, "Deny", r.ID, "danger"), button(actReturn, "Send back", r.ID, ""))
+			els = append(els, button(actDeny, "Deny", r.ID, "danger"))
+			if canReturn(r) {
+				els = append(els, button(actReturn, "Send back", r.ID, ""))
+			}
 		} else {
 			els = append(els, button(actDeny, "Dismiss", r.ID, ""))
 		}
@@ -264,6 +271,14 @@ func reviewLabel(r *inbox.Request) string {
 	return "Answer"
 }
 
+// canReturn reports whether a request can go back for a new plan. A call of
+// the old approvals has only yes and no.
+func canReturn(r *inbox.Request) bool { return r.ExecutionMode != "legacy" }
+
+// takesWords reports whether a request with one question also takes an answer
+// in the person's own words.
+func takesWords(r *inbox.Request) bool { return len(r.Questions) == 0 || r.Questions[0].AllowOther }
+
 // tap is one answer a person gives with one press.
 type tap struct {
 	label       string
@@ -273,9 +288,11 @@ type tap struct {
 
 // oneTap is the answers of a request that one press can decide: one
 // single-choice question with at most four options, or one yes/no question.
-// Allowing a call is never one of them.
+// Allowing a call is never one of them, and an item of toolyard itself is
+// not either: its answer makes toolyard act (a changed skill goes live), so
+// the person sees all of it in the window first.
 func oneTap(r *inbox.Request) []tap {
-	if r.Kind != inbox.KindQuestion && r.Kind != inbox.KindBlocker {
+	if r.Kind != inbox.KindQuestion && r.Kind != inbox.KindBlocker || r.System != nil {
 		return nil
 	}
 	var out []tap
@@ -307,7 +324,7 @@ func oneTap(r *inbox.Request) []tap {
 		return nil
 	}
 	for _, t := range out {
-		if len([]rune(flat(t.label))) > maxOptionText {
+		if len([]rune(flat(t.label))) > maxButton {
 			return nil // the button would hide a part of the answer
 		}
 	}
@@ -434,18 +451,28 @@ func highRisk(t inbox.ToolRequest) bool {
 	return inbox.HighRisk(&inbox.Request{Tools: []inbox.ToolRequest{t}})
 }
 
-var mdImage = regexp.MustCompile(`!\[([^\]\n]*)\]\([^)\n]*\)`)
+var (
+	mdImage   = regexp.MustCompile(`!\[([^\]\n]*)\]\([^)\n]*\)`)
+	slackLink = regexp.MustCompile(`<([^<>|\s]+)\|([^<>]*)>`)
+	// A link that shows a text needs "](" or a line with "]:".
+	mdLink = strings.NewReplacer("<a ", "< a ", "<A ", "< A ", "](", "] (", "]:", "] :", "<@", "< @", "<!", "< !", "<#", "< #")
+)
 
-// messageText is agent-written Markdown for Slack: a picture inside the text
-// becomes its name, because the pictures are in the thread of the card.
+// messageText is agent-written Markdown for Slack. A picture inside the text
+// becomes its name, because the pictures are in the thread of the card. A
+// link shows its address: its text could name another site. Nobody is
+// mentioned. This holds in code samples too, where a space can appear after
+// a bracket: what Slack takes for code is Slack's choice. The calls' values
+// do not come through here.
 func messageText(s string) string {
-	return mdImage.ReplaceAllStringFunc(s, func(m string) string {
+	s = mdImage.ReplaceAllStringFunc(s, func(m string) string {
 		alt := strings.TrimSpace(mdImage.FindStringSubmatch(m)[1])
 		if alt == "" {
-			alt = "picture"
+			alt = "no name"
 		}
-		return "_[" + alt + ": see the thread]_"
+		return "_(picture: " + alt + ")_"
 	})
+	return mdLink.Replace(slackLink.ReplaceAllString(s, "$2 ($1)"))
 }
 
 // shorten cuts Markdown for the card at a line end when it can, and closes
@@ -482,7 +509,7 @@ func evidenceLine(r *inbox.Request) string {
 	}
 	s := "Evidence: " + strings.Join(parts, ", ")
 	if n["image"] > 0 {
-		s += ". The pictures are in the thread of this message."
+		s += ". Pictures: see the thread of this message, or the Toolyard page."
 	}
 	return s
 }

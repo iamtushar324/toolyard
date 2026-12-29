@@ -14,6 +14,9 @@ import (
 // does not fit stays on the Toolyard page, and the window says so.
 const maxEvidenceBytes = 90 << 10
 
+// wherePictures is true also when Slack did not take a picture.
+const wherePictures = "see the thread of the message, or the Toolyard page."
+
 // evidence shows the request's attachments in at most room blocks. Pictures
 // are in the thread of the card.
 func evidence(it item, left *budget, room int) []block {
@@ -35,7 +38,7 @@ func evidence(it item, left *budget, room int) []block {
 	}
 	var notes []string
 	if pictures > 0 {
-		notes = append(notes, plural(pictures, "picture is", "pictures are")+" in the thread of the message.")
+		notes = append(notes, plural(pictures, "picture", "pictures")+": "+wherePictures)
 	}
 	if missing > 0 {
 		notes = append(notes, "*"+plural(missing, "attachment does", "attachments do")+" not fit here:* open the request on the Toolyard page to see it all.")

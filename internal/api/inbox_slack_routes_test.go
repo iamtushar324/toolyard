@@ -161,10 +161,8 @@ func TestSlackDecisionLeavesTheAuditRowOfThePage(t *testing.T) {
 	f := newInboxAPIFixture(t)
 	ctx := context.Background()
 	uid := f.ownerID(t)
-	ask := func(title string) *inbox.Request {
-		res, err := f.svc.Submit(ctx, f.agent, &inbox.Submission{SchemaVersion: inbox.SchemaVersionRich, Kind: inbox.KindQuestion, Title: title, Summary: "s", Message: "m",
-			Audio: inbox.Audio{Script: "Should I go on with this now?"}, Urgency: inbox.UrgencySoon,
-			Questions: []inbox.QuestionSpec{{ID: "go", Type: inbox.QuestionYesNo, Prompt: "Go on?"}}})
+	send := func(sub *inbox.Submission) *inbox.Request {
+		res, err := f.svc.Submit(ctx, f.agent, sub)
 		if err != nil || !res.OK {
 			t.Fatalf("%+v %v", res, err)
 		}
@@ -174,6 +172,20 @@ func TestSlackDecisionLeavesTheAuditRowOfThePage(t *testing.T) {
 			t.Fatal(err)
 		}
 		return r
+	}
+	ask := func(title string) *inbox.Request {
+		return send(&inbox.Submission{SchemaVersion: inbox.SchemaVersionRich, Kind: inbox.KindQuestion, Title: title, Summary: "s", Message: "m",
+			Audio: inbox.Audio{Script: "Should I go on with this now?"}, Urgency: inbox.UrgencySoon,
+			Questions: []inbox.QuestionSpec{{ID: "go", Type: inbox.QuestionYesNo, Prompt: "Go on?"}}})
+	}
+	calls := func(title string) *inbox.Request {
+		call := func(id string) inbox.SubmissionTool {
+			return inbox.SubmissionTool{CallID: id, Target: "The cache key " + id, Operation: "write", ExpectedEffects: "The old key is removed.", AffectedScope: "Only this key", MaterialRisks: "The content must be built again.",
+				Undo: "Build the cache again from its source.", Tool: "memory.delete", Required: true, Summary: "Delete the key " + id + ".", Params: map[string]any{"key": id}}
+		}
+		return send(&inbox.Submission{Task: &inbox.TaskContext{Objective: "Remove two old cache keys for the test."}, Kind: inbox.KindAccess, Title: title, Summary: "s",
+			Message: "I want to remove two old keys.", Audio: inbox.Audio{Script: "I want to remove two old keys."}, Urgency: inbox.UrgencySoon,
+			Facts: &inbox.Facts{WhyNow: "w", IfItGoesWrong: "g", Undo: "u"}, Tools: []inbox.SubmissionTool{call("one"), call("two")}})
 	}
 	answers := map[string]inbox.Answer{"go": {Value: true}}
 	page := ask("On the page")
@@ -193,6 +205,20 @@ func TestSlackDecisionLeavesTheAuditRowOfThePage(t *testing.T) {
 	f.srv.AuditSlackDecision(ctx, r, "answer", "Fine.")
 	f.srv.AuditSlackLink(ctx, u, "connect", "ada (U1)")
 
+	// One call accepted, one rejected. The Slack channel sends the same
+	// action as the page (inboxslack.decisionFrom).
+	verdicts := map[string]inbox.CallVerdict{"one": {Verdict: inbox.VerdictAccepted}, "two": {Verdict: inbox.VerdictRejected, Reason: "Keep it."}}
+	pageCalls, slackCalls := calls("On the page"), calls("In Slack")
+	if code, out := f.owner(t, http.MethodPost, "/v1/inbox/"+pageCalls.ID+"/decide", map[string]any{"action": "submit", "request_revision": pageCalls.Revision, "submission_id": "p2", "verdicts": verdicts, "note": "One only."}); code != http.StatusOK {
+		t.Fatalf("%d %v", code, out)
+	}
+	r, err = f.svc.Decide(ctx, slackCalls.ID, inbox.Decision{Action: "submit", RequestRevision: slackCalls.Revision, SubmissionID: "s2", Verdicts: verdicts, Note: "One only.",
+		Decider: actor.Decider{UserID: u.ID, Email: u.Email, Name: u.Label(), Via: actor.ViaSlack, Ref: "U1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.srv.AuditSlackDecision(ctx, r, "submit", "One only.")
+
 	row := func(id string) map[string]string {
 		var agent, decision, reason, by, name, via string
 		if err := f.db.QueryRow(`SELECT COALESCE(agent_id,''), COALESCE(decision,''), COALESCE(reason,''), COALESCE(decided_by_user_id,''), COALESCE(decided_by_name,''), COALESCE(decided_via,'')
@@ -201,16 +227,18 @@ func TestSlackDecisionLeavesTheAuditRowOfThePage(t *testing.T) {
 		}
 		return map[string]string{"agent": agent, "decision": decision, "reason": reason, "by": by, "name": name, "via": via}
 	}
-	a, b := row(page.ID), row(inSlack.ID)
-	if a["via"] != actor.ViaDashboard || b["via"] != actor.ViaSlack {
-		t.Fatalf("via %q and %q", a["via"], b["via"])
-	}
-	delete(a, "via")
-	delete(b, "via")
-	x, _ := json.Marshal(a)
-	y, _ := json.Marshal(b)
-	if string(x) != string(y) {
-		t.Fatalf("the page wrote %s\nSlack wrote %s", x, y)
+	for _, pair := range [][2]*inbox.Request{{page, inSlack}, {pageCalls, slackCalls}} {
+		a, b := row(pair[0].ID), row(pair[1].ID)
+		if a["via"] != actor.ViaDashboard || b["via"] != actor.ViaSlack {
+			t.Fatalf("via %q and %q", a["via"], b["via"])
+		}
+		delete(a, "via")
+		delete(b, "via")
+		x, _ := json.Marshal(a)
+		y, _ := json.Marshal(b)
+		if string(x) != string(y) {
+			t.Fatalf("the page wrote %s\nSlack wrote %s", x, y)
+		}
 	}
 	var owner, summary string
 	if err := f.db.QueryRow(`SELECT COALESCE(owner_user_id,''), COALESCE(result_summary,'') FROM audit_events WHERE event_type = 'inbox.slack.connect'`).Scan(&owner, &summary); err != nil || owner != uid || summary != "ada (U1)" {

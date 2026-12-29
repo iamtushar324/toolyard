@@ -60,6 +60,8 @@ type client struct {
 	http *http.Client
 	bot  string // xoxb-…
 	app  string // xapp-…, only for apps.connections.open
+	// live, when set, is asked before every call: an error stops the call.
+	live func() error
 }
 
 func (c *client) httpClient() *http.Client {
@@ -85,6 +87,11 @@ func (c *client) form(ctx context.Context, method, token string, v url.Values, o
 }
 
 func (c *client) do(ctx context.Context, method, token, contentType string, body []byte, out any) (http.Header, error) {
+	if c.live != nil {
+		if err := c.live(); err != nil {
+			return nil, err
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/"+method, bytes.NewReader(body))

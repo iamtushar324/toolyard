@@ -951,7 +951,9 @@ the channel on only for a workspace you would trust with your Inbox.
 
 **Off** stops every message and every decision from Slack, and keeps the
 tokens and the connected accounts. **Remove** forgets both. An operator
-token can do neither: both need an admin signed in to the dashboard.
+token can do neither: both need an admin signed in to the dashboard. Tokens
+of another Slack app disconnect everybody: each person connects once more,
+because a direct message belongs to the app that opened it.
 
 ### Connect an account (each person)
 
@@ -967,22 +969,32 @@ cap per agent, grouping, quiet hours, the digest times, one reminder and the
 end of a snooze.
 
 - A question, a blocker and a request for permission: one message per item.
-  Pictures follow in its thread.
+  Pictures follow in its thread. A picture Slack does not take is tried five
+  times, and is always on the dashboard.
 - Updates: together, in one message at the digest times.
 - The app's **Home** tab lists every open item.
+- An item that came due while the channel was off, or while Slack did not
+  answer, follows when it works again, if it is still open and not older than
+  seven days.
 
 ### What can be decided there
 
 | Item | In Slack |
 | --- | --- |
-| A yes/no question, or one choice of up to four | One press on the message, or an answer in words |
+| A yes/no question, or one choice of up to four short options | One press on the message, or an answer in words where the question allows it |
 | Every other question | A window with a field for each question |
 | Calls that need permission | A window with every call, its exact values, its warnings, and **Accept** or **Reject** for each |
 | Deny, send back, dismiss, snooze, mark as read | Buttons and the ⋯ menu of the message |
 
 A message never accepts a call by itself: accepting always happens in the
 window, which shows the exact values. If the item changed after the window
-opened, nothing is decided and the window shows the new content.
+opened, nothing is decided and the window shows the new content. The window
+says who runs an accepted call: the agent, or toolyard itself right after you
+submit.
+
+An item toolyard itself sends, such as a server that needs a new sign-in, is
+always read in its window first. An item from before the agent ran its own
+calls has no **Send back**, as on the dashboard.
 
 These need the dashboard, and the message links to it: an item too large for
 a Slack window, and narrowing the values of a call before accepting it.

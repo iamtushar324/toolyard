@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -114,9 +115,11 @@ type msg struct {
 	SyncedAt                                           int64
 	Attempts                                           int
 	CreatedAt                                          int64
+	Pictures                                           int      // 0: none are due; else 1 plus the failed tries
+	PicturesDone                                       []string // in the thread, or given up
 }
 
-const msgColumns = `m.id, m.user_id, m.kind, m.request_id, m.request_ids, m.reason, m.channel_id, m.ts, m.synced_at, m.attempts, m.created_at`
+const msgColumns = `m.id, m.user_id, m.kind, m.request_id, m.request_ids, m.reason, m.channel_id, m.ts, m.synced_at, m.attempts, m.created_at, m.pictures, m.pictures_done`
 
 // messages reads the message rows that where selects. The rows are read in
 // full before the caller works on them: SQLite has one connection.
@@ -129,12 +132,15 @@ func (s *Service) messages(ctx context.Context, where string, args ...any) ([]ms
 	var out []msg
 	for rows.Next() {
 		var m msg
-		var ids string
-		if err := rows.Scan(&m.ID, &m.UserID, &m.Kind, &m.RequestID, &ids, &m.Reason, &m.ChannelID, &m.TS, &m.SyncedAt, &m.Attempts, &m.CreatedAt); err != nil {
+		var ids, pictures string
+		if err := rows.Scan(&m.ID, &m.UserID, &m.Kind, &m.RequestID, &ids, &m.Reason, &m.ChannelID, &m.TS, &m.SyncedAt, &m.Attempts, &m.CreatedAt, &m.Pictures, &pictures); err != nil {
 			return nil, err
 		}
 		if ids != "" {
 			_ = json.Unmarshal([]byte(ids), &m.RequestIDs)
+		}
+		if pictures != "" {
+			_ = json.Unmarshal([]byte(pictures), &m.PicturesDone)
 		}
 		out = append(out, m)
 	}
@@ -169,6 +175,15 @@ func (s *Service) hasCard(ctx context.Context, userID, requestID string) (bool, 
 	var n int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_slack_messages WHERE user_id = ? AND request_id = ? AND state IN (?, ?)`,
 		userID, requestID, msgPending, msgSent).Scan(&n)
+	return n > 0, err
+}
+
+// hasNewerCard reports whether this card was sent again: a later card of the
+// same item is in Slack.
+func (s *Service) hasNewerCard(ctx context.Context, m msg) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_slack_messages WHERE user_id = ? AND request_id = ? AND kind = ? AND state = ? AND id > ?`,
+		m.UserID, m.RequestID, kindCard, msgSent, m.ID).Scan(&n)
 	return n > 0, err
 }
 
@@ -250,17 +265,40 @@ func (s *Service) openSignature(ctx context.Context, userID string) (string, err
 	return sig, err
 }
 
-// lastChange is the newest change of these items, and how many are open.
-func (s *Service) lastChange(ctx context.Context, ids []string) (at int64, open int, err error) {
-	if len(ids) == 0 {
-		return 0, 0, nil
+// itemState is when an item last changed, and whether it is open.
+type itemState struct {
+	at   int64
+	open bool
+}
+
+// itemStates reads the state of these items. A deleted one is not in it.
+func (s *Service) itemStates(ctx context.Context, ids []string) (map[string]itemState, error) {
+	out := make(map[string]itemState, len(ids))
+	for part := range slices.Chunk(ids, 400) {
+		args := make([]any, len(part))
+		for i, id := range part {
+			args[i] = id
+		}
+		rows, err := s.db.QueryContext(ctx, `SELECT id, updated_at, status FROM inbox_requests WHERE id IN (?`+strings.Repeat(",?", len(part)-1)+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id, status string
+			var st itemState
+			if err := rows.Scan(&id, &st.at, &status); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			st.open = status == inbox.StatusPending
+			out[id] = st
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 	}
-	args := []any{inbox.StatusPending}
-	for _, id := range ids {
-		args = append(args, id)
-	}
-	err = s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(updated_at), 0), COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) FROM inbox_requests WHERE id IN (?`+strings.Repeat(",?", len(ids)-1)+`)`, args...).Scan(&at, &open)
-	return at, open, err
+	return out, nil
 }
 
 const day = 24 * time.Hour
