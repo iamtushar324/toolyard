@@ -662,6 +662,54 @@ func TestNoNoteAndNoRowOfIt(t *testing.T) {
 	})
 }
 
+// The same when no note can be made before a dispatch starts: the answer
+// warns only when the row of the refusal is missing, and names no dispatch.
+func TestNoNoteAtAllAndNoRowOfIt(t *testing.T) {
+	const tool = "rel.get_report"
+	const warning = "Warning: the audit record of this refusal was not saved."
+	for _, saved := range []bool{true, false} {
+		t.Run(fmt.Sprintf("saved=%v", saved), func(t *testing.T) {
+			f := newNoteFixture(t)
+			f.gw.callNotes = &failingNotes{CallNoter: f.notes, left: 0}
+			rows := 1
+			if !saved {
+				storetest.SkipUnlessSQLite(t) // the trigger is in SQLite's words
+				rows = 0
+				if _, err := f.db.Exec(`CREATE TRIGGER fail_audit BEFORE INSERT ON audit_events
+					WHEN NEW.event_type = 'call.failed' AND NEW.tool_name LIKE 'rel.%' BEGIN SELECT RAISE(ABORT,'test failure'); END`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res := f.call(t, f.agent, tool, map[string]any{"service": "web"})
+			if n := len(f.up.calls(t)); n != 0 {
+				t.Fatalf("%d calls reached the upstream", n)
+			}
+			if d, n := len(f.rows(t, "call.dispatch", tool)), len(f.rows(t, audit.EventCallFailed, tool)); d != 0 || n != rows {
+				t.Fatalf("%d dispatch rows, %d failed rows, want 0 and %d", d, n, rows)
+			}
+			s := structured(t, res)
+			if !res.IsError || s["status"] != statusNoCallNote || s["executed"] != false || s["message"] != textOf(res) ||
+				!strings.Contains(textOf(res), "Nothing was sent.") || strings.HasSuffix(textOf(res), warning) == saved {
+				t.Errorf("answer = %s, structured %v", textOf(res), s)
+			}
+			var meta map[string]any
+			if res.Meta != nil {
+				meta = res.Meta.AdditionalFields
+			}
+			if saved {
+				if meta[AuditMissingMarker] != nil || meta[WarningMarker] != nil {
+					t.Errorf("metadata = %v", meta)
+				}
+				return
+			}
+			if meta[AuditMissingMarker] != true || meta[WarningMarker] != warning+" Nothing was sent." ||
+				meta[DispatchIDMarker] != nil || meta[codemode.OutcomeUnknownMarker] != nil {
+				t.Errorf("metadata = %v", meta)
+			}
+		})
+	}
+}
+
 // An id above 2^53 stays the same id in the held call, the note and the log.
 // (A request to the Inbox refuses such a number, see inbox.browserNumbersSafe:
 // no grant can pin one.)

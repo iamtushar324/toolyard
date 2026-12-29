@@ -62,7 +62,9 @@ func hasWord(ws []string, list []string) bool {
 
 // RuleFlags computes the rule flags for one tool request.
 func RuleFlags(t ToolRequest) []Flag {
-	var out []Flag
+	// The look-alike flag is first, because the card shows the reason of the
+	// first red flag, and this one tells what a person cannot see for themselves.
+	out := lookalikeFlag(t.Params)
 	add := func(level, label, why string) {
 		for _, f := range out {
 			if f.Label == label {
@@ -72,12 +74,6 @@ func RuleFlags(t ToolRequest) []Flag {
 		out = append(out, Flag{Level: level, Label: label, Why: why, Source: "rule"})
 	}
 	ws := words(t.Tool)
-
-	// First, because the card shows the reason of the first red flag, and
-	// this one tells what a person cannot see for themselves.
-	if why := lookalikeWhy(t.Params); why != "" {
-		add(LevelRed, FlagLookalike, why)
-	}
 
 	if hasWord(ws, deleteWords) {
 		add(LevelRed, FlagDeletes, fmt.Sprintf("%s removes or deletes things.", t.Tool))

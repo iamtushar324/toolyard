@@ -172,8 +172,9 @@ the arguments. That happens when:
 
 The answer's structured content has the `status` `call_note_unavailable` and
 `executed: false`. It has them also when the audit row of the refusal could not
-be saved; the answer then ends with a warning that names the dispatch. A grant
-that let the call through is used up by a refusal. Ask again.
+be saved; the answer then ends with a warning, which names the dispatch when
+toolyard had already started one. A grant that let the call through is used up
+by a refusal. Ask again.
 
 The note itself is never logged, audited or returned to the agent. No server
 configuration can set the header: a static, OAuth or identity header with

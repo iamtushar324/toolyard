@@ -798,13 +798,15 @@ func auditWriteFailed(stage, dispatchID string, entry toolEntry, err error) {
 
 // auditKept writes a row that a caller who goes away must not erase: on a
 // context of its own, with a time limit. A write that fails is logged and
-// counted under stage.
-func (g *Gateway) auditKept(ctx context.Context, stage string, entry toolEntry, e audit.Event) {
+// counted under stage, and its error returned.
+func (g *Gateway) auditKept(ctx context.Context, stage string, entry toolEntry, e audit.Event) error {
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := g.audit.Write(wctx, e); err != nil {
+	err := g.audit.Write(wctx, e)
+	if err != nil {
 		auditWriteFailed(stage, "", entry, err)
 	}
+	return err
 }
 
 // InFlight returns the number of tool calls currently being routed. Used
@@ -2383,11 +2385,7 @@ func (g *Gateway) dispatch(ctx context.Context, entry toolEntry, args map[string
 		if auditErr != nil {
 			warning = auditMissingWarning(dispatchID)
 		}
-		res := withDispatchID(noNoteResult(entry, agentID, noNote.cause, warning, ev), dispatchID)
-		if auditErr != nil {
-			markAuditMissing(res, warning+" Nothing was sent.")
-		}
-		return res, nil
+		return withDispatchID(noNoteResult(entry, agentID, noNote.cause, warning, ev), dispatchID), nil
 	}
 	auditMissing := false
 	if auditErr != nil {
@@ -2452,9 +2450,12 @@ func auditMissingWarning(dispatchID string) string {
 	return "Warning: the audit record for dispatch " + dispatchID + " was not saved."
 }
 
-// markAuditMissing puts warning into the metadata of res, a result of
-// withDispatchID.
+// markAuditMissing puts warning into the metadata of res, which must be the
+// caller's own: a new result or one of withDispatchID.
 func markAuditMissing(res *mcp.CallToolResult, warning string) {
+	if res.Meta == nil {
+		res.Meta = &mcp.Meta{AdditionalFields: map[string]any{}}
+	}
 	res.Meta.AdditionalFields[AuditMissingMarker] = true
 	res.Meta.AdditionalFields[WarningMarker] = warning
 }

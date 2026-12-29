@@ -122,6 +122,11 @@ func (s *Service) SyncLegacy(ctx context.Context) error {
 			params[k] = Constraint{Op: "eq", Eq: v}
 		}
 		t := ToolRequest{CallID: "call_1", LegacyParamsJSON: args, Tool: tool, Upstream: upstream, Summary: reason, Params: params}
+		if status == "pending" {
+			// The only rule flag of a held call: the others judge what an
+			// agent wrote in a request.
+			t.Flags = lookalikeFlag(params)
+		}
 		if status == "allowed" {
 			t.Decision = ToolAllowed
 			t.Verdict = VerdictAccepted
@@ -174,6 +179,9 @@ func (s *Service) SyncLegacy(ctx context.Context) error {
 			}
 			if len(prev.Tools) == 1 {
 				r.Tools[0].Reason = prev.Tools[0].Reason
+				if r.Status != StatusPending {
+					r.Tools[0].Flags = prev.Tools[0].Flags // as the person who decided saw it
+				}
 			}
 		} else if e != sql.ErrNoRows {
 			return e

@@ -319,18 +319,23 @@ func noteProblem(cause error) (why, next string, known bool) {
 
 // refuseWithoutNote is the terminal outcome of a call whose tool asks for a
 // note when none can be made: nothing is sent, and the audit row names the
-// call and why.
+// call and why. The answer warns when that row could not be saved. No
+// dispatch started, so the warning names none.
 func (g *Gateway) refuseWithoutNote(ctx context.Context, entry toolEntry, args map[string]any,
 	agentID, reason, approvalID string, cause error, ev *metrics.Event) *mcp.CallToolResult {
-	g.auditRefusedCall(ctx, entry, args, audit.Event{
+	warning := ""
+	if err := g.auditRefusedCall(ctx, entry, args, audit.Event{
 		EventType: audit.EventCallFailed, AgentID: agentID, Decision: "refused", Reason: reason, ApprovalID: approvalID,
 		ResultSummary: (&noNoteError{cause: cause}).Error(),
-	})
-	return noNoteResult(entry, agentID, cause, "", ev)
+	}); err != nil {
+		warning = "Warning: the audit record of this refusal was not saved."
+	}
+	return noNoteResult(entry, agentID, cause, warning, ev)
 }
 
 // noNoteResult is the answer to a call that was not sent for want of a note.
-// warning, when there is one, ends its text.
+// warning, when there is one, says that its audit row is missing: it ends the
+// text and is in the metadata.
 func noNoteResult(entry toolEntry, agentID string, cause error, warning string, ev *metrics.Event) *mcp.CallToolResult {
 	why, next, known := noteProblem(cause)
 	if !known {
@@ -340,23 +345,25 @@ func noNoteResult(entry toolEntry, agentID string, cause error, warning string, 
 	ev.ErrorClass = "call_note"
 	text := fmt.Sprintf("%s needs a signed note of who makes the call, and toolyard could not make one: %s. Nothing was sent. %s",
 		entry.tool.Name, why, next)
-	if warning != "" {
-		text += " " + warning
+	if warning == "" {
+		return nothingSent(entry, statusNoCallNote, text)
 	}
-	return nothingSent(entry, statusNoCallNote, text)
+	res := nothingSent(entry, statusNoCallNote, text+" "+warning)
+	markAuditMissing(res, warning+" Nothing was sent.")
+	return res
 }
 
 // auditRefusedCall writes e, the row of a call that did not run, with the
 // tool and the arguments of the call: a refused call has no call.dispatch
 // row that would name what it was aimed at. The row is often the only trace
 // of the attempt, so a caller that went away does not stop it, and a write
-// that fails is logged and counted.
-func (g *Gateway) auditRefusedCall(ctx context.Context, entry toolEntry, args map[string]any, e audit.Event) {
+// that fails is logged and counted; the error is for an answer that says so.
+func (g *Gateway) auditRefusedCall(ctx context.Context, entry toolEntry, args map[string]any, e audit.Event) error {
 	e.UpstreamName, e.ToolName = entry.upstream, entry.tool.Name
 	if args != nil {
 		e.Arguments, _ = json.Marshal(args)
 	}
-	g.auditKept(ctx, "refusal", entry, e)
+	return g.auditKept(ctx, "refusal", entry, e)
 }
 
 // refuseProtectedInternal refuses a gateway integration's own call

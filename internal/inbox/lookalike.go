@@ -61,10 +61,17 @@ func lookalike(text []rune) (wrong string, at int) {
 					break
 				}
 			}
-			if alphabet == "" {
-				latin = latin || unicode.Is(unicode.Latin, r)
-			} else if other == "" {
-				other, at = alphabet, i
+			switch {
+			case alphabet != "":
+				if other == "" {
+					other, at = alphabet, i
+				}
+			case unicode.Is(unicode.Latin, r):
+				latin = true
+			case unicode.IsLetter(r) && !unicode.Is(unicode.Common, r):
+				// A letter of another script ends the word ("A社とＢ社"). A
+				// mark, a digit and a letter of no script (\u02bc) do not.
+				latin, other = false, ""
 			}
 			if latin && other != "" {
 				return "mixes Latin and " + other + " letters in one word", at
@@ -76,9 +83,13 @@ func lookalike(text []rune) (wrong string, at int) {
 
 // unseen reports whether text[i] cannot be seen or changes the reading
 // direction, outside its ordinary uses: a soft hyphen, a joiner inside an
-// emoji or in a script that spells with it, and the flag of a region.
+// emoji or in a script that spells with it, the flag of a region, and a
+// selector that picks a variant of the character before it.
 func unseen(text []rune, i int) bool {
 	r := text[i]
+	if unicode.Is(unicode.Variation_Selector, r) {
+		return i == 0 || !hasVariant(text, i)
+	}
 	if !unicode.In(r, unicode.Cf, unicode.Other_Default_Ignorable_Code_Point) ||
 		r == softHyphen || unicode.Is(unicode.Prepended_Concatenation_Mark, r) { // the second are signs that one sees
 		return false
@@ -101,7 +112,33 @@ func unseen(text []rune, i int) bool {
 	return true
 }
 
+// hasVariant reports whether the character before the variation selector
+// text[i] is one that takes it. Another selector is none, so a row of them
+// hides nothing.
+func hasVariant(text []rune, i int) bool {
+	base, r := text[i-1], text[i]
+	switch {
+	case r < 0x2000: // the Mongolian ones
+		return unicode.IsLetter(base) && unicode.Is(unicode.Mongolian, base)
+	case unicode.Is(unicode.Han, base):
+		return true
+	case strings.ContainsRune("0123456789#*", base): // only in a keycap ("1\ufe0f\u20e3")
+		return i+1 < len(text) && text[i+1] == '\u20e3'
+	}
+	// The named ones are emoji too: ©, ®, ℹ, ‼, ⁉, 〰 and 〽.
+	return r <= 0xfe0f && (strings.ContainsRune("\u00a9\u00ae\u2139\u203c\u2049\u3030\u303d", base) || base >= 0x2000 && unicode.IsSymbol(base))
+}
+
 func partOfEmoji(r rune) bool { return r == '\ufe0f' || r >= 0x2000 && unicode.IsSymbol(r) }
+
+// lookalikeFlag is FlagLookalike for a call with params, or no flag.
+func lookalikeFlag(params map[string]Constraint) []Flag {
+	why := lookalikeWhy(params)
+	if why == "" {
+		return nil
+	}
+	return []Flag{{Level: LevelRed, Label: FlagLookalike, Why: why, Source: "rule"}}
+}
 
 // lookalikeWhy is the reason for FlagLookalike: the first name or value in
 // params that a person would misread, "" when there is none.

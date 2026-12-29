@@ -100,3 +100,49 @@ func TestLegacyDecisionRecordsDeciderUserID(t *testing.T) {
 		t.Fatalf("decided_by=%q decider_name=%q", decidedBy, deciderName)
 	}
 }
+
+// The approval bus holds calls without a request to the Inbox. Such a call
+// gets the look-alike flag too, and no other rule flag; the decided request
+// keeps what the card showed.
+func TestLegacyLookalikeFlag(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	now, deadline := time.Now().UnixMilli(), time.Now().Add(time.Hour).UnixMilli()
+	for id, args := range map[string]string{
+		"ap_mixed": `{"email":"j\u043ehn.tester@example.com"}`,
+		"ap_plain": `{"email":"john.tester@example.com"}`,
+	} {
+		if _, err := e.svc.db.Exec(`INSERT INTO approval_requests(id,agent_id,upstream_name,tool_name,arguments,reason,status,created_at,expires_at) VALUES(?,'ag_legacy','fixture','fixture.delete',?,'Original explanation','pending',?,?)`, id, args, now, deadline); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := Flag{Level: LevelRed, Label: FlagLookalike, Source: "rule",
+		Why: `The "email" parameter mixes Latin and Cyrillic letters in one word: "j\u043ehn.tester@example.com".`}
+	check := func(when string) {
+		t.Helper()
+		if err := e.svc.SyncLegacy(ctx); err != nil {
+			t.Fatal(err)
+		}
+		mixed, err := e.svc.Get(ctx, "ap_mixed")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f := mixed.Tools[0].Flags; len(f) != 1 || f[0] != want || !NeedsPasskey(mixed, []bool{true}) {
+			t.Errorf("%s: flags %+v, want only %+v", when, f, want)
+		}
+		plain, err := e.svc.Get(ctx, "ap_plain")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f := plain.Tools[0].Flags; len(f) != 0 {
+			t.Errorf("%s: plain values have the flags %+v", when, f)
+		}
+	}
+	check("held")
+	for _, id := range []string{"ap_mixed", "ap_plain"} {
+		if _, err := e.svc.Decide(ctx, id, Decision{Action: "submit", RequestRevision: 1, SubmissionID: "flag-" + id, Verdicts: map[string]CallVerdict{"call_1": {Verdict: VerdictRejected}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("decided")
+}
