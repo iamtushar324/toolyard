@@ -51,7 +51,7 @@ func TestALostNotificationIsFound(t *testing.T) {
 	if n := len(e.slack.shown("D-U2")); n != 1 {
 		t.Fatalf("bob has %d messages", n)
 	}
-	if has, err := e.svc.hasCard(e.ctx, e.ada.ID, quiet.ID); err != nil || has {
+	if has, err := e.svc.hasCard(e.ctx, &link{UserID: e.ada.ID, ChannelID: "D-U1"}, quiet.ID); err != nil || has {
 		t.Fatalf("an item came before its notification: %v %v", has, err)
 	}
 
