@@ -967,7 +967,7 @@ gets up to ten of their open items, then each new one as it is due.
 
 After **Disconnect** the messages stay in Slack, but they do not change any
 more and their buttons do nothing. When the same Slack account connects
-again, they follow their items again.
+again, those of the last 30 days follow their items again.
 
 ### What comes, and when
 
@@ -1035,7 +1035,8 @@ Slack refused in the last day.
 | Messages stopped after a token was revoked | **Replace the tokens**. Waiting messages are sent then |
 
 `inbox_slack_messages` records which message shows which item (rows older
-than 30 days go once their item is closed), and `inbox_slack_links` who
+than 30 days go once their item is closed, or when nobody is connected with
+their conversation), and `inbox_slack_links` who
 connected. When Slack's answer to a new message gets lost, toolyard looks for
 the message in the conversation before it sends it again.
 

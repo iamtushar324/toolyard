@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -402,6 +403,34 @@ func TestALostAnswerMakesNoSecondMessage(t *testing.T) {
 	}
 }
 
+// The answer to a digest gets lost after one of its updates was snoozed. That
+// update stays out of the message until its snooze ends.
+func TestALostDigestKeepsASnoozedUpdateOut(t *testing.T) {
+	e := ready(t)
+	one, two := e.send(e.adaAgent, update("Update 1")).ID, e.send(e.adaAgent, update("Update 2")).ID
+	e.svc.Deliver(e.ctx, inbox.Push{Reason: "digest", RequestIDs: []string{one, two}})
+	e.snooze(one, 60)
+	e.slack.failNext("chat.postMessage", "done:hangup")
+	for range 3 {
+		e.svc.Sync(e.ctx)
+		e.advance(maxWait)
+	}
+	ms := e.slack.shown("D-U1")
+	if got := words(ms); len(ms) != 2 || strings.Contains(got, "Update 1") || !strings.Contains(got, "Update 2") {
+		t.Fatalf("%d messages: %s", len(ms), got)
+	}
+	e.press("U1", actReadAll, elements(ms[1])[actReadAll]["value"].(string))
+	if a, b := e.get(one), e.get(two); !a.IsOpen() || b.IsOpen() {
+		t.Fatalf("the snoozed update is %s, the other one %s", a.Status, b.Status)
+	}
+	e.advance(time.Hour)
+	e.inbox.Tick(e.ctx)
+	e.svc.Sync(e.ctx)
+	if ms := e.slack.shown("D-U1"); len(ms) != 3 || !strings.Contains(words(ms[2]), "Update 1") {
+		t.Fatalf("%d messages after the snooze: %s", len(ms), words(ms))
+	}
+}
+
 // sent is a question of ada's agent that Slack shows.
 func (e *testEnv) sent(sub *inbox.Submission) *inbox.Request {
 	e.t.Helper()
@@ -484,6 +513,129 @@ func TestAnotherAccountLeavesTheFirstOneAlone(t *testing.T) {
 	}
 	if after := words(e.slack.shown("D-U1")); after != before {
 		t.Fatalf("the first conversation changed:\n%s", after)
+	}
+}
+
+// moveTo connects ada's other Slack account.
+func (e *testEnv) moveTo(slackID string) {
+	e.t.Helper()
+	if err := e.svc.Disconnect(e.ctx, e.ada); err != nil {
+		e.t.Fatal(err)
+	}
+	e.slack.addUser("ada@example.com", slackID, "ada.l")
+	e.connect(e.ada, slackID)
+}
+
+// A person changes their Slack account in the middle of a pass: what the pass
+// still sends does not go to the first account.
+func TestAChangeOfAccountInTheMiddleOfAPass(t *testing.T) {
+	e := ready(t)
+	one, two := e.sent(question(inbox.UrgencyNow)), e.sent(question(inbox.UrgencyNow))
+	e.answer(one)
+	e.answer(two)
+	var moved atomic.Bool
+	e.slack.onCall = func(method string) {
+		if method == "chat.update" && moved.CompareAndSwap(false, true) {
+			e.moveTo("U9")
+		}
+	}
+	e.svc.Sync(e.ctx)
+	if ms := e.active("D-U1"); len(ms) != 1 { // the first update was on its way
+		t.Fatalf("%d of 2 cards did not change: %s", len(ms), words(e.slack.shown("D-U1")))
+	}
+}
+
+// A notification that came while the channel was off brings its item also
+// when only the first account of the person had a card of it.
+func TestAnItemOfTheFirstAccountIsNotLost(t *testing.T) {
+	e := ready(t)
+	r := e.sent(question(inbox.UrgencyNow))
+	for range catchUp {
+		e.send(e.adaAgent, question(inbox.UrgencyNow))
+		e.advance(time.Second)
+	}
+	e.moveTo("U9")
+	e.svc.Sync(e.ctx)
+	has := func() bool {
+		for _, m := range e.active("D-U9") {
+			if elements(m)[actReview]["value"] == r.ID {
+				return true
+			}
+		}
+		return false
+	}
+	if n := len(e.active("D-U9")); n != catchUp || has() {
+		t.Fatalf("%d cards for the new account", n)
+	}
+	if _, err := e.db.Exec(`INSERT INTO inbox_pushes(request_id, agent_id, group_key, reason, urgency, due_at, sent_at, outcome) VALUES (?,?,'','new','now',?,?,'sent')`,
+		r.ID, r.AgentID, e.svc.now().UnixMilli(), e.svc.now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	e.advance(2 * missedAfter)
+	e.svc.Sync(e.ctx)
+	if !has() {
+		t.Fatalf("the item did not come: %s", words(e.active("D-U9")))
+	}
+}
+
+// Rows of a conversation that is not connected do not stay for ever.
+func TestOldRecordsAreDeleted(t *testing.T) {
+	e := ready(t)
+	e.sent(question(inbox.UrgencyNow))
+	e.send(e.bobAgent, question(inbox.UrgencyNow))
+	e.svc.Sync(e.ctx)
+	if err := e.svc.Disconnect(e.ctx, e.ada); err != nil {
+		t.Fatal(err)
+	}
+	left := func(want int) {
+		t.Helper()
+		e.svc.clean(e.ctx)
+		var n int
+		if err := e.db.QueryRow(`SELECT COUNT(*) FROM inbox_slack_messages`).Scan(&n); err != nil || n != want {
+			t.Fatalf("%d rows, want %d: %v", n, want, err)
+		}
+	}
+	e.advance(keepMessages - time.Hour)
+	left(2)
+	e.advance(2 * time.Hour)
+	left(1) // bob is still connected
+}
+
+// The answer to a card gets lost, and another Slack account comes in between.
+// The card closes when the first account is back.
+func TestALostCardWaitsForItsOwnAccount(t *testing.T) {
+	for _, early := range []bool{true, false} {
+		t.Run(fmt.Sprintf("decided early: %v", early), func(t *testing.T) {
+			e := ready(t)
+			e.slack.failNext("chat.postMessage", "done:hangup")
+			r := e.sent(question(inbox.UrgencyNow))
+			change := func(slackID string) {
+				t.Helper()
+				e.moveTo(slackID)
+				e.advance(maxWait)
+				e.svc.Sync(e.ctx)
+			}
+			want := 1
+			if early {
+				e.answer(r)
+				want = 0
+			}
+			change("U9")
+			if n := len(e.active("D-U9")); n != want {
+				t.Fatalf("%d open cards for the other account, want %d", n, want)
+			}
+			change("U1")
+			if ms := e.active("D-U1"); len(ms) != want {
+				t.Fatalf("%d open cards for the first account, want %d: %s", len(ms), want, words(ms))
+			}
+			if !early {
+				e.answer(r)
+				e.svc.Sync(e.ctx)
+			}
+			if ms := e.active("D-U1"); len(ms) != 0 {
+				t.Fatalf("still open: %s", words(ms))
+			}
+		})
 	}
 }
 

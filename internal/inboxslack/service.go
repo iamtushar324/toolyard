@@ -187,10 +187,11 @@ func (s *Service) still(c *config) error {
 // errWaits stops a call to Slack for a person who may not get it now.
 var errWaits = errors.New("this person is not connected, or may not sign in")
 
-// to is c for what one person sees. It takes time to collect that, so each
-// call to Slack first checks that the channel is still on, and that the
-// person is still connected and may still sign in.
-func (s *Service) to(ctx context.Context, c *config, userID string) *config {
+// to is c for what one person sees in one conversation. It takes time to
+// collect that, so each call to Slack first checks that the channel is still
+// on, that the person is still connected with this conversation, and that they
+// may still sign in.
+func (s *Service) to(ctx context.Context, c *config, userID, channelID string) *config {
 	one := *c
 	one.live = func() error {
 		if err := s.still(c); err != nil {
@@ -198,7 +199,7 @@ func (s *Service) to(ctx context.Context, c *config, userID string) *config {
 		}
 		var n int
 		err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_slack_links l JOIN users u ON u.id = l.user_id
-			WHERE l.user_id = ? AND l.state = ? AND u.status = ?`, userID, linkActive, identity.StatusActive).Scan(&n)
+			WHERE l.user_id = ? AND l.channel_id = ? AND l.state = ? AND u.status = ?`, userID, channelID, linkActive, identity.StatusActive).Scan(&n)
 		if err == nil && n == 0 {
 			return errWaits
 		}

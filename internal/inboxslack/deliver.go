@@ -18,7 +18,6 @@ const (
 	maxAttempts  = 1000 // at one try every maxWait: a week
 	maxWait      = 10 * time.Minute
 	keepMessages = 30 * day
-	digestFor    = 7 * day // how long a digest follows its items
 	homeFor      = 7 * day // how long an opened Home tab is kept up to date
 	homeRetry    = time.Minute
 	catchUp      = 10 // open items sent to a person who just connected
@@ -153,7 +152,7 @@ func (s *Service) queueMissed(ctx context.Context) error {
 		WHERE r.status = ? AND r.expires_at > ? AND `
 	notified := `EXISTS (SELECT 1 FROM inbox_pushes p WHERE p.request_id = r.id AND p.outcome IN ('sending', 'sent', 'grouped')
 		AND p.sent_at >= l.confirmed_at AND p.sent_at BETWEEN ? AND ?`
-	noMessage := ` AND NOT EXISTS (SELECT 1 FROM inbox_slack_messages m WHERE m.user_id = l.user_id
+	noMessage := ` AND NOT EXISTS (SELECT 1 FROM inbox_slack_messages m WHERE m.user_id = l.user_id AND m.channel_id IN ('', l.channel_id)
 		AND (m.request_id = r.id OR m.request_ids LIKE '%"' || r.id || '"%')`
 	order := ` ORDER BY r.created_at, r.id`
 
@@ -208,8 +207,7 @@ func (s *Service) RunSync(ctx context.Context) {
 		s.Sync(ctx)
 		if s.now().Sub(cleaned) > time.Hour {
 			cleaned = s.now()
-			_, _ = s.db.ExecContext(ctx, `DELETE FROM inbox_slack_messages WHERE state IN (?, ?) AND created_at < ?`, msgDone, msgFailed, s.now().Add(-keepMessages).UnixMilli())
-			_, _ = s.db.ExecContext(ctx, `DELETE FROM inbox_slack_links WHERE state = ? AND nonce_expires_at < ?`, linkPending, s.now().UnixMilli())
+			s.clean(ctx)
 		}
 		select {
 		case <-ctx.Done():
@@ -217,6 +215,20 @@ func (s *Service) RunSync(ctx context.Context) {
 		case <-t.C:
 		case <-s.wake:
 		}
+	}
+}
+
+// clean deletes the old rows that nothing uses any more: of messages that are
+// not touched again, of messages in a conversation that is not connected, and
+// of Connect messages that nobody answered.
+func (s *Service) clean(ctx context.Context) {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM inbox_slack_messages WHERE created_at < ? AND (state IN (?, ?) OR NOT EXISTS (
+		SELECT 1 FROM inbox_slack_links l WHERE l.user_id = inbox_slack_messages.user_id AND l.state = ? AND inbox_slack_messages.channel_id IN ('', l.channel_id)))`,
+		s.now().Add(-keepMessages).UnixMilli(), msgDone, msgFailed, linkActive); err != nil && ctx.Err() == nil {
+		s.log.Warn("delete old messages", "err", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM inbox_slack_links WHERE state = ? AND nonce_expires_at < ?`, linkPending, s.now().UnixMilli()); err != nil && ctx.Err() == nil {
+		s.log.Warn("delete old Connect messages", "err", err)
 	}
 }
 
@@ -333,7 +345,7 @@ func (s *Service) sendPending(ctx context.Context, c *config) error {
 		return err
 	}
 	for _, m := range ms {
-		if err := s.sendOne(ctx, s.to(ctx, c, m.UserID), m); err != nil && !errors.Is(err, errWaits) {
+		if err := s.sendOne(ctx, c, m); err != nil && !errors.Is(err, errWaits) {
 			if s.hold(err) || ctx.Err() != nil {
 				return err
 			}
@@ -356,10 +368,11 @@ func (s *Service) sendOne(ctx context.Context, c *config, m msg) error {
 	if err != nil {
 		return err
 	}
-	if l == nil || l.State != linkActive {
+	if l == nil || l.State != linkActive || m.ChannelID != "" && m.ChannelID != l.ChannelID {
 		return errWaits
 	}
-	if m.TriedAt > 0 && m.ChannelID == l.ChannelID {
+	c = s.to(ctx, c, l.UserID, l.ChannelID)
+	if m.TriedAt > 0 {
 		// Slack can have the message although its answer to the last try got
 		// lost. Then this is the message: a second one would never close.
 		ts, err := c.findMessage(ctx, m.ChannelID, m.ID, time.UnixMilli(m.TriedAt).Add(-clockSkew))
@@ -416,16 +429,15 @@ func (s *Service) sendOne(ctx context.Context, c *config, m msg) error {
 		at = r.UpdatedAt
 		versions = forms(s.item(ctx, r), func(it item) message { return card(it, m.Reason) })
 	}
-	if m.TriedAt == 0 || m.ChannelID != l.ChannelID {
-		if err := s.setMsg(ctx, m.ID, `channel_id = ?, tried_at = ?`, l.ChannelID, s.now().UnixMilli()); err != nil {
-			return err
-		}
+	// What this try sends, and where, before it: its answer can get lost.
+	if err := s.setMsg(ctx, m.ID, `channel_id = ?, tried_at = ?, request_ids = ?`, l.ChannelID, s.now().UnixMilli(), listed); err != nil {
+		return err
 	}
 	var ts string
 	if err := put(versions, func(v message) error { ts, err = c.postMessage(ctx, l.ChannelID, m.ID, v); return err }); err != nil {
 		return err
 	}
-	return s.setMsg(ctx, m.ID, `state = ?, ts = ?, synced_at = ?, request_ids = ?, pictures = ?, attempts = 0, next_at = 0, error = ''`, msgSent, ts, at, listed, pictures)
+	return s.setMsg(ctx, m.ID, `state = ?, ts = ?, synced_at = ?, pictures = ?, attempts = 0, next_at = 0, error = ''`, msgSent, ts, at, pictures)
 }
 
 // snoozedSince reports whether the person snoozed an item after m was queued:
@@ -496,7 +508,7 @@ func (s *Service) refreshCards(ctx context.Context, c *config) error {
 // show replaces a sent message and records what it shows now. It returns an
 // error only when the whole pass must stop.
 func (s *Service) show(ctx context.Context, c *config, m msg, versions []message, state string, at int64) error {
-	c = s.to(ctx, c, m.UserID)
+	c = s.to(ctx, c, m.UserID, m.ChannelID)
 	err := put(versions, func(v message) error { return c.updateMessage(ctx, m.ChannelID, m.TS, v) })
 	if errors.Is(err, errWaits) {
 		return nil
@@ -568,7 +580,7 @@ func (s *Service) refreshDigests(ctx context.Context, c *config) error {
 			at, open, lost = max(at, st.at), open || mine && st.open, lost || !mine
 		}
 		state := msgSent
-		if !open || s.now().UnixMilli()-m.CreatedAt > digestFor.Milliseconds() {
+		if !open {
 			state = msgDone
 		} else if at == m.SyncedAt && !lost {
 			continue
@@ -635,7 +647,7 @@ func (s *Service) refreshHomes(ctx context.Context, c *config) error {
 		if sig == l.HomeShown || s.homeWaits(l.UserID) {
 			continue
 		}
-		if err := s.showHome(ctx, s.to(ctx, c, l.UserID), l, sig); err != nil && !errors.Is(err, errWaits) {
+		if err := s.showHome(ctx, s.to(ctx, c, l.UserID, l.ChannelID), l, sig); err != nil && !errors.Is(err, errWaits) {
 			if s.hold(err) || ctx.Err() != nil {
 				return err
 			}
@@ -722,7 +734,7 @@ func (s *Service) sendPictures(ctx context.Context, c *config) error {
 		return err
 	}
 	for _, m := range ms {
-		if err := s.sendPicturesOf(ctx, s.to(ctx, c, m.UserID), m); err != nil && !errors.Is(err, errWaits) {
+		if err := s.sendPicturesOf(ctx, s.to(ctx, c, m.UserID, m.ChannelID), m); err != nil && !errors.Is(err, errWaits) {
 			return err
 		}
 	}

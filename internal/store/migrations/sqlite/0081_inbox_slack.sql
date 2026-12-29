@@ -25,7 +25,7 @@
 --   request_ids  the digest's items (JSON list), '' for a card
 --   reason       why it is sent: new, reminder, snooze_end, digest
 --   channel_id   the conversation it goes to, '' before the first try
---   tried_at     when Slack was first asked to put it there, 0 before that:
+--   tried_at     when Slack was last asked to put it there, 0 before that:
 --                the message can be there although the answer got lost
 --   ts           Slack's id of it in that conversation, '' before it is sent
 --   state        'pending' (to send), 'sent' (follows its item), 'done'
@@ -36,7 +36,8 @@
 --                the failed tries of each picture (JSON object by blob; -1
 --                for one that is there or was given up)
 --   attempts, next_at, error  retries
--- Rows that are done or failed are deleted after 30 days.
+-- Rows that are done or failed, or in a conversation that is not connected,
+-- are deleted after 30 days.
 --
 -- Same schema as migrations/postgres/0081_inbox_slack.sql.
 -- Rollback: an older binary ignores both tables and sends nothing to

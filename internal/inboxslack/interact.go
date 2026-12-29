@@ -129,7 +129,7 @@ func (s *Service) press(ctx context.Context, c *config, in *interaction, a press
 	if err != nil {
 		return say("Toolyard", explain(err), "")
 	}
-	c = s.to(ctx, c, p.ID)
+	c = s.to(ctx, c, p.ID, p.link.ChannelID)
 	switch name {
 	case actAcceptAll, actRejectAll:
 		return s.pickAll(ctx, c, in, p, name)
@@ -542,7 +542,7 @@ func (s *Service) homeOpened(ctx context.Context, c *config, teamID string, ev h
 	if err != nil {
 		return err
 	}
-	return s.showHome(ctx, s.to(ctx, c, p.ID), p.link, sig)
+	return s.showHome(ctx, s.to(ctx, c, p.ID, p.link.ChannelID), p.link, sig)
 }
 
 // handle works on one envelope from Slack, which arrived at received. The

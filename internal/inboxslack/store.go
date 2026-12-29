@@ -126,14 +126,14 @@ const msgColumns = `m.id, m.user_id, m.kind, m.request_id, m.request_ids, m.reas
 
 // messages reads the message rows that where selects, of people who are
 // connected and may sign in: the messages of the others wait until they are
-// back. A message in the conversation with another Slack account, or with
-// another app, waits too. The rows are read in full before the caller works
-// on them: SQLite has one connection.
+// back. A message that went, or can have gone, to the conversation with another
+// Slack account or another app waits too. The rows are read in full before the
+// caller works on them: SQLite has one connection.
 func (s *Service) messages(ctx context.Context, where string, args ...any) ([]msg, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+msgColumns+` FROM inbox_slack_messages m
 		JOIN users u ON u.id = m.user_id AND u.status = ?
-		JOIN inbox_slack_links l ON l.user_id = m.user_id AND l.state = ? AND (m.state = ? OR m.channel_id = l.channel_id) `+where,
-		append([]any{identity.StatusActive, linkActive, msgPending}, args...)...)
+		JOIN inbox_slack_links l ON l.user_id = m.user_id AND l.state = ? AND m.channel_id IN ('', l.channel_id) `+where,
+		append([]any{identity.StatusActive, linkActive}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -180,16 +180,16 @@ func (s *Service) queue(ctx context.Context, userID, kind, requestID, requestIDs
 }
 
 // hasCard reports whether the person has a card of this item that is in the
-// conversation l, or that waits to be sent.
+// conversation l, or that waits to be sent there.
 func (s *Service) hasCard(ctx context.Context, l *link, requestID string) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_slack_messages WHERE user_id = ? AND request_id = ? AND (state = ? OR state = ? AND channel_id = ?)`,
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_slack_messages WHERE user_id = ? AND request_id = ? AND state IN (?, ?) AND channel_id IN ('', ?)`,
 		l.UserID, requestID, msgPending, msgSent, l.ChannelID).Scan(&n)
 	return n > 0, err
 }
 
 // hasNewerCard reports whether a later card of the same item is in the
-// conversation channel, or (with waiting) waits to be sent.
+// conversation channel, or (with waiting) waits to be sent there.
 func (s *Service) hasNewerCard(ctx context.Context, m msg, channel string, waiting bool) (bool, error) {
 	also := msgSent
 	if waiting {
@@ -197,8 +197,8 @@ func (s *Service) hasNewerCard(ctx context.Context, m msg, channel string, waiti
 	}
 	var n int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_slack_messages WHERE user_id = ? AND request_id = ? AND kind = ? AND id > ?
-		AND state IN (?, ?) AND (state = ? OR channel_id = ?)`,
-		m.UserID, m.RequestID, kindCard, m.ID, msgSent, also, msgPending, channel).Scan(&n)
+		AND state IN (?, ?) AND channel_id IN ('', ?)`,
+		m.UserID, m.RequestID, kindCard, m.ID, msgSent, also, channel).Scan(&n)
 	return n > 0, err
 }
 
