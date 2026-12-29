@@ -917,6 +917,104 @@ Settings → **Inbox & permissions**:
   you lose every device, start the gateway once with
   `-inbox-reset-passkeys`.
 
+## The Inbox in Slack
+
+Each person can get their own Inbox items as direct messages from a private
+Slack app, and answer, accept or reject them there. An item decided in Slack
+closes on the dashboard, and the other way round. The channel is off until
+an admin sets it up, and a person gets nothing until they connect their own
+Slack account.
+
+toolyard holds one outgoing connection to Slack (Socket Mode), so Slack
+needs no address that reaches your gateway.
+
+### Set up the app (an admin, one time)
+
+1. Open **Settings → Notifications → Slack** and press **Create the Slack
+   app**. Slack opens with the app's manifest filled in. Choose the
+   workspace, then **Create**.
+2. In Slack, press **Install to Workspace** and allow it.
+3. Copy the **Bot User OAuth Token** (`xoxb-…`) from **OAuth &
+   Permissions**.
+4. Under **Basic Information → App-Level Tokens**, generate a token with the
+   scope `connections:write` and copy it (`xapp-…`).
+5. Paste both tokens in the dashboard and save. toolyard checks them with
+   Slack, seals them with `secrets.key` and turns the channel on.
+
+The app asks for `chat:write`, `files:write`, `im:write`, `users:read` and
+`users:read.email`. It reads no channel and no message.
+
+**What leaves your gateway.** Once the channel is on, the text of an item,
+the exact values of its calls and its pictures go to that Slack workspace,
+for the people who connected. Slack's own retention applies to them. Turn
+the channel on only for a workspace you would trust with your Inbox.
+
+**Off** stops every message and every decision from Slack, and keeps the
+tokens and the connected accounts. **Remove** forgets both. An operator
+token can do neither: both need an admin signed in to the dashboard.
+
+### Connect an account (each person)
+
+Press **Connect Slack** on the **Inbox** page. toolyard finds the Slack account with the
+same email address and asks it to confirm: the person presses **Connect** in
+Slack within 24 hours. One Slack account decides for one person. The person
+gets up to ten of their open items, then each new one as it is due.
+
+### What comes, and when
+
+The rules of *When your phone buzzes* above decide the time: urgency, the
+cap per agent, grouping, quiet hours, the digest times, one reminder and the
+end of a snooze.
+
+- A question, a blocker and a request for permission: one message per item.
+  Pictures follow in its thread.
+- Updates: together, in one message at the digest times.
+- The app's **Home** tab lists every open item.
+
+### What can be decided there
+
+| Item | In Slack |
+| --- | --- |
+| A yes/no question, or one choice of up to four | One press on the message, or an answer in words |
+| Every other question | A window with a field for each question |
+| Calls that need permission | A window with every call, its exact values, its warnings, and **Accept** or **Reject** for each |
+| Deny, send back, dismiss, snooze, mark as read | Buttons and the ⋯ menu of the message |
+
+A message never accepts a call by itself: accepting always happens in the
+window, which shows the exact values. If the item changed after the window
+opened, nothing is decided and the window shows the new content.
+
+These need the dashboard, and the message links to it: an item too large for
+a Slack window, and narrowing the values of a call before accepting it.
+
+**Passkeys.** Slack cannot ask for a passkey. A person who registered one
+accepts high-risk calls on the dashboard only, until they turn on **Accept
+high-risk calls in Slack without my passkey** in the same panel. Only they
+can turn it on, signed in to the dashboard, and the audit log keeps it.
+Their Slack account can then accept anything their Inbox can, so it needs
+the same care as their toolyard sign-in.
+
+**The record.** A decision keeps who made it and `slack` as the way, and has
+the same audit entry, grant and callback as one on the dashboard. It counts
+as made by the person: an item that only a person can decide accepts it.
+
+### When it does not work
+
+**Settings → Notifications → Slack** shows the connection and the messages
+Slack refused in the last day.
+
+| You see | Do this |
+| --- | --- |
+| *Slack refused the app token* | Give the token the scope `connections:write`, and check that Socket Mode is on |
+| *the Slack app misses these bot scopes* | Add them under **OAuth & Permissions**, and install the app again |
+| *has no active account with your email address* | Use the same email address in Slack and toolyard |
+| *Connected on another replica* | Nothing: one replica at a time holds the connection |
+| Messages stopped after a token was revoked | **Replace the tokens**. Waiting messages are sent then |
+
+`inbox_slack_messages` records which message shows which item (rows older
+than 30 days go once their item is closed), and `inbox_slack_links` who
+connected. A gateway that stops between a send and its record can send one message twice.
+
 ## Web Push (PWA notifications)
 
 1. Open the dashboard and visit **Settings → Enable push**.
@@ -1474,7 +1572,8 @@ How the replicas share the work:
   refresher, the Clerk membership sync, the session purge, the retention
   compactor, the auto-approval proposer, the anomaly detector and reason
   scorer, the events pollers and retention, the Telegram poller and chat
-  reconciler, the memory-webhook worker, the notes scanner, the skills
+  reconciler, the Inbox's Slack connection (`inbox-slack-socket`) and its
+  messages (`inbox-slack-sync`), the memory-webhook worker, the notes scanner, the skills
   hub's sync loop (`skills-sync`) and Inbox sweep (`skills-inbox-sweep`),
   the retry of failed identity-key removals, and the recovery of stopped
   replicas' work. Each holds a Postgres advisory lock (a leader lease).
@@ -1640,7 +1739,7 @@ session key:
 | --- | --- |
 | `identity.key` | per-person identity keys |
 | `oauth.key` | upstream OAuth client secrets and tokens |
-| `secrets.key` | the secrets broker, callback and connection credentials, the Telegram bot token |
+| `secrets.key` | the secrets broker, callback and connection credentials, the Telegram bot token, the two tokens of the Inbox's Slack app |
 | `session.key` | dashboard session cookies (signing only; nothing stored) |
 
 Each file holds the base64 encoding of 32 random bytes. Surrounding

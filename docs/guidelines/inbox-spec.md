@@ -11,6 +11,9 @@ from this draft:
   page, after the owner has read or heard the request. Notifications offer
   Deny and Snooze 1 h, and one action per option on a two-option question.
 - Pushes carry agent text only when the owner turns on push details.
+- **Slack is a second surface** (§8.4), added after Phase 4. Accepting a call
+  there happens in a window that shows its exact values, never from the
+  message.
 - Grants are always single use, so the scope editor narrows parameters and
   the TTL but has no "fewer uses" control.
 - A passkey confirmation applies once the owner has registered a passkey; until
@@ -402,6 +405,33 @@ Through the iPhone's mirrored Web Push notifications. The rules:
 2. Web Push has no equivalent of APNs `interruption-level:
    time-sensitive`. So `now` can't break through Focus; the owner has to
    allow the toolyard PWA in their Focus settings.
+
+### 8.4 Slack
+
+Each person's own items as direct messages from a private Slack app
+(`internal/inboxslack`; setup in [self-hosting.md → The Inbox in
+Slack](../self-hosting.md#the-inbox-in-slack)). The rules:
+
+- **One place decides.** Every press and window ends in the same
+  `inbox.Service.Decide` as the dashboard, with the same checks, record,
+  grants and callbacks. `decided_via` is `slack`.
+- **One policy decides when.** §6 sends the notification; the Slack channel
+  adds no timing of its own. Updates come only with the digest.
+- **A message follows its item.** Decided, expired, cancelled or withdrawn
+  anywhere, the message shows the outcome and loses its buttons.
+- **A message never accepts a call.** One press answers a yes/no question or
+  one short choice. A call is accepted in the review window, after its exact
+  values, and only while the item is unchanged since the window opened.
+- **Only the owner of the agent.** Slack names the account that pressed. It
+  must be connected to an active person, and the item must be theirs. All
+  three are checked again on every press.
+- **Nothing is hidden to make it fit.** An item whose calls or questions
+  exceed Slack's limits is decided on the dashboard; the message says so.
+  Evidence that does not fit is named, with a link.
+- **Agent text stays text.** It cannot mention people, make a link that
+  hides its address, or imitate the message's own parts.
+- **A passkey still counts.** With one registered, high-risk calls are
+  accepted in Slack only if the person allowed that on the dashboard.
 
 ## 9. When to reconsider native
 

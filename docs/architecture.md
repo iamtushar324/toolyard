@@ -59,6 +59,8 @@ migration is mechanical. Tables (see `internal/store/migrations/0001_init.sql`):
 - `memory_entries`      KV store backing the memory MCP
 - `push_subscriptions`  browser PushSubscription rows
 - `server_keys`         VAPID + Ed25519 approval-signing keys
+- `inbox_slack_links`, `inbox_slack_messages`  who connected Slack, and which
+  Slack message shows which Inbox item
 
 ## Security model
 
@@ -72,6 +74,10 @@ migration is mechanical. Tables (see `internal/store/migrations/0001_init.sql`):
   POSTs to `/v1/approvals/decide-by-token` with the signed token, which the
   server verifies independent of any session cookie.
 - VAPID keys: auto-generated on first run, stored in `server_keys`.
+- Slack (off by default): one outgoing Socket Mode connection, so nothing new
+  listens. Slack's servers name the account that pressed a button; toolyard
+  accepts it only for the one active person who confirmed that account, and
+  only for their own items. The two tokens are sealed with `secrets.key`.
 
 ## Failure modes / observed timeouts
 

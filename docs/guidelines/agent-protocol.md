@@ -212,6 +212,12 @@ same actor returns the saved result. A conflicting retry returns 409. Expired
 requests return 410. Drafts remain local to the user and browser tab for up to
 24 hours, and logout clears them.
 
+Your owner can also answer in Slack, when they connected it. Nothing changes
+for you: the request, the result and the callback are the same. Write for a
+phone: a yes/no question, or one choice of up to four short options, takes one
+press there. A request that is too large for a Slack window sends the owner to
+the dashboard.
+
 Older `inbox.ask` submissions with `title`, `summary`, `message`, and 2–4
 `options` remain supported. They appear as single-choice questions with a
 custom text field. Set `kind: "blocker"` when the question blocks progress.
