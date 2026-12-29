@@ -184,12 +184,16 @@ func (s *Service) hasCard(ctx context.Context, userID, requestID string) (bool, 
 	return n > 0, err
 }
 
-// hasNewerCard reports whether this card was sent again: a later card of the
-// same item is in Slack.
-func (s *Service) hasNewerCard(ctx context.Context, m msg) (bool, error) {
+// hasNewerCard reports whether a later card of the same item is sent, or
+// (with waiting) waits to be sent.
+func (s *Service) hasNewerCard(ctx context.Context, m msg, waiting bool) (bool, error) {
+	also := msgSent
+	if waiting {
+		also = msgPending
+	}
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_slack_messages WHERE user_id = ? AND request_id = ? AND kind = ? AND state = ? AND id > ?`,
-		m.UserID, m.RequestID, kindCard, msgSent, m.ID).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_slack_messages WHERE user_id = ? AND request_id = ? AND kind = ? AND state IN (?, ?) AND id > ?`,
+		m.UserID, m.RequestID, kindCard, msgSent, also, m.ID).Scan(&n)
 	return n > 0, err
 }
 
@@ -249,7 +253,11 @@ func (s *Service) open(ctx context.Context, userID string) ([]inbox.Request, err
 	}
 	out := rs[:0]
 	for i := range rs {
-		if uid, err := s.owner(ctx, &rs[i]); err == nil && uid == userID {
+		uid, err := s.owner(ctx, &rs[i])
+		if err != nil {
+			return nil, err // a list without this item would look complete
+		}
+		if uid == userID {
 			out = append(out, rs[i])
 		}
 	}

@@ -187,7 +187,7 @@ func newMeta(r *inbox.Request) meta {
 	return meta{ID: r.ID, Revision: r.Revision, Submission: "slack_" + uuid.NewString(), Seen: seen(r)}
 }
 
-const tooLarge = "This request is too large for a Slack window. Read and decide it on the Toolyard page."
+const tooLarge = "A Slack window cannot show all of this request. Read and decide it on the Toolyard page."
 
 // openReview opens the window of an item. An item that Slack cannot show in
 // full is not decided in Slack.

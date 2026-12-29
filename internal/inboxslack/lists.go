@@ -20,11 +20,7 @@ func digestForms(id string, items []item, page string) []message {
 		}
 	}
 	bs := []block{header("Updates from your agents")}
-	for i, it := range items {
-		if i == maxDigest {
-			bs = append(bs, contextLine(plural(len(items)-i, "more update is", "more updates are")+" on the Toolyard page."))
-			break
-		}
+	for _, it := range items {
 		line := "*" + esc(flat(it.R.Title)) + "*\n" + esc(clip(flat(first(it.R.Summary, it.R.Message)), 400)) + "\n_" + esc(flat(it.Agent)) + "_"
 		b := section(line)
 		if it.R.IsOpen() {

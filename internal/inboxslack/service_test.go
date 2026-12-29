@@ -118,9 +118,8 @@ func newTestEnv(t *testing.T) *testEnv {
 			return io.NopCloser(strings.NewReader("picture " + sha)), "image/png", nil
 		},
 		HasPasskey: e.passkeys.CheckEnabledFor,
-		Decided: func(_ context.Context, r *inbox.Request, action, note string) {
-			d := r.Decider()
-			e.event("decide %s %s via=%s ref=%s", d.Email, action, d.Via, d.Ref)
+		Decided: func(_ context.Context, _ *inbox.Request, by actor.Decider, action, note string) {
+			e.event("decide %s %s via=%s ref=%s", by.Email, action, by.Via, by.Ref)
 		},
 		LinkChanged: func(_ context.Context, u *identity.User, event, account string) {
 			e.event("%s %s %s", event, u.Email, account)
@@ -729,6 +728,9 @@ func TestReminderMovesTheCardDown(t *testing.T) {
 	if got := e.get(r.ID).SnoozedUntil - e.svc.now().UnixMilli(); got != time.Hour.Milliseconds() {
 		t.Fatalf("snoozed for %d ms", got)
 	}
+	if !strings.Contains(e.log(), "decide ada@example.com snooze via=slack ref=U1") {
+		t.Fatalf("audit: %s", e.log())
+	}
 	e.svc.Sync(e.ctx)
 	if got := words(e.newest("D-U1")); !strings.Contains(got, "Reminder set for") {
 		t.Fatalf("the card: %s", got)
@@ -781,16 +783,42 @@ func TestUpdatesComeInOneMessage(t *testing.T) {
 	}
 }
 
-func TestOldApprovalsGetACard(t *testing.T) {
+// A digest lists every update that its button reads. More updates come in one
+// more digest.
+func TestALongDigestComesInParts(t *testing.T) {
 	e := ready(t)
+	ids := make([]string, maxDigest+2)
+	for i := range ids {
+		ids[i] = e.send(e.adaAgent, update(fmt.Sprintf("Update %d.", i+1))).ID
+	}
+	e.svc.Deliver(e.ctx, inbox.Push{Reason: "digest", RequestIDs: ids})
+	e.svc.Sync(e.ctx)
+	ms := e.slack.shown("D-U1")
+	if len(ms) != 3 || !strings.Contains(words(ms[1]), fmt.Sprintf("Update %d.", maxDigest)) || !strings.Contains(words(ms[2]), fmt.Sprintf("Update %d.", maxDigest+2)) {
+		t.Fatalf("%d messages: %s", len(ms), words(ms))
+	}
+	e.press("U1", actReadAll, elements(ms[1])[actReadAll]["value"].(string))
+	if a, b := e.get(ids[maxDigest-1]), e.get(ids[maxDigest]); a.IsOpen() || !b.IsOpen() {
+		t.Fatalf("the last one listed is %s, the next one %s", a.Status, b.Status)
+	}
+}
+
+// oldApproval is a call that waits in the old approvals queue.
+func (e *testEnv) oldApproval(id string) {
+	e.t.Helper()
 	now := e.svc.now().UnixMilli()
-	if _, err := e.db.Exec(`INSERT INTO approval_requests(id,agent_id,upstream_name,tool_name,arguments,reason,status,created_at,expires_at) VALUES('ap_1',?,'fixture','fixture.write','{"path":"a.txt"}','Write the file','pending',?,?)`,
-		e.adaAgent, now, now+3600_000); err != nil {
-		t.Fatal(err)
+	if _, err := e.db.Exec(`INSERT INTO approval_requests(id,agent_id,upstream_name,tool_name,arguments,reason,status,created_at,expires_at) VALUES(?,?,'fixture','fixture.write','{"path":"a.txt"}','Write the file','pending',?,?)`,
+		id, e.adaAgent, now, now+3*3600_000); err != nil {
+		e.t.Fatal(err)
 	}
 	if err := e.inbox.SyncLegacy(e.ctx); err != nil {
-		t.Fatal(err)
+		e.t.Fatal(err)
 	}
+}
+
+func TestOldApprovalsGetACard(t *testing.T) {
+	e := ready(t)
+	e.oldApproval("ap_1")
 	e.svc.Sync(e.ctx)
 	e.svc.Sync(e.ctx)
 	ms := e.slack.shown("D-U1")

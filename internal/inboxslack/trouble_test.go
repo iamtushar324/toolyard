@@ -142,6 +142,103 @@ func TestASnoozeStopsACardThatWaits(t *testing.T) {
 	}
 }
 
+// The Inbox writes an old approval again when its queue changes. A snooze
+// stays.
+func TestASnoozedOldApprovalWaits(t *testing.T) {
+	e := ready(t)
+	e.oldApproval("ap_1")
+	e.slack.failNext("chat.postMessage", "internal_error")
+	e.svc.Sync(e.ctx)
+	e.snooze("ap_1", 60)
+	until := e.get("ap_1").SnoozedUntil
+	if err := e.inbox.SyncLegacy(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.advance(time.Minute)
+	e.svc.Sync(e.ctx)
+	if n, got := len(e.slack.shown("D-U1")), e.get("ap_1").SnoozedUntil; n != 1 || got != until || got == 0 {
+		t.Fatalf("%d messages, snoozed until %d, want %d", n, got, until)
+	}
+	e.advance(time.Hour)
+	e.inbox.Tick(e.ctx)
+	e.svc.Sync(e.ctx)
+	if ms := e.slack.shown("D-U1"); len(ms) != 2 || !strings.Contains(words(ms[1]), "Back, as you asked") {
+		t.Fatalf("%d messages: %s", len(ms), words(ms))
+	}
+}
+
+// A digest that waits leaves out what is snoozed meanwhile, and its button
+// does not read it.
+func TestASnoozedUpdateLeavesTheWaitingDigest(t *testing.T) {
+	e := ready(t)
+	digest := func(snoozed string, ids ...string) {
+		t.Helper()
+		for _, id := range ids {
+			e.patch(id, func(doc map[string]any) { doc["digested_at"] = e.svc.now().UnixMilli() })
+		}
+		e.svc.Deliver(e.ctx, inbox.Push{Reason: "digest", RequestIDs: ids})
+		e.slack.failNext("chat.postMessage", "internal_error")
+		e.svc.Sync(e.ctx)
+		e.snooze(snoozed, 60)
+		e.advance(time.Minute)
+		e.svc.Sync(e.ctx)
+	}
+	one, two, three := e.send(e.adaAgent, update("Update 1")).ID, e.send(e.adaAgent, update("Update 2")).ID, e.send(e.adaAgent, update("Update 3")).ID
+	digest(one, one, two)
+	ms := e.slack.shown("D-U1")
+	if got := words(ms); len(ms) != 2 || strings.Contains(got, "Update 1") || !strings.Contains(got, "Update 2") {
+		t.Fatalf("%d messages: %s", len(ms), got)
+	}
+	e.press("U1", actReadAll, elements(ms[1])[actReadAll]["value"].(string))
+	if a, b := e.get(one), e.get(two); !a.IsOpen() || b.IsOpen() {
+		t.Fatalf("the snoozed update is %s, the other one %s", a.Status, b.Status)
+	}
+	digest(three, three)
+	if n := len(e.slack.shown("D-U1")); n != 2 {
+		t.Fatalf("%d messages: an empty digest came", n)
+	}
+	e.advance(time.Hour)
+	e.svc.Sync(e.ctx) // the end of the snooze is due, and the Inbox did not send it yet
+	e.inbox.Tick(e.ctx)
+	for range 3 {
+		e.svc.Sync(e.ctx)
+		e.advance(2 * time.Minute)
+	}
+	if ms := e.slack.shown("D-U1"); len(ms) != 4 || strings.Count(words(ms[2:]), "Update 1") != 1 || strings.Count(words(ms[2:]), "Update 3") != 1 {
+		t.Fatalf("%d messages: %s", len(ms), words(ms))
+	}
+}
+
+// A card that waits for its next try ends when a reminder goes out first, or
+// waits too.
+func TestOneCardAfterTroubleAndAReminder(t *testing.T) {
+	e := ready(t)
+	r := e.send(e.adaAgent, question(inbox.UrgencyNow))
+	e.slack.failNext("chat.postMessage", "internal_error", "internal_error", "internal_error")
+	for range 3 {
+		e.svc.Sync(e.ctx)
+		e.advance(retryIn(2))
+	}
+	e.svc.Deliver(e.ctx, inbox.Push{Reason: "reminder", RequestIDs: []string{r.ID}})
+	last := func(count int, lead string) {
+		t.Helper()
+		e.svc.Sync(e.ctx)
+		e.advance(maxWait)
+		e.svc.Sync(e.ctx)
+		ms := e.slack.shown("D-U1")
+		if c := ms[len(ms)-1]; len(ms) != count || !strings.Contains(words(c), lead) || elements(c)[actReview] == nil {
+			t.Fatalf("%d messages, want %d: %s", len(ms), count, words(ms))
+		}
+	}
+	last(2, "Still waiting")
+	e.slack.failNext("chat.postMessage", "internal_error")
+	e.svc.Deliver(e.ctx, inbox.Push{Reason: "reminder", RequestIDs: []string{r.ID}})
+	e.svc.Sync(e.ctx)
+	e.svc.Deliver(e.ctx, inbox.Push{Reason: "snooze_end", RequestIDs: []string{r.ID}})
+	e.advance(maxWait) // both are due
+	last(3, "Back, as you asked")
+}
+
 // Slack can be down for hours. The card comes, and it closes.
 func TestALongOutageLosesNothing(t *testing.T) {
 	e := ready(t)
@@ -213,6 +310,52 @@ func TestABlockedPersonGetsNothing(t *testing.T) {
 	}
 	if ms := e.slack.shown("D-U2"); len(ms) != 3 || !strings.Contains(words(ms[1]), "A changed title") || !strings.Contains(words(ms[2]), "Ship billing v2") || len(e.slack.files) != 1 {
 		t.Fatalf("%d messages, %d pictures: %s", len(ms), len(e.slack.files), words(ms))
+	}
+}
+
+// A pass works on lists that it read before. A person who is blocked during
+// a call for somebody else gets nothing more in that pass.
+func TestABlockCountsInTheMiddleOfAPass(t *testing.T) {
+	for _, method := range []string{"chat.postMessage", "chat.update", "views.publish", "files.getUploadURLExternal"} {
+		t.Run(method, func(t *testing.T) {
+			e := ready(t)
+			old := []string{e.send(e.adaAgent, question(inbox.UrgencyNow)).ID, e.send(e.bobAgent, question(inbox.UrgencyNow)).ID}
+			e.svc.Sync(e.ctx)
+			e.home("U1")
+			e.home("U2")
+			e.advance(time.Second)
+			for i, id := range old {
+				e.patch(id, func(doc map[string]any) {
+					doc["title"], doc["attachments"] = "A changed title", images(strings.Repeat(fmt.Sprint(i), 12))
+				})
+			}
+			e.send(e.adaAgent, access(inbox.UrgencyNow))
+			e.send(e.bobAgent, access(inbox.UrgencyNow))
+			bobs := func() string { return words(e.slack.shown("D-U2")) + words(e.slack.homes["U2"]) }
+			before, blocked := "", false
+			e.slack.onCall = func(m string) {
+				if m == method && !blocked { // it is a call for ada: her items are older
+					blocked, before = true, bobs()
+					if err := e.ids.SetStatus(e.ctx, e.bob.ID, identity.StatusBlocked, "left"); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			e.svc.Sync(e.ctx)
+			e.slack.onCall = nil
+			if got := bobs(); !blocked || got != before || len(e.slack.files) != 1 {
+				t.Fatalf("blocked %v, %d pictures\nbefore: %s\nafter: %s", blocked, len(e.slack.files), before, got)
+			}
+			if err := e.ids.SetStatus(e.ctx, e.bob.ID, identity.StatusActive, ""); err != nil {
+				t.Fatal(err)
+			}
+			e.advance(maxWait)
+			e.svc.Sync(e.ctx)
+			if ms, home := e.slack.shown("D-U2"), words(e.slack.homes["U2"]); len(ms) != 3 || !strings.Contains(words(ms[1]), "A changed title") ||
+				!strings.Contains(words(ms[2]), "Ship billing v2") || !strings.Contains(home, "A changed title") || len(e.slack.files) != 2 {
+				t.Fatalf("%d messages, %d pictures: %s", len(ms), len(e.slack.files), bobs())
+			}
+		})
 	}
 }
 
@@ -478,7 +621,8 @@ func TestAnItemOfToolyardIsReadBeforeItIsAnswered(t *testing.T) {
 }
 
 // With every place taken, a window gets its answer at once, and the
-// connection still stops.
+// connection still stops. The answer is true for a window that Slack sends
+// twice while its first copy is in progress.
 func TestEveryPlaceIsBusy(t *testing.T) {
 	e := ready(t)
 	r := e.send(e.adaAgent, question(inbox.UrgencyNow))
@@ -520,15 +664,19 @@ func TestEveryPlaceIsBusy(t *testing.T) {
 	press := func(id string) {
 		send(id, map[string]any{"type": "block_actions", "actions": []any{map[string]any{"action_id": actReview, "value": r.ID}}})
 	}
-	for i := range socketWork {
+	window := func(id string) {
+		send(id, map[string]any{"type": "view_submission", "view": map[string]any{"id": "V1", "callback_id": w["callback_id"], "private_metadata": w["private_metadata"],
+			"state": map[string]any{"values": map[string]any{"q:0": map[string]any{actValue: pick("yes")}}}}})
+	}
+	for i := range socketWork - 1 {
 		press(fmt.Sprint(i))
 	}
+	window("the first copy")
 	for range socketWork {
 		wait(busy, "a press did not start")
 	}
 	press("one more")
-	send("window", map[string]any{"type": "view_submission", "view": map[string]any{"id": "V1", "callback_id": w["callback_id"], "private_metadata": w["private_metadata"],
-		"state": map[string]any{"values": map[string]any{"q:0": map[string]any{actValue: pick("yes")}}}}})
+	window("window")
 	for {
 		ack := e.slack.receive(t)
 		if ack["envelope_id"] == "one more" {
@@ -539,7 +687,7 @@ func TestEveryPlaceIsBusy(t *testing.T) {
 		}
 		p, _ := ack["payload"].(map[string]any)
 		v, _ := p["view"].(map[string]any)
-		if err := checkView(v); err != nil || p["response_action"] != "push" || !strings.Contains(words(v), "Nothing is recorded") {
+		if err := checkView(v); err != nil || p["response_action"] != "push" || !strings.Contains(words(v), "never counts twice") || strings.Contains(words(v), "recorded") {
 			t.Fatalf("the answer to a window: %v %v", err, ack)
 		}
 		break
@@ -560,7 +708,10 @@ func TestEveryPlaceIsBusy(t *testing.T) {
 	if n := e.svc.work.Len(); n != 0 {
 		t.Fatalf("%d presses are left", n)
 	}
-	if n := e.slack.count("views.open") - opened; n != socketWork {
+	if n := e.slack.count("views.open") - opened; n != socketWork-1 {
 		t.Fatalf("%d windows opened", n)
+	}
+	if got := e.get(r.ID); got.Status != inbox.StatusAnswered {
+		t.Fatalf("the first copy of the window: %s", got.Status)
 	}
 }

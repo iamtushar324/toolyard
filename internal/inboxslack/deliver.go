@@ -94,8 +94,11 @@ func (s *Service) enqueue(ctx context.Context, reason string, ids []string) {
 		}
 	}
 	for _, uid := range people {
-		if err := s.queueDigest(ctx, uid, updates[uid]); err != nil {
-			s.log.Warn("queue a digest", "err", err)
+		// One button reads all of a digest, so it lists each of its updates.
+		for ids := range slices.Chunk(updates[uid], maxDigest) {
+			if err := s.queueDigest(ctx, uid, ids); err != nil {
+				s.log.Warn("queue a digest", "err", err)
+			}
 		}
 	}
 }
@@ -163,8 +166,10 @@ func (s *Service) queueMissed(ctx context.Context) error {
 			return err
 		}
 	}
+	// An item with a notification that is still to come is not missed.
 	digested := `CAST(COALESCE(` + s.db.Dialect.JSONText("r.doc", "digested_at") + `, '0') AS BIGINT)`
-	return s.queueFound(ctx, "new", items+`(`+notified+`) OR `+digested+` >= l.confirmed_at AND `+digested+` BETWEEN ? AND ?)`+noMessage+`)`+order,
+	return s.queueFound(ctx, "new", items+`(`+notified+`) OR `+digested+` >= l.confirmed_at AND `+digested+` BETWEEN ? AND ?)`+noMessage+`)
+		AND NOT EXISTS (SELECT 1 FROM inbox_pushes q WHERE q.request_id = r.id AND q.sent_at IS NULL)`+order,
 		linkActive, inbox.StatusPending, now.UnixMilli(), from, to, from, to)
 }
 
@@ -329,7 +334,7 @@ func (s *Service) sendPending(ctx context.Context, c *config) error {
 		return err
 	}
 	for _, m := range ms {
-		if err := s.sendOne(ctx, c, m); err != nil {
+		if err := s.sendOne(ctx, s.to(ctx, c, m.UserID), m); err != nil && !errors.Is(err, errWaits) {
 			if s.hold(err) || ctx.Err() != nil {
 				return err
 			}
@@ -357,16 +362,27 @@ func (s *Service) sendOne(ctx context.Context, c *config, m msg) error {
 	}
 	var versions []message
 	var at int64
-	pictures := 0
+	pictures, listed := 0, ""
 	if m.Kind == kindDigest {
-		items, last, err := s.digestItems(ctx, m)
+		items, err := s.digestItems(ctx, m)
 		if err != nil {
 			return err
 		}
-		if !slices.ContainsFunc(items, func(it item) bool { return it.R.IsOpen() }) {
+		// What was read or snoozed before the digest was sent is not in it,
+		// and its button does not read it.
+		items = slices.DeleteFunc(items, func(it item) bool { return !it.R.IsOpen() || it.R.SnoozedUntil > s.now().UnixMilli() })
+		if len(items) == 0 {
 			return s.setMsg(ctx, m.ID, `state = ?`, msgDone)
 		}
-		at, versions = last, digestForms(m.ID, items, s.page("updates"))
+		ids := make([]string, len(items))
+		for i, it := range items {
+			ids[i], at = it.R.ID, max(at, it.R.UpdatedAt)
+		}
+		b, err := json.Marshal(ids)
+		if err != nil {
+			return err
+		}
+		listed, versions = string(b), digestForms(m.ID, items, s.page("updates"))
 	} else {
 		r, err := s.inbox.Get(ctx, m.RequestID)
 		if err != nil && !errors.Is(err, inbox.ErrNotFound) {
@@ -378,9 +394,13 @@ func (s *Service) sendOne(ctx context.Context, c *config, m msg) error {
 				return err
 			}
 		}
-		// Decided, somebody else's, or snoozed before it was sent. The end
-		// of a snooze brings its own card.
-		if !mine || r.SnoozedUntil > s.now().UnixMilli() {
+		newer, err := s.hasNewerCard(ctx, m, true)
+		if err != nil {
+			return err
+		}
+		// Decided, somebody else's, or snoozed before it was sent, or a
+		// reminder came meanwhile. The end of a snooze brings its own card.
+		if !mine || newer || r.SnoozedUntil > s.now().UnixMilli() {
 			return s.setMsg(ctx, m.ID, `state = ?`, msgDone)
 		}
 		if len(picturesOf(r)) > 0 {
@@ -395,7 +415,7 @@ func (s *Service) sendOne(ctx context.Context, c *config, m msg) error {
 	}
 	// A stop between the call above and this write sends the message once
 	// more: twice is better than never.
-	return s.setMsg(ctx, m.ID, `state = ?, channel_id = ?, ts = ?, synced_at = ?, pictures = ?, attempts = 0, next_at = 0, error = ''`, msgSent, l.ChannelID, ts, at, pictures)
+	return s.setMsg(ctx, m.ID, `state = ?, channel_id = ?, ts = ?, synced_at = ?, request_ids = ?, pictures = ?, attempts = 0, next_at = 0, error = ''`, msgSent, l.ChannelID, ts, at, listed, pictures)
 }
 
 func (s *Service) owns(ctx context.Context, userID string, r *inbox.Request) (bool, error) {
@@ -425,7 +445,7 @@ func (s *Service) refreshCards(ctx context.Context, c *config) error {
 			if mine, oerr = s.owns(ctx, m.UserID, r); oerr != nil {
 				return oerr
 			}
-			if moved, oerr = s.hasNewerCard(ctx, m); oerr != nil {
+			if moved, oerr = s.hasNewerCard(ctx, m, false); oerr != nil {
 				return oerr
 			}
 		}
@@ -460,7 +480,11 @@ func (s *Service) refreshCards(ctx context.Context, c *config) error {
 // show replaces a sent message and records what it shows now. It returns an
 // error only when the whole pass must stop.
 func (s *Service) show(ctx context.Context, c *config, m msg, versions []message, state string, at int64) error {
+	c = s.to(ctx, c, m.UserID)
 	err := put(versions, func(v message) error { return c.updateMessage(ctx, m.ChannelID, m.TS, v) })
+	if errors.Is(err, errWaits) {
+		return nil
+	}
 	if err == nil {
 		return s.setMsg(ctx, m.ID, `state = ?, synced_at = ?, attempts = 0, next_at = 0`, state, at)
 	}
@@ -474,25 +498,24 @@ func (s *Service) show(ctx context.Context, c *config, m msg, versions []message
 	return s.setMsg(ctx, m.ID, `state = ?, error = ?`, msgFailed, clip(err.Error(), 300))
 }
 
-func (s *Service) digestItems(ctx context.Context, m msg) (items []item, last int64, err error) {
+func (s *Service) digestItems(ctx context.Context, m msg) (items []item, err error) {
 	for _, id := range m.RequestIDs {
 		r, err := s.inbox.Get(ctx, id)
 		if errors.Is(err, inbox.ErrNotFound) {
 			continue
 		}
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
-		last = max(last, r.UpdatedAt)
 		mine, err := s.owns(ctx, m.UserID, r)
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		if mine {
 			items = append(items, s.item(ctx, r))
 		}
 	}
-	return items, last, nil
+	return items, nil
 }
 
 func (s *Service) refreshDigests(ctx context.Context, c *config) error {
@@ -521,7 +544,7 @@ func (s *Service) refreshDigests(ctx context.Context, c *config) error {
 		} else if at == m.SyncedAt {
 			continue
 		}
-		items, _, err := s.digestItems(ctx, m)
+		items, err := s.digestItems(ctx, m)
 		if err != nil {
 			return err
 		}
@@ -544,7 +567,8 @@ func (s *Service) page(view string) string {
 
 func (s *Service) refreshHomes(ctx context.Context, c *config) error {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+linkColumns+` FROM inbox_slack_links WHERE state = ? AND home_seen_at > ?
-		AND EXISTS (SELECT 1 FROM users u WHERE u.id = inbox_slack_links.user_id AND u.status = ?)`, linkActive, s.now().Add(-homeFor).UnixMilli(), identity.StatusActive)
+		AND EXISTS (SELECT 1 FROM users u WHERE u.id = inbox_slack_links.user_id AND u.status = ?)
+		ORDER BY user_id`, linkActive, s.now().Add(-homeFor).UnixMilli(), identity.StatusActive)
 	if err != nil {
 		return err
 	}
@@ -569,7 +593,7 @@ func (s *Service) refreshHomes(ctx context.Context, c *config) error {
 		if sig == l.HomeShown || s.homeWaits(l.UserID) {
 			continue
 		}
-		if err := s.showHome(ctx, c, l, sig); err != nil {
+		if err := s.showHome(ctx, s.to(ctx, c, l.UserID), l, sig); err != nil && !errors.Is(err, errWaits) {
 			if s.hold(err) || ctx.Err() != nil {
 				return err
 			}
@@ -656,38 +680,7 @@ func (s *Service) sendPictures(ctx context.Context, c *config) error {
 		return err
 	}
 	for _, m := range ms {
-		r, err := s.inbox.Get(ctx, m.RequestID)
-		if err != nil && !errors.Is(err, inbox.ErrNotFound) {
-			return err
-		}
-		var left []picture
-		if err == nil {
-			left = picturesLeft(r, m)
-		}
-		due, next := 0, int64(0)
-		for _, p := range left {
-			n := pictureDone
-			if err := s.sendPicture(ctx, c, m, p); err != nil {
-				if s.hold(err) || ctx.Err() != nil {
-					return err
-				}
-				if n = m.PictureTries[p.blob] + 1; n >= pictureTries || errors.Is(err, errPictureTooLarge) {
-					n = pictureDone
-					s.log.Warn("a picture was not sent", "request", m.RequestID, "err", err)
-				} else {
-					due, next = 1, max(next, s.now().Add(retryIn(n)).UnixMilli())
-				}
-			}
-			m.PictureTries[p.blob] = n
-			tries, err := json.Marshal(m.PictureTries)
-			if err != nil {
-				return err
-			}
-			if err := s.setMsg(ctx, m.ID, `picture_tries = ?`, string(tries)); err != nil {
-				return err
-			}
-		}
-		if err := s.setMsg(ctx, m.ID, `pictures = ?, pictures_at = ?`, due, next); err != nil {
+		if err := s.sendPicturesOf(ctx, s.to(ctx, c, m.UserID), m); err != nil && !errors.Is(err, errWaits) {
 			return err
 		}
 	}
@@ -695,6 +688,41 @@ func (s *Service) sendPictures(ctx context.Context, c *config) error {
 		s.Nudge()
 	}
 	return nil
+}
+
+func (s *Service) sendPicturesOf(ctx context.Context, c *config, m msg) error {
+	r, err := s.inbox.Get(ctx, m.RequestID)
+	if err != nil && !errors.Is(err, inbox.ErrNotFound) {
+		return err
+	}
+	var left []picture
+	if err == nil {
+		left = picturesLeft(r, m)
+	}
+	due, next := 0, int64(0)
+	for _, p := range left {
+		n := pictureDone
+		if err := s.sendPicture(ctx, c, m, p); err != nil {
+			if s.hold(err) || errors.Is(err, errWaits) || ctx.Err() != nil {
+				return err
+			}
+			if n = m.PictureTries[p.blob] + 1; n >= pictureTries || errors.Is(err, errPictureTooLarge) {
+				n = pictureDone
+				s.log.Warn("a picture was not sent", "request", m.RequestID, "err", err)
+			} else {
+				due, next = 1, max(next, s.now().Add(retryIn(n)).UnixMilli())
+			}
+		}
+		m.PictureTries[p.blob] = n
+		tries, err := json.Marshal(m.PictureTries)
+		if err != nil {
+			return err
+		}
+		if err := s.setMsg(ctx, m.ID, `picture_tries = ?`, string(tries)); err != nil {
+			return err
+		}
+	}
+	return s.setMsg(ctx, m.ID, `pictures = ?, pictures_at = ?`, due, next)
 }
 
 func (s *Service) sendPicture(ctx context.Context, c *config, m msg, p picture) error {

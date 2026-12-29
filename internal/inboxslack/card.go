@@ -234,9 +234,9 @@ func cardActions(it item) []block {
 				}
 				els = append(els, button(actOption+":"+strconv.Itoa(i), o.label, r.ID, style))
 			}
-			label := "Read and answer"
+			label := labelRead
 			if takesWords(r) {
-				label = "Answer in words"
+				label = labelWords
 			}
 			els = append(els, button(actReview, label, r.ID, ""))
 		} else {
@@ -245,11 +245,11 @@ func cardActions(it item) []block {
 		if r.Kind == inbox.KindAccess {
 			els = append(els, button(actDeny, "Deny", r.ID, "danger"))
 		} else {
-			els = append(els, button(actDeny, "Dismiss", r.ID, ""))
+			els = append(els, button(actDeny, labelDismiss, r.ID, ""))
 		}
 	}
 	if it.URL != "" {
-		els = append(els, linkButton("Open in Toolyard", it.URL))
+		els = append(els, linkButton(labelPage, it.URL))
 	}
 	if r.Kind != inbox.KindUpdate {
 		els = append(els, map[string]any{"type": "overflow", "action_id": actMore, "options": []map[string]any{
@@ -270,6 +270,14 @@ func reviewLabel(r *inbox.Request) string {
 // takesWords reports whether a request with one question also takes an answer
 // in the person's own words.
 func takesWords(r *inbox.Request) bool { return len(r.Questions) == 0 || r.Questions[0].AllowOther }
+
+// The other buttons of a question's card.
+const (
+	labelRead    = "Read and answer"
+	labelWords   = "Answer in words"
+	labelDismiss = "Dismiss"
+	labelPage    = "Open in Toolyard"
+)
 
 // tap is one answer a person gives with one press.
 type tap struct {
@@ -316,12 +324,16 @@ func oneTap(r *inbox.Request) []tap {
 		return nil
 	}
 	seen := map[string]bool{}
+	for _, other := range []string{labelRead, labelWords, labelDismiss, labelPage} {
+		seen[strings.ToLower(other)] = true
+	}
 	for i := range out {
 		label := visible(flat(out[i].label))
-		if len([]rune(label)) > maxButton || seen[label] {
-			return nil // the buttons would not show which answer is which
+		key := strings.ToLower(label)
+		if len([]rune(label)) > maxButton || seen[key] {
+			return nil // the buttons would not show which one does what
 		}
-		out[i].label, seen[label] = label, true
+		out[i].label, seen[key] = label, true
 	}
 	return out
 }
@@ -382,12 +394,12 @@ func optionDetails(opts []inbox.Option, most int) []block {
 	}
 	var lines []map[string]any
 	for i, o := range opts {
-		rs := []run{{text: strconv.Itoa(i+1) + ". "}, {text: flat(o.Label), bold: true}}
+		rs := []run{{text: strconv.Itoa(i+1) + ". "}, {text: visible(flat(o.Label)), bold: true}}
 		if o.Recommended {
 			rs = append(rs, run{text: " (recommended)"})
 		}
 		if o.Detail != "" {
-			rs = append(rs, run{text: ": " + flat(o.Detail)})
+			rs = append(rs, run{text: ": " + visible(flat(o.Detail))})
 		}
 		lines = append(lines, runs(rs...))
 	}
@@ -398,9 +410,23 @@ func optionDetails(opts []inbox.Option, most int) []block {
 // number in front.
 func longLabels(opts []inbox.Option) bool {
 	for _, o := range opts {
-		if len([]rune(flat(o.Label))) > maxOptionText-4 {
+		if len([]rune(visible(flat(o.Label)))) > maxOptionText-4 {
 			return true
 		}
+	}
+	return false
+}
+
+// lookAlike reports whether two options read the same in Slack, which shows
+// several spaces as one. The Inbox compares the labels as they are written.
+func lookAlike(opts []inbox.Option) bool {
+	seen := map[string]bool{}
+	for _, o := range opts {
+		label := visible(flat(o.Label))
+		if seen[label] {
+			return true
+		}
+		seen[label] = true
 	}
 	return false
 }

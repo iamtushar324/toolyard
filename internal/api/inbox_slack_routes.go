@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tusharbhardwaj/toolyard/internal/actor"
 	"github.com/tusharbhardwaj/toolyard/internal/audit"
 	"github.com/tusharbhardwaj/toolyard/internal/identity"
 	"github.com/tusharbhardwaj/toolyard/internal/inbox"
@@ -163,17 +164,17 @@ func (s *Server) mySlackAction(w http.ResponseWriter, r *http.Request) {
 	s.writeMySlack(w, r, u)
 }
 
-// AuditSlackDecision writes the inbox.decide row of a decision made in
+// AuditSlackDecision writes the inbox.decide row of what by decided in
 // Slack: the same row as a decision on the page. The decision is saved
 // already, so the row is written even when the caller stops waiting.
-func (s *Server) AuditSlackDecision(ctx context.Context, req *inbox.Request, action, note string) {
+func (s *Server) AuditSlackDecision(ctx context.Context, req *inbox.Request, by actor.Decider, action, note string) {
 	if s.audit == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	ev := audit.Event{EventType: "inbox.decide", AgentID: req.AgentID, Decision: action, Reason: note, ApprovalID: req.ID}
-	ev.SetDecider(req.Decider())
+	ev.SetDecider(by)
 	_ = s.audit.Write(ctx, ev)
 }
 

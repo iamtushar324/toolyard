@@ -71,8 +71,9 @@ type Options struct {
 	Picture func(ctx context.Context, sha string) (io.ReadCloser, string, error)
 	// HasPasskey reports whether the person registered a passkey.
 	HasPasskey func(ctx context.Context, userID string) (bool, error)
-	// Decided records a decision in the audit log, as the page does.
-	Decided func(ctx context.Context, r *inbox.Request, action, note string)
+	// Decided records a decision in the audit log, as the page does. by made
+	// it: a snoozed item stays open, so r does not name them.
+	Decided func(ctx context.Context, r *inbox.Request, by actor.Decider, action, note string)
 	// LinkChanged records a connected or disconnected account.
 	LinkChanged func(ctx context.Context, u *identity.User, event, account string)
 
@@ -180,6 +181,29 @@ func (s *Service) still(c *config) error {
 		return errOff
 	}
 	return nil
+}
+
+// errWaits stops a call to Slack for a person who may not get it now.
+var errWaits = errors.New("this person is not connected, or may not sign in")
+
+// to is c for the messages of one person. A pass works on lists that it read
+// before, so each call to Slack first checks that the channel is still on,
+// and that the person is still connected and may still sign in.
+func (s *Service) to(ctx context.Context, c *config, userID string) *config {
+	one := *c
+	one.live = func() error {
+		if err := c.on(); err != nil {
+			return err
+		}
+		var n int
+		err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_slack_links l JOIN users u ON u.id = l.user_id
+			WHERE l.user_id = ? AND l.state = ? AND u.status = ?`, userID, linkActive, identity.StatusActive).Scan(&n)
+		if err == nil && n == 0 {
+			return errWaits
+		}
+		return err
+	}
+	return &one
 }
 
 // Configure checks the two tokens of the Slack app with Slack, stores them
@@ -569,7 +593,7 @@ func (s *Service) decide(ctx context.Context, p *person, id string, d inbox.Deci
 	d.PasskeyWaived = p.link.SkipPasskey
 	r, err := s.inbox.Decide(ctx, id, d)
 	if err == nil && !r.Replayed && s.Decided != nil {
-		s.Decided(ctx, r, d.Action, d.Note)
+		s.Decided(ctx, r, d.Decider, d.Action, d.Note)
 	}
 	s.Nudge()
 	return r, err

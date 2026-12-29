@@ -251,7 +251,7 @@ func TestBigRequestsStayInsideTheLimits(t *testing.T) {
 	for range 60 {
 		items = append(items, testItem(bigRequest(1, 0)))
 	}
-	if err := checkBlocks(asJSON(t, digestForms("sm_1", items, "https://toolyard.example")[0])["Blocks"].([]any), "message"); err != nil {
+	if err := checkBlocks(asJSON(t, digestForms("sm_1", items[:maxDigest], "https://toolyard.example")[0])["Blocks"].([]any), "message"); err != nil {
 		t.Errorf("the digest: %v", err)
 	}
 	if err := checkBlocks(asJSON(t, map[string]any{"b": homeBlocks(items, "https://toolyard.example")})["b"].([]any), "home"); err != nil {
@@ -420,6 +420,10 @@ func TestOnePressOnlyWhenTheButtonsSayItAll(t *testing.T) {
 		"yes or no":     {yesNo, 2, "Read and answer"},
 		"version 1":     {old, 2, "Answer in words"},
 		"from toolyard": {system, 0, "Answer"},
+		"like Dismiss":  {ask("dismiss", false), 0, "Answer"},
+		"like Read":     {ask(labelRead, false), 0, "Answer"},
+		"like Words":    {ask(labelWords, true), 0, "Answer"},
+		"like Open":     {ask(labelPage, false), 0, "Answer"},
 	} {
 		if n := len(oneTap(c.r)); n != c.taps {
 			t.Errorf("%s: %d answers with one press, want %d", name, n, c.taps)
@@ -432,6 +436,16 @@ func TestOnePressOnlyWhenTheButtonsSayItAll(t *testing.T) {
 	b := elements(card(testItem(ask("Use"+strings.Repeat(" ", 72)+"A", false)), "new"))[actOption+":0"]
 	if got := b["text"].(map[string]any)["text"]; got != "Use A" {
 		t.Errorf("the button says %q", got)
+	}
+	// Two answers that Slack shows as the same text are not chosen in Slack.
+	same := ask("Neither", false)
+	same.Questions[0].Options[0].Label = "Use A"
+	same.Questions[0].Options[1].Label = "Use  A"
+	sameOld := &inbox.Request{ID: "rq_1", Kind: inbox.KindQuestion, Status: inbox.StatusPending, Title: "t", Options: same.Questions[0].Options}
+	for _, r := range []*inbox.Request{same, sameOld} {
+		if _, err := reviewWindow(testItem(r), meta{ID: "rq_1", Submission: "s"}, ""); !errors.Is(err, errPage) {
+			t.Errorf("a window with two equal answers: %v", err)
+		}
 	}
 }
 

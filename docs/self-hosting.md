@@ -971,7 +971,7 @@ end of a snooze.
 - A question, a blocker and a request for permission: one message per item.
   Pictures follow in its thread. A picture Slack does not take is tried for
   an hour, and is always on the dashboard.
-- Updates: together, in one message at the digest times.
+- Updates: together, up to 20 in one message, at the digest times.
 - The app's **Home** tab lists every open item.
 - An item that came due while the channel was off, or while Slack did not
   answer, follows when it works again, if it is still open and not older than
@@ -997,8 +997,9 @@ submit.
 An item toolyard itself sends, such as a server that needs a new sign-in, is
 always read in its window first.
 
-These need the dashboard, and the message links to it: an item too large for
-a Slack window, and narrowing the values of a call before accepting it.
+These need the dashboard, and the message links to it: an item that a Slack
+window cannot show in full, and narrowing the values of a call before
+accepting it.
 
 **Passkeys.** Slack cannot ask for a passkey. A person who registered one
 accepts high-risk calls on the dashboard only, until they turn on **Accept
@@ -1022,7 +1023,7 @@ Slack refused in the last day.
 | *the Slack app misses these bot scopes* | Add them under **OAuth & Permissions**, and install the app again |
 | *has no active account with your email address* | Use the same email address in Slack and toolyard |
 | *Connected on another replica* | Nothing: one replica at a time holds the connection |
-| *Toolyard is busy* in Slack | Submit once more in a minute. Too many presses arrived at the same time, and nothing was recorded |
+| *Toolyard is busy* in Slack | Submit once more in a minute: too many presses arrived at the same time. The same decision never counts twice |
 | Messages stopped after a token was revoked | **Replace the tokens**. Waiting messages are sent then |
 
 `inbox_slack_messages` records which message shows which item (rows older

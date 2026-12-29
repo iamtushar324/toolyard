@@ -176,7 +176,7 @@ func (s *Service) listen(ctx context.Context, c *config) error {
 		case slots <- struct{}{}:
 		default:
 			// A wait for a free place could end after Slack told the person
-			// that the press failed. So nothing is done with it: a window
+			// that the press failed. So this one is not handled: a window
 			// says that, and Slack shows a warning at a button.
 			s.log.Warn("too many presses at the same time")
 			if answer := busy(env); answer != nil {
@@ -197,12 +197,14 @@ func (s *Service) listen(ctx context.Context, c *config) error {
 
 // busy is the answer to an envelope that finds every place taken: a notice
 // over a submitted window, which keeps its fields, and none for the rest.
+// It does not say that nothing is recorded: Slack can deliver a submission
+// twice, and the first one can be in progress.
 func busy(env envelope) map[string]any {
 	var in interaction
 	if env.Type != "interactive" || json.Unmarshal(env.Payload, &in) != nil || in.Type != "view_submission" {
 		return nil
 	}
-	return respondView("push", notice("Toolyard is busy", "Nothing is recorded. Close this notice and submit once more in a minute.", ""))
+	return respondView("push", notice("Toolyard is busy", "Close this notice and submit once more in a minute. The same decision never counts twice.", ""))
 }
 
 var errAppChanged = errors.New("the Slack app changed")

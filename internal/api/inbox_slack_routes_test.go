@@ -202,7 +202,7 @@ func TestSlackDecisionLeavesTheAuditRowOfThePage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.srv.AuditSlackDecision(ctx, r, "answer", "Fine.")
+	f.srv.AuditSlackDecision(ctx, r, r.Decider(), "answer", "Fine.")
 	f.srv.AuditSlackLink(ctx, u, "connect", "ada (U1)")
 
 	// One call accepted, one rejected. The Slack channel sends the same
@@ -217,7 +217,7 @@ func TestSlackDecisionLeavesTheAuditRowOfThePage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.srv.AuditSlackDecision(ctx, r, "submit", "One only.")
+	f.srv.AuditSlackDecision(ctx, r, r.Decider(), "submit", "One only.")
 
 	row := func(id string) map[string]string {
 		var agent, decision, reason, by, name, via string
@@ -239,6 +239,16 @@ func TestSlackDecisionLeavesTheAuditRowOfThePage(t *testing.T) {
 		if string(x) != string(y) {
 			t.Fatalf("the page wrote %s\nSlack wrote %s", x, y)
 		}
+	}
+	// A snoozed item stays open and names nobody. The row still does.
+	later := ask("Later")
+	by := actor.Decider{UserID: u.ID, Email: u.Email, Name: u.Label(), Via: actor.ViaSlack, Ref: "U1"}
+	if r, err = f.svc.Decide(ctx, later.ID, inbox.Decision{Action: "snooze", SnoozeMinutes: 60, Decider: by}); err != nil || !r.IsOpen() {
+		t.Fatalf("%v %v", r, err)
+	}
+	f.srv.AuditSlackDecision(ctx, r, by, "snooze", "")
+	if got := row(later.ID); got["by"] != uid || got["via"] != actor.ViaSlack || got["decision"] != "snooze" {
+		t.Fatalf("the row of a snooze: %v", got)
 	}
 	var owner, summary string
 	if err := f.db.QueryRow(`SELECT COALESCE(owner_user_id,''), COALESCE(result_summary,'') FROM audit_events WHERE event_type = 'inbox.slack.connect'`).Scan(&owner, &summary); err != nil || owner != uid || summary != "ada (U1)" {

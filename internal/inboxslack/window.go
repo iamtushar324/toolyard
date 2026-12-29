@@ -51,9 +51,9 @@ type meta struct {
 
 func (m meta) json() string { b, _ := json.Marshal(m); return string(b) }
 
-// errPage says that a request does not fit in a Slack window: it is decided
-// on the Toolyard page.
-var errPage = errors.New("this request is too large for Slack")
+// errPage says that a Slack window cannot show a request in full: it is
+// decided on the Toolyard page.
+var errPage = errors.New("Slack cannot show this request in full")
 
 // seen is what the person saw of the calls: their values and their warnings.
 // The background check can add a warning after a window opened.
@@ -151,6 +151,9 @@ func buildReview(it item, m meta, warning string, reasons bool) (view, error) {
 	if len(r.Questions) > 0 && r.Kind != inbox.KindUpdate {
 		bottom = append(bottom, divider())
 		for i := range r.Questions {
+			if lookAlike(r.Questions[i].Options) {
+				return nil, errPage
+			}
 			bs, err := questionFields(i, &r.Questions[i], r.Kind == inbox.KindAccess, it.Loc)
 			if err != nil {
 				return nil, err
@@ -158,8 +161,12 @@ func buildReview(it item, m meta, warning string, reasons bool) (view, error) {
 			bottom = append(bottom, bs...)
 		}
 	} else if r.Kind == inbox.KindQuestion || r.Kind == inbox.KindBlocker {
+		q := oldQuestion(r)
+		if lookAlike(q.Options) {
+			return nil, errPage
+		}
 		bottom = append(bottom, divider())
-		bottom = append(bottom, oldQuestionFields(oldQuestion(r))...)
+		bottom = append(bottom, oldQuestionFields(q)...)
 	}
 	submit := "Send answer"
 	switch r.Kind {
@@ -310,7 +317,7 @@ func choices(opts []inbox.Option, recommended map[string]bool) []map[string]any 
 	numbered := longLabels(opts)
 	out := make([]map[string]any, len(opts))
 	for i, o := range opts {
-		label, detail := flat(o.Label), flat(o.Detail)
+		label, detail := visible(flat(o.Label)), visible(flat(o.Detail))
 		if numbered {
 			label = strconv.Itoa(i+1) + ". " + label
 		}
