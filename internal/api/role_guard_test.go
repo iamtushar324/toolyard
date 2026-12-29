@@ -26,6 +26,7 @@ func registeredRoutePaths(t *testing.T) []string {
 	consts := map[string]string{
 		"MemoryWebhookIngestPath": MemoryWebhookIngestPath,
 		"MemoryWebhookJobsPrefix": MemoryWebhookJobsPrefix,
+		"callNoteKeyPath":         callNoteKeyPath,
 	}
 	files, err := filepath.Glob("*.go")
 	if err != nil {

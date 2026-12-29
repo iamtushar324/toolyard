@@ -493,7 +493,7 @@ func TestCallNoteNamesTheRealDecision(t *testing.T) {
 		{"passkey", "remove_release", actor.ViaPasskey, eq, true},
 		{"operator", "remove_release", actor.ViaOperator, eq, true},
 		{"push", "start_release", actor.ViaPushToken, eq, true},
-		{"a value left open", "start_release", actor.ViaDashboard, map[string]any{"service": "web", "replicas": map[string]any{"lte": 5}}, false},
+		{"a value left open", "start_release", actor.ViaDashboard, map[string]any{"service": "web", "replicas": map[string]any{"gte": 1, "lte": 5}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newNoteFixture(t)
