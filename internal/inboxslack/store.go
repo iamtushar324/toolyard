@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/tusharbhardwaj/toolyard/internal/identity"
 	"github.com/tusharbhardwaj/toolyard/internal/inbox"
 	"github.com/tusharbhardwaj/toolyard/internal/store"
 )
@@ -115,16 +116,20 @@ type msg struct {
 	SyncedAt                                           int64
 	Attempts                                           int
 	CreatedAt                                          int64
-	Pictures                                           int      // 0: none are due; else 1 plus the failed tries
-	PicturesDone                                       []string // in the thread, or given up
+	Pictures                                           int // 1: some are due
+	// PictureTries is the failed tries of each picture by its blob, or
+	// pictureDone.
+	PictureTries map[string]int
 }
 
-const msgColumns = `m.id, m.user_id, m.kind, m.request_id, m.request_ids, m.reason, m.channel_id, m.ts, m.synced_at, m.attempts, m.created_at, m.pictures, m.pictures_done`
+const msgColumns = `m.id, m.user_id, m.kind, m.request_id, m.request_ids, m.reason, m.channel_id, m.ts, m.synced_at, m.attempts, m.created_at, m.pictures, m.picture_tries`
 
-// messages reads the message rows that where selects. The rows are read in
-// full before the caller works on them: SQLite has one connection.
+// messages reads the message rows that where selects, of people who may sign
+// in: the messages of the others wait until they may again. The rows are read
+// in full before the caller works on them: SQLite has one connection.
 func (s *Service) messages(ctx context.Context, where string, args ...any) ([]msg, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+msgColumns+` FROM inbox_slack_messages m `+where, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+msgColumns+` FROM inbox_slack_messages m
+		JOIN users u ON u.id = m.user_id AND u.status = ? `+where, append([]any{identity.StatusActive}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -132,15 +137,16 @@ func (s *Service) messages(ctx context.Context, where string, args ...any) ([]ms
 	var out []msg
 	for rows.Next() {
 		var m msg
-		var ids, pictures string
-		if err := rows.Scan(&m.ID, &m.UserID, &m.Kind, &m.RequestID, &ids, &m.Reason, &m.ChannelID, &m.TS, &m.SyncedAt, &m.Attempts, &m.CreatedAt, &m.Pictures, &pictures); err != nil {
+		var ids, tries string
+		if err := rows.Scan(&m.ID, &m.UserID, &m.Kind, &m.RequestID, &ids, &m.Reason, &m.ChannelID, &m.TS, &m.SyncedAt, &m.Attempts, &m.CreatedAt, &m.Pictures, &tries); err != nil {
 			return nil, err
 		}
 		if ids != "" {
 			_ = json.Unmarshal([]byte(ids), &m.RequestIDs)
 		}
-		if pictures != "" {
-			_ = json.Unmarshal([]byte(pictures), &m.PicturesDone)
+		m.PictureTries = map[string]int{}
+		if tries != "" {
+			_ = json.Unmarshal([]byte(tries), &m.PictureTries)
 		}
 		out = append(out, m)
 	}

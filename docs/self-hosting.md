@@ -969,13 +969,15 @@ cap per agent, grouping, quiet hours, the digest times, one reminder and the
 end of a snooze.
 
 - A question, a blocker and a request for permission: one message per item.
-  Pictures follow in its thread. A picture Slack does not take is tried five
-  times, and is always on the dashboard.
+  Pictures follow in its thread. A picture Slack does not take is tried for
+  an hour, and is always on the dashboard.
 - Updates: together, in one message at the digest times.
 - The app's **Home** tab lists every open item.
 - An item that came due while the channel was off, or while Slack did not
   answer, follows when it works again, if it is still open and not older than
   seven days.
+- A person you block gets nothing new, on the Home tab either. What still
+  waits follows if you unblock them.
 
 ### What can be decided there
 
@@ -1020,6 +1022,7 @@ Slack refused in the last day.
 | *the Slack app misses these bot scopes* | Add them under **OAuth & Permissions**, and install the app again |
 | *has no active account with your email address* | Use the same email address in Slack and toolyard |
 | *Connected on another replica* | Nothing: one replica at a time holds the connection |
+| *Toolyard is busy* in Slack | Submit once more in a minute. Too many presses arrived at the same time, and nothing was recorded |
 | Messages stopped after a token was revoked | **Replace the tokens**. Waiting messages are sent then |
 
 `inbox_slack_messages` records which message shows which item (rows older

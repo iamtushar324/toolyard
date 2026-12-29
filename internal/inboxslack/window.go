@@ -132,7 +132,7 @@ func buildReview(it item, m meta, warning string, reasons bool) (view, error) {
 	if r.Task != nil && strings.TrimSpace(r.Task.Objective) != "" {
 		top = append(top, facts([][2]string{{"Task", r.Task.Objective}}))
 	}
-	top = append(top, left.markdown(messageText(r.Message))...)
+	top = append(top, left.message(r.Message)...)
 	if f := r.Facts; f != nil {
 		top = append(top, facts([][2]string{{"Why now", f.WhyNow}, {"If it goes wrong", f.IfItGoesWrong}, {"Undo", f.Undo}}))
 	}

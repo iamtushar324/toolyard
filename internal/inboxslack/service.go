@@ -102,6 +102,7 @@ type Service struct {
 	pause  time.Time            // Slack asked for no calls before this
 	looked time.Time            // when queueMissed last ran
 	done   map[string]time.Time // presses already handled (pressedBefore)
+	homeAt map[string]time.Time // by user: no try to update the Home tab before
 }
 
 // New builds the service. RunSocket and RunSync do its work.
@@ -118,7 +119,7 @@ func New(o Options) *Service {
 	if o.SubmitBudget <= 0 {
 		o.SubmitBudget = submitBudget
 	}
-	return &Service{Options: o, db: o.DB, inbox: o.Inbox, log: logx.For("inbox-slack"), wake: make(chan struct{}, 1), done: map[string]time.Time{}}
+	return &Service{Options: o, db: o.DB, inbox: o.Inbox, log: logx.For("inbox-slack"), wake: make(chan struct{}, 1), done: map[string]time.Time{}, homeAt: map[string]time.Time{}}
 }
 
 func (s *Service) now() time.Time { return s.Now() }

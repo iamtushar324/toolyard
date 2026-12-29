@@ -131,6 +131,24 @@ func (s *Service) listen(ctx context.Context, c *config) error {
 		}
 		return nil
 	}
+	reply := func(ctx context.Context, id string, answer map[string]any) {
+		if id == "" {
+			return
+		}
+		m := map[string]any{"envelope_id": id}
+		if answer != nil {
+			m["payload"] = answer
+		}
+		b, err := json.Marshal(m)
+		if err == nil {
+			wctx, wcancel := context.WithTimeout(ctx, pingTimeout)
+			defer wcancel()
+			err = conn.Write(wctx, websocket.MessageText, b)
+		}
+		if err != nil {
+			s.log.Warn("a press was not acknowledged", "err", err)
+		}
+	}
 	for {
 		_, frame, err := conn.Read(rctx)
 		if rctx.Err() != nil {
@@ -156,8 +174,15 @@ func (s *Service) listen(ctx context.Context, c *config) error {
 		}
 		select {
 		case slots <- struct{}{}:
-		case <-rctx.Done():
-			return ended()
+		default:
+			// A wait for a free place could end after Slack told the person
+			// that the press failed. So nothing is done with it: a window
+			// says that, and Slack shows a warning at a button.
+			s.log.Warn("too many presses at the same time")
+			if answer := busy(env); answer != nil {
+				reply(rctx, env.ID, answer)
+			}
+			continue
 		}
 		work.Add(1)
 		goroutines.Go("inbox-slack-press", func() {
@@ -165,26 +190,19 @@ func (s *Service) listen(ctx context.Context, c *config) error {
 			// A press goes on when the connection closes.
 			hctx, hcancel := context.WithTimeout(context.WithoutCancel(ctx), decideTimeout+2*callTimeout)
 			defer hcancel()
-			s.handle(hctx, c, env.Type, env.Payload, received, func(answer map[string]any) {
-				if env.ID == "" {
-					return
-				}
-				reply := map[string]any{"envelope_id": env.ID}
-				if answer != nil {
-					reply["payload"] = answer
-				}
-				b, err := json.Marshal(reply)
-				if err == nil {
-					wctx, wcancel := context.WithTimeout(hctx, pingTimeout)
-					defer wcancel()
-					err = conn.Write(wctx, websocket.MessageText, b)
-				}
-				if err != nil {
-					s.log.Warn("a press was not acknowledged", "err", err)
-				}
-			})
+			s.handle(hctx, c, env.Type, env.Payload, received, func(answer map[string]any) { reply(hctx, env.ID, answer) })
 		})
 	}
+}
+
+// busy is the answer to an envelope that finds every place taken: a notice
+// over a submitted window, which keeps its fields, and none for the rest.
+func busy(env envelope) map[string]any {
+	var in interaction
+	if env.Type != "interactive" || json.Unmarshal(env.Payload, &in) != nil || in.Type != "view_submission" {
+		return nil
+	}
+	return respondView("push", notice("Toolyard is busy", "Nothing is recorded. Close this notice and submit once more in a minute.", ""))
 }
 
 var errAppChanged = errors.New("the Slack app changed")

@@ -86,11 +86,17 @@ func (c *client) form(ctx context.Context, method, token string, v url.Values, o
 	return c.do(ctx, method, token, "application/x-www-form-urlencoded", []byte(v.Encode()), out)
 }
 
+// on returns the error of live.
+func (c *client) on() error {
+	if c.live == nil {
+		return nil
+	}
+	return c.live()
+}
+
 func (c *client) do(ctx context.Context, method, token, contentType string, body []byte, out any) (http.Header, error) {
-	if c.live != nil {
-		if err := c.live(); err != nil {
-			return nil, err
-		}
+	if err := c.on(); err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
@@ -266,6 +272,9 @@ func (c *client) uploadToThread(ctx context.Context, channel, threadTS, name, ti
 	if _, err := c.form(ctx, "files.getUploadURLExternal", c.bot, url.Values{
 		"filename": {name}, "length": {strconv.Itoa(len(data))},
 	}, &up); err != nil {
+		return err
+	}
+	if err := c.on(); err != nil {
 		return err
 	}
 	uctx, cancel := context.WithTimeout(ctx, time.Minute)

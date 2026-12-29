@@ -425,16 +425,17 @@ Slack](../self-hosting.md#the-inbox-in-slack)). The rules:
   only while the item is unchanged since the window opened. The decision
   checks that in its own transaction.
 - **Nothing gets lost.** The channel compares what was notified in the last
-  seven days with what it sent, and sends what is missing. A message that
-  moved, a late picture and a failed update are tried again.
+  seven days with what it sent, and sends what is missing, a reminder too. A
+  message, an update of one and a picture that fail are tried again.
 - **Only the owner of the agent.** Slack names the account that pressed. It
   must be connected to an active person, and the item must be theirs. All
-  three are checked again on every press.
+  three are checked again on every press. A blocked person gets nothing new.
 - **Nothing is hidden to make it fit.** An item whose calls or questions
   exceed Slack's limits is decided on the dashboard; the message says so.
   Evidence that does not fit is named, with a link.
 - **Agent text stays text.** It cannot mention people, make a link that
-  hides its address, or imitate the message's own parts.
+  hides its address, or imitate the message's own parts. A code block shows
+  its content unchanged, so a diff is the real diff.
 - **A passkey still counts.** With one registered, high-risk calls are
   accepted in Slack only if the person allowed that on the dashboard.
 

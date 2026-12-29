@@ -95,9 +95,9 @@ func card(it item, reason string) message {
 	}
 	bs = append(bs, flagLines(r.AllFlags(), 6)...)
 	left := it.markdownBudget()
-	msg, cut := shorten(messageText(r.Message), 1800)
-	bs = append(bs, left.markdown(msg)...)
-	if cut {
+	msg := chunks(strings.TrimSpace(r.Message), 1800)
+	bs = append(bs, left.message(msg[0])...)
+	if len(msg) > 1 {
 		bs = append(bs, contextLine("The message goes on in “"+reviewLabel(r)+"”."))
 	}
 	if f := r.Facts; f != nil {
@@ -273,7 +273,7 @@ func takesWords(r *inbox.Request) bool { return len(r.Questions) == 0 || r.Quest
 
 // tap is one answer a person gives with one press.
 type tap struct {
-	label       string
+	label       string // what the button shows
 	recommended bool
 	answer      func(d *inbox.Decision)
 }
@@ -315,10 +315,13 @@ func oneTap(r *inbox.Request) []tap {
 	if len(out) > 4 {
 		return nil
 	}
-	for _, t := range out {
-		if len([]rune(flat(t.label))) > maxButton {
-			return nil // the button would hide a part of the answer
+	seen := map[string]bool{}
+	for i := range out {
+		label := visible(flat(out[i].label))
+		if len([]rune(label)) > maxButton || seen[label] {
+			return nil // the buttons would not show which answer is which
 		}
+		out[i].label, seen[label] = label, true
 	}
 	return out
 }
@@ -444,41 +447,24 @@ func highRisk(t inbox.ToolRequest) bool {
 }
 
 var (
-	mdImage   = regexp.MustCompile(`!\[([^\]\n]*)\]\([^)\n]*\)`)
+	mdImage   = regexp.MustCompile(`!\[([^\]\n]*)\]\(([^)\n]*)\)`)
 	slackLink = regexp.MustCompile(`<([^<>|\s]+)\|([^<>]*)>`)
 	// A link that shows a text needs "](" or a line with "]:".
 	mdLink = strings.NewReplacer("<a ", "< a ", "<A ", "< A ", "](", "] (", "]:", "] :", "<@", "< @", "<!", "< !", "<#", "< #")
 )
 
-// messageText is agent-written Markdown for Slack. A picture inside the text
-// becomes its name, because the pictures are in the thread of the card. A
-// link shows its address: its text could name another site. Nobody is
-// mentioned. This holds in code samples too, where a space can appear after
-// a bracket: what Slack takes for code is Slack's choice. The calls' values
-// do not come through here.
+// messageText is agent-written Markdown for Slack, without its code blocks.
+// A picture becomes its name and address, because the pictures are in the
+// thread of the card. A link shows its address: its text could name another
+// site. Nobody is mentioned. This holds in code inside a line too, where a
+// space can appear after a bracket: what Slack takes for code is Slack's
+// choice. The calls' values do not come through here.
 func messageText(s string) string {
 	s = mdImage.ReplaceAllStringFunc(s, func(m string) string {
-		alt := strings.TrimSpace(mdImage.FindStringSubmatch(m)[1])
-		if alt == "" {
-			alt = "no name"
-		}
-		return "_(picture: " + alt + ")_"
+		g := mdImage.FindStringSubmatch(m)
+		return "🖼 " + first(g[1], "picture") + " (" + g[2] + ")"
 	})
 	return mdLink.Replace(slackLink.ReplaceAllString(s, "$2 ($1)"))
-}
-
-// shorten cuts Markdown for the card at a line end when it can, and closes
-// a code fence that the cut opened.
-func shorten(s string, n int) (string, bool) {
-	s = strings.TrimSpace(s)
-	if len([]rune(s)) <= n {
-		return s, false
-	}
-	out := strings.TrimSpace(chunks(s, n)[0])
-	if strings.Count(out, "```")%2 == 1 {
-		out += "\n```"
-	}
-	return out + "\n\n…", true
 }
 
 func evidenceLine(r *inbox.Request) string {

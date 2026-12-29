@@ -3,8 +3,8 @@ package inboxslack
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -71,20 +71,148 @@ func TestALostNotificationIsFound(t *testing.T) {
 	}
 }
 
-func TestADatabaseErrorDoesNotLoseTheCard(t *testing.T) {
-	e := ready(t)
-	e.send(e.adaAgent, question(inbox.UrgencyNow))
-	user := e.svc.User
-	e.svc.User = func(context.Context, string) (*identity.User, error) { return nil, errors.New("the database is busy") }
-	e.svc.Sync(e.ctx)
-	if n := len(e.slack.shown("D-U1")); n != 1 {
-		t.Fatalf("%d messages without knowing the person", n)
+// snooze is a reminder that ada sets in the dashboard.
+func (e *testEnv) snooze(id string, minutes int) {
+	e.t.Helper()
+	if _, err := e.inbox.Decide(e.ctx, id, inbox.Decision{Action: "snooze", SnoozeMinutes: minutes, Decider: actor.Decider{UserID: e.ada.ID, Name: "ada", Via: actor.ViaDashboard}}); err != nil {
+		e.t.Fatal(err)
 	}
-	e.svc.User = user
-	e.advance(time.Minute)
+}
+
+// A reminder and the end of a snooze that got lost are found too, although
+// an older card of the item is there.
+func TestALostReminderIsFound(t *testing.T) {
+	e := ready(t)
+	sub := question(inbox.UrgencyNow)
+	sub.Kind = inbox.KindBlocker
+	r := e.send(e.adaAgent, sub)
 	e.svc.Sync(e.ctx)
+	find := func(count int, lead string) {
+		t.Helper()
+		for range 3 {
+			e.advance(2 * time.Minute)
+			e.svc.Sync(e.ctx)
+		}
+		if ms := e.slack.shown("D-U1"); len(ms) != count || !strings.Contains(words(ms[len(ms)-1]), lead) {
+			t.Fatalf("%d messages, want %d and %q: %s", len(ms), count, lead, words(ms))
+		}
+	}
+	e.setDeaf(true)
+	e.advance(inbox.MinReminderAfter + time.Minute)
+	e.inbox.Tick(e.ctx)
+	e.setDeaf(false)
+	find(3, "Still waiting")
+
+	off := func(id string) {
+		t.Helper()
+		e.snooze(id, 60)
+		if err := e.svc.SetEnabled(e.ctx, false); err != nil {
+			t.Fatal(err)
+		}
+		e.advance(61 * time.Minute)
+		e.inbox.Tick(e.ctx)
+		if err := e.svc.SetEnabled(e.ctx, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	off(r.ID)
+	find(4, "Back, as you asked")
+	off(e.send(e.adaAgent, update("Update 1")).ID)
+	find(5, "Update 1")
+}
+
+func TestASnoozeStopsACardThatWaits(t *testing.T) {
+	e := ready(t)
+	r := e.send(e.adaAgent, question(inbox.UrgencyNow))
+	e.slack.failNext("chat.postMessage", "internal_error")
+	e.svc.Sync(e.ctx)
+	e.snooze(r.ID, 60)
+	for range 3 {
+		e.advance(2 * time.Minute)
+		e.svc.Sync(e.ctx)
+	}
+	if n := len(e.slack.shown("D-U1")); n != 1 {
+		t.Fatalf("%d messages while the item is snoozed", n)
+	}
+	e.advance(time.Hour)
+	e.inbox.Tick(e.ctx)
+	e.svc.Sync(e.ctx)
+	if ms := e.slack.shown("D-U1"); len(ms) != 2 || !strings.Contains(words(ms[1]), "Back, as you asked") {
+		t.Fatalf("%d messages: %s", len(ms), words(ms))
+	}
+}
+
+// Slack can be down for hours. The card comes, and it closes.
+func TestALongOutageLosesNothing(t *testing.T) {
+	e := ready(t)
+	r := e.send(e.adaAgent, question(inbox.UrgencyNow))
+	outage := func(method string) {
+		t.Helper()
+		before := e.slack.count(method)
+		for range 15 {
+			e.slack.failNext(method, "internal_error")
+			e.svc.Sync(e.ctx)
+			e.advance(maxWait)
+		}
+		if n := e.slack.count(method) - before; n != 15 {
+			t.Fatalf("%s: %d tries", method, n)
+		}
+		e.svc.Sync(e.ctx)
+	}
+	outage("chat.postMessage")
 	if got := words(e.newest("D-U1")); !strings.Contains(got, "Retire the v1 endpoint?") {
 		t.Fatalf("no card: %s", got)
+	}
+	if _, err := e.inbox.Decide(e.ctx, r.ID, inbox.Decision{Action: "answer", RequestRevision: r.Revision, SubmissionID: "page-1",
+		Answers: map[string]inbox.Answer{"go": {Value: true}}, Decider: actor.Decider{UserID: e.ada.ID, Name: "ada", Via: actor.ViaDashboard}}); err != nil {
+		t.Fatal(err)
+	}
+	outage("chat.update")
+	if c := e.newest("D-U1"); len(elements(c)) != 0 || !strings.Contains(words(c), "Answered") {
+		t.Fatalf("the card is still open: %s", words(c))
+	}
+	for n, want := range map[int]time.Duration{1: 2 * syncEvery, 6: 64 * syncEvery, 7: maxWait, maxAttempts: maxWait} {
+		if got := retryIn(n); got != want {
+			t.Errorf("after try %d: %s, want %s", n, got, want)
+		}
+	}
+}
+
+// A person who may not sign in gets nothing new: no card, no change of a
+// card, no picture and no Home tab. It waits until they may again.
+func TestABlockedPersonGetsNothing(t *testing.T) {
+	e := ready(t)
+	old := e.send(e.bobAgent, question(inbox.UrgencyNow))
+	e.svc.Sync(e.ctx)
+	e.home("U2")
+	status := func(s string) {
+		t.Helper()
+		if err := e.ids.SetStatus(e.ctx, e.bob.ID, s, "left"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all := func() string { return words(e.slack.shown("D-U2")) + words(e.slack.homes["U2"]) }
+	before := all()
+	status(identity.StatusBlocked)
+	e.advance(time.Second)
+	e.patch(old.ID, func(doc map[string]any) {
+		doc["title"], doc["attachments"] = "A changed title", images("aaaaaaaaaaaa")
+	})
+	e.send(e.bobAgent, access(inbox.UrgencyNow))
+	for range 3 {
+		e.advance(2 * time.Minute)
+		e.svc.Sync(e.ctx)
+	}
+	if got := all(); got != before || len(e.slack.files) != 0 {
+		t.Fatalf("%d pictures: %s", len(e.slack.files), got)
+	}
+	status(identity.StatusActive)
+	e.svc.Sync(e.ctx)
+	if got := words(e.slack.homes["U2"]); !strings.Contains(got, "A changed title") || !strings.Contains(got, "Ship billing v2") {
+		t.Fatalf("the Home tab: %s", got)
+	}
+	if ms := e.slack.shown("D-U2"); len(ms) != 3 || !strings.Contains(words(ms[1]), "A changed title") || !strings.Contains(words(ms[2]), "Ship billing v2") || len(e.slack.files) != 1 {
+		t.Fatalf("%d messages, %d pictures: %s", len(ms), len(e.slack.files), words(ms))
 	}
 }
 
@@ -130,14 +258,38 @@ func TestALatePictureStillComes(t *testing.T) {
 	// The second picture never works. The first one is not sent again.
 	e.patch(r.ID, func(doc map[string]any) { doc["attachments"] = images("aaaaaaaaaaaa", "bbbbbbbbbbbb") })
 	tries := e.slack.count("files.getUploadURLExternal")
-	for range 20 {
+	for range 2 * pictureTries {
 		e.slack.failNext("files.getUploadURLExternal", "internal_error")
 	}
-	for range 10 {
-		pass(5 * time.Minute)
+	for range pictureTries + 3 {
+		pass(maxWait)
 	}
 	if n := e.slack.count("files.getUploadURLExternal") - tries; n != pictureTries || len(e.slack.files) != 1 {
 		t.Fatalf("%d tries, %d pictures", n, len(e.slack.files))
+	}
+}
+
+// Each picture has its own tries: the trouble of one does not use up those
+// of another.
+func TestEachPictureHasItsOwnTries(t *testing.T) {
+	e := ready(t)
+	r := e.send(e.adaAgent, question(inbox.UrgencyNow))
+	e.patch(r.ID, func(doc map[string]any) { doc["attachments"] = images("aaaaaaaaaaaa") })
+	failed := slices.Repeat([]string{"internal_error"}, pictureTries-1)
+	e.slack.failNext("files.getUploadURLExternal", failed...)
+	for range failed {
+		e.svc.Sync(e.ctx)
+		e.advance(maxWait)
+	}
+	// The first one works now. The second one, which joins, does not yet.
+	e.patch(r.ID, func(doc map[string]any) { doc["attachments"] = images("aaaaaaaaaaaa", "bbbbbbbbbbbb") })
+	e.slack.failNext("files.getUploadURLExternal", append([]string{""}, failed...)...)
+	for range pictureTries + 1 {
+		e.svc.Sync(e.ctx)
+		e.advance(maxWait)
+	}
+	if len(e.slack.files) != 2 || string(e.slack.files[0]) != "picture aaaaaaaaaaaa" || string(e.slack.files[1]) != "picture bbbbbbbbbbbb" {
+		t.Fatalf("pictures: %q", e.slack.files)
 	}
 }
 
@@ -168,6 +320,21 @@ func TestTurningOffEndsAPassInTheMiddle(t *testing.T) {
 	e.svc.Sync(e.ctx)
 	if n := e.slack.count("chat.postMessage") - posts; n != 2 {
 		t.Fatalf("%d messages after the channel is on again", n)
+	}
+
+	// A picture goes to Slack in more than one call.
+	r := e.send(e.adaAgent, question(inbox.UrgencyNow))
+	e.patch(r.ID, func(doc map[string]any) { doc["attachments"] = images("aaaaaaaaaaaa") })
+	e.slack.onCall = func(method string) {
+		if method == "files.getUploadURLExternal" {
+			if err := e.svc.SetEnabled(e.ctx, false); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	e.svc.Sync(e.ctx)
+	if n := e.slack.count("files.getUploadURLExternal"); n != 1 || len(e.slack.files) != 0 {
+		t.Fatalf("%d calls, %d pictures after an admin turned the channel off", n, len(e.slack.files))
 	}
 }
 
@@ -310,9 +477,14 @@ func TestAnItemOfToolyardIsReadBeforeItIsAnswered(t *testing.T) {
 	}
 }
 
-func TestTheConnectionStopsWithEverySlotBusy(t *testing.T) {
+// With every place taken, a window gets its answer at once, and the
+// connection still stops.
+func TestEveryPlaceIsBusy(t *testing.T) {
 	e := ready(t)
 	r := e.send(e.adaAgent, question(inbox.UrgencyNow))
+	e.press("U1", actReview, r.ID)
+	w := e.slack.window(t)
+	opened := e.slack.count("views.open")
 	user, free, busy := e.svc.User, make(chan struct{}), make(chan struct{}, 2*socketWork)
 	e.svc.User = func(ctx context.Context, id string) (*identity.User, error) {
 		busy <- struct{}{}
@@ -337,18 +509,44 @@ func TestTheConnectionStopsWithEverySlotBusy(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("no connection to Slack")
 	}
-	for i := range socketWork + 1 {
-		b, _ := json.Marshal(map[string]any{"envelope_id": fmt.Sprint(i), "type": "interactive", "payload": map[string]any{"type": "block_actions",
-			"team": map[string]any{"id": "T1"}, "user": map[string]any{"id": "U1", "team_id": "T1"}, "trigger_id": "tr",
-			"actions": []any{map[string]any{"action_id": actReview, "value": r.ID}}}})
+	send := func(id string, payload map[string]any) {
+		t.Helper()
+		payload["team"], payload["user"], payload["trigger_id"] = map[string]any{"id": "T1"}, map[string]any{"id": "U1", "team_id": "T1"}, "tr"
+		b, _ := json.Marshal(map[string]any{"envelope_id": id, "type": "interactive", "payload": payload})
 		if err := conn.Write(ctx, websocket.MessageText, b); err != nil {
 			t.Fatal(err)
 		}
 	}
+	press := func(id string) {
+		send(id, map[string]any{"type": "block_actions", "actions": []any{map[string]any{"action_id": actReview, "value": r.ID}}})
+	}
+	for i := range socketWork {
+		press(fmt.Sprint(i))
+	}
 	for range socketWork {
 		wait(busy, "a press did not start")
 	}
-	time.Sleep(100 * time.Millisecond) // the connection reads one more and waits for a place
+	press("one more")
+	send("window", map[string]any{"type": "view_submission", "view": map[string]any{"id": "V1", "callback_id": w["callback_id"], "private_metadata": w["private_metadata"],
+		"state": map[string]any{"values": map[string]any{"q:0": map[string]any{actValue: pick("yes")}}}}})
+	for {
+		ack := e.slack.receive(t)
+		if ack["envelope_id"] == "one more" {
+			t.Fatal("a press that nobody handles was acknowledged")
+		}
+		if ack["envelope_id"] != "window" {
+			continue
+		}
+		p, _ := ack["payload"].(map[string]any)
+		v, _ := p["view"].(map[string]any)
+		if err := checkView(v); err != nil || p["response_action"] != "push" || !strings.Contains(words(v), "Nothing is recorded") {
+			t.Fatalf("the answer to a window: %v %v", err, ack)
+		}
+		break
+	}
+	if !e.get(r.ID).IsOpen() {
+		t.Fatal("the window was handled")
+	}
 	stop()
 	wait(done, "the connection does not stop while every place is busy")
 	// The presses go on, and the shutdown waits for them.
@@ -362,7 +560,7 @@ func TestTheConnectionStopsWithEverySlotBusy(t *testing.T) {
 	if n := e.svc.work.Len(); n != 0 {
 		t.Fatalf("%d presses are left", n)
 	}
-	if n := e.slack.count("views.open"); n != socketWork {
+	if n := e.slack.count("views.open") - opened; n != socketWork {
 		t.Fatalf("%d windows opened", n)
 	}
 }

@@ -58,7 +58,8 @@ func (f *fakeSlack) addUser(email, id, name string) {
 	f.users[email] = map[string]any{"id": id, "team_id": "T1", "name": name, "real_name": name}
 }
 
-// failNext makes the next calls of method fail with these errors.
+// failNext makes the next calls of method fail with these errors; an empty
+// one lets its call pass.
 func (f *fakeSlack) failNext(method string, codes ...string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -122,13 +123,16 @@ func (f *fakeSlack) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.calls = append(f.calls, slackCall{method, body})
 	if q := f.fail[method]; len(q) > 0 {
 		f.fail[method] = q[1:]
-		if q[0] == "ratelimited" {
+		switch q[0] {
+		case "":
+		case "ratelimited":
 			w.Header().Set("Retry-After", "30")
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
+		default:
+			reply(q[0])
+			return
 		}
-		reply(q[0])
-		return
 	}
 	if want := "xoxb-1"; method != "apps.connections.open" && token != want || method == "apps.connections.open" && token != "xapp-1-A1-1" {
 		reply("invalid_auth")

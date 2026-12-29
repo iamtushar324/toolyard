@@ -78,6 +78,8 @@ migration is mechanical. Tables (see `internal/store/migrations/0001_init.sql`):
   listens. Slack's servers name the account that pressed a button; toolyard
   accepts it only for the one active person who confirmed that account, and
   only for their own items. The two tokens are sealed with `secrets.key`.
+  Before and after: [diagram](design/inbox-slack.png)
+  ([source](design/inbox-slack.html)).
 
 ## Failure modes / observed timeouts
 

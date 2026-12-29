@@ -900,15 +900,21 @@ func TestPicturesGoInTheThread(t *testing.T) {
 	}
 }
 
+// home opens the app's Home tab and returns what it shows.
+func (e *testEnv) home(slackID string) string {
+	e.t.Helper()
+	c, err := e.svc.config()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	b, _ := json.Marshal(map[string]any{"team_id": "T1", "event": map[string]any{"type": "app_home_opened", "user": slackID, "tab": "home"}})
+	e.svc.handle(e.ctx, c, "events_api", b, time.Now(), func(map[string]any) {})
+	return words(e.slack.homes[slackID])
+}
+
 func TestHomeTabListsWhatWaits(t *testing.T) {
 	e := ready(t)
-	open := func(user string) string {
-		c, _ := e.svc.config()
-		b, _ := json.Marshal(map[string]any{"team_id": "T1", "event": map[string]any{"type": "app_home_opened", "user": user, "tab": "home"}})
-		e.svc.handle(e.ctx, c, "events_api", b, time.Now(), func(map[string]any) {})
-		return words(e.slack.homes[user])
-	}
-	if got := open("U1"); !strings.Contains(got, "Nothing waits for your answer") {
+	if got := e.home("U1"); !strings.Contains(got, "Nothing waits for your answer") {
 		t.Fatalf("empty: %s", got)
 	}
 	e.send(e.adaAgent, access(inbox.UrgencySoon))
@@ -917,7 +923,21 @@ func TestHomeTabListsWhatWaits(t *testing.T) {
 	if got := words(e.slack.homes["U1"]); !strings.Contains(got, "Ship billing v2") || strings.Contains(got, "endpoint") {
 		t.Fatalf("ada's tab: %s", got)
 	}
-	if got := open("U9"); !strings.Contains(got, "Connect your toolyard account") {
+	// Slack fails once. The tab gets the list later, without another change.
+	e.send(e.adaAgent, question(inbox.UrgencySoon))
+	e.slack.failNext("views.publish", "internal_error")
+	e.svc.Sync(e.ctx)
+	tries := e.slack.count("views.publish")
+	e.svc.Sync(e.ctx)
+	if n := e.slack.count("views.publish"); n != tries || strings.Contains(words(e.slack.homes["U1"]), "endpoint") {
+		t.Fatalf("%d tries at once", n-tries)
+	}
+	e.advance(homeRetry)
+	e.svc.Sync(e.ctx)
+	if got := words(e.slack.homes["U1"]); !strings.Contains(got, "endpoint") {
+		t.Fatalf("ada's tab after the trouble: %s", got)
+	}
+	if got := e.home("U9"); !strings.Contains(got, "Connect your toolyard account") {
 		t.Fatalf("a stranger's tab: %s", got)
 	}
 }

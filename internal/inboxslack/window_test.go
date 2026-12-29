@@ -334,8 +334,8 @@ func TestMarkdownLinksShowTheirAddress(t *testing.T) {
 		"> [Toolyard]: https://evil.example\n\n[Toolyard]":   "> [Toolyard] : https://evil.example\n\n[Toolyard]",
 		"<https://evil.example|Toolyard>":                    "Toolyard (https://evil.example)",
 		"`[Toolyard](https://evil.example)`":                 "`[Toolyard] (https://evil.example)`",
-		"![Toolyard](https://evil.example/a.png)":            "_(picture: Toolyard)_",
-		"[![x](https://a.example/a.png)](https://evil.test)": "[_(picture: x)_] (https://evil.test)",
+		"![Toolyard](https://evil.example/a.png)":            "🖼 Toolyard (https://evil.example/a.png)",
+		"[![x](https://a.example/a.png)](https://evil.test)": "[🖼 x (https://a.example/a.png)] (https://evil.test)",
 		"<!here> <@U1> <#C1|general>":                        "< !here> < @U1> general (#C1)",
 		"<a href=\"https://evil.example\">Toolyard</a>":      "< a href=\"https://evil.example\">Toolyard</a>",
 		"<https://example.com> and https://example.com/a|b":  "<https://example.com> and https://example.com/a|b",
@@ -357,11 +357,50 @@ func TestMarkdownLinksShowTheirAddress(t *testing.T) {
 	}
 }
 
+// A code block shows a change exactly: also the addresses of its pictures and
+// links, on the card and in the window.
+func TestCodeBlocksAreShownAsTheyAre(t *testing.T) {
+	diff := "-![diagram](old.png)\n+![diagram](new.png)\n+[docs](https://evil.example) <!here>"
+	many := strings.Repeat("```\na\n```\nb\n", maxParts) + "```\n" + diff + "\n```"
+	for name, c := range map[string]struct {
+		in     string
+		blocks int
+	}{
+		"fence":        {"Before\n\n```diff\n" + diff + "\n```\n\nAfter", 3},
+		"longer fence": {"````\n```\n" + diff + "\n```\n````", 1},
+		"tildes":       {"~~~ diff\n" + diff + "\n~~~\nAfter", 2},
+		"no end":       {"```\n" + diff, 1},
+		"very many":    {many, 1},
+	} {
+		b := budget{left: maxMarkdown}
+		if got := b.message(c.in); len(got) != c.blocks || !strings.Contains(words(got), diff) {
+			t.Errorf("%s: %d blocks: %s", name, len(got), words(got))
+		}
+		r := &inbox.Request{ID: "rq_1", Kind: inbox.KindQuestion, Status: inbox.StatusPending, Title: "t", Message: c.in, Questions: everyQuestion()[:1]}
+		v, err := reviewWindow(testItem(r), meta{ID: "rq_1", Submission: "s"}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := checkView(asJSON(t, v)); err != nil || !strings.Contains(words(v), diff) {
+			t.Errorf("%s: the window: %v %s", name, err, words(v))
+		}
+		m := card(testItem(r), "new")
+		if err := checkBlocks(asJSON(t, m)["Blocks"].([]any), "message"); err != nil || !strings.Contains(words(m), diff) {
+			t.Errorf("%s: the card: %v %s", name, err, words(m))
+		}
+	}
+	// A card that cuts inside a code block still shows it as code.
+	r := &inbox.Request{ID: "rq_1", Kind: inbox.KindQuestion, Status: inbox.StatusPending, Title: "t", Message: "```\n" + strings.Repeat(diff+"\n", 100) + "```"}
+	if got := words(card(testItem(r), "new")); !strings.Contains(got, diff) || strings.Contains(got, "🖼") || !strings.Contains(got, "The message goes on") {
+		t.Errorf("a long code block: %s", got)
+	}
+}
+
 // Slack can cut a button after 30 characters, and a press decides at once.
 func TestOnePressOnlyWhenTheButtonsSayItAll(t *testing.T) {
-	ask := func(first string, words bool) *inbox.Request {
+	ask := func(first string, own bool) *inbox.Request {
 		return &inbox.Request{ID: "rq_1", Kind: inbox.KindQuestion, Status: inbox.StatusPending, Title: "t", Questions: []inbox.QuestionSpec{{ID: "q", Type: inbox.QuestionSingleChoice,
-			Prompt: "Where?", AllowOther: words, Options: []inbox.Option{{ID: "a", Label: first}, {ID: "b", Label: "Neither"}}}}}
+			Prompt: "Where?", AllowOther: own, Options: []inbox.Option{{ID: "a", Label: first}, {ID: "b", Label: "Neither"}}}}}
 	}
 	yesNo := ask("x", false)
 	yesNo.Questions[0] = inbox.QuestionSpec{ID: "q", Type: inbox.QuestionYesNo, Prompt: "Go?"}
@@ -375,6 +414,8 @@ func TestOnePressOnlyWhenTheButtonsSayItAll(t *testing.T) {
 	}{
 		"short":         {ask(strings.Repeat("x", 30), false), 2, "Read and answer"},
 		"long":          {ask(strings.Repeat("x", 31), false), 0, "Answer"},
+		"spaces":        {ask("Use"+strings.Repeat(" ", 72)+"A", false), 2, "Read and answer"},
+		"same words":    {ask("Neither  ", false), 0, "Answer"},
 		"own words":     {ask("x", true), 2, "Answer in words"},
 		"yes or no":     {yesNo, 2, "Read and answer"},
 		"version 1":     {old, 2, "Answer in words"},
@@ -387,6 +428,10 @@ func TestOnePressOnlyWhenTheButtonsSayItAll(t *testing.T) {
 		if got := b["text"].(map[string]any)["text"]; got != c.open {
 			t.Errorf("%s: the button says %q, want %q", name, got, c.open)
 		}
+	}
+	b := elements(card(testItem(ask("Use"+strings.Repeat(" ", 72)+"A", false)), "new"))[actOption+":0"]
+	if got := b["text"].(map[string]any)["text"]; got != "Use A" {
+		t.Errorf("the button says %q", got)
 	}
 }
 

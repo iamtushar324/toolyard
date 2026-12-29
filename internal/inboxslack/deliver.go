@@ -9,24 +9,36 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tusharbhardwaj/toolyard/internal/identity"
 	"github.com/tusharbhardwaj/toolyard/internal/inbox"
 )
 
 const (
 	syncEvery    = 5 * time.Second
-	maxAttempts  = 12
+	maxAttempts  = 1000 // at one try every maxWait: a week
+	maxWait      = 10 * time.Minute
 	keepMessages = 30 * day
 	digestFor    = 7 * day // how long a digest follows its items
 	homeFor      = 7 * day // how long an opened Home tab is kept up to date
-	catchUp      = 10      // open items sent to a person who just connected
+	homeRetry    = time.Minute
+	catchUp      = 10 // open items sent to a person who just connected
 	maxPicture   = 20 << 20
-	pictureTries = 5
+	pictureTries = 12 // about an hour
+	pictureDone  = -1 // in msg.PictureTries: in the thread, or given up
 	// A notification has missedAfter to become a message before queueMissed
 	// looks at it, and queueMissed looks missedFor back (the Inbox keeps the
 	// record of its notifications for 7 days).
 	missedAfter = time.Minute
 	missedFor   = 7 * day
 )
+
+// retryIn is how long to wait after the nth failed try.
+func retryIn(n int) time.Duration {
+	if n > 6 {
+		return maxWait
+	}
+	return syncEvery << n
+}
 
 // ---- from the Inbox: what to send ----
 
@@ -115,7 +127,7 @@ func (s *Service) queueOpen(ctx context.Context, userID string) (total int, err 
 // queueLegacy queues cards for the calls that wait in the old approvals
 // queue. They enter the Inbox without a notification (inbox.SyncLegacy).
 func (s *Service) queueLegacy(ctx context.Context) error {
-	return s.queueFound(ctx, `SELECT r.id FROM inbox_requests r
+	return s.queueFound(ctx, "new", `SELECT r.id FROM inbox_requests r
 		JOIN legacy_inbox_owners o ON o.request_id = r.id
 		JOIN inbox_slack_links l ON l.user_id = o.owner_user_id AND l.state = ?
 		WHERE r.status = ? AND r.expires_at > ? AND r.created_at >= l.confirmed_at
@@ -130,23 +142,34 @@ func (s *Service) queueLegacy(ctx context.Context) error {
 func (s *Service) queueMissed(ctx context.Context) error {
 	now := s.now()
 	from, to := now.Add(-missedFor).UnixMilli(), now.Add(-missedAfter).UnixMilli()
+	// Open items with their connected owner (the rule of owner), and a
+	// notification p of that time.
+	items := `SELECT r.id FROM inbox_requests r
+		JOIN inbox_slack_links l ON l.state = ? AND (EXISTS (SELECT 1 FROM legacy_inbox_owners o WHERE o.request_id = r.id AND o.owner_user_id = l.user_id)
+			OR NOT EXISTS (SELECT 1 FROM legacy_inbox_owners o WHERE o.request_id = r.id)
+				AND (r.agent_id = '` + inbox.SystemAgentID("") + `' || l.user_id OR EXISTS (SELECT 1 FROM agents a WHERE a.id = r.agent_id AND a.owner_user = l.user_id)))
+		WHERE r.status = ? AND r.expires_at > ? AND `
+	notified := `EXISTS (SELECT 1 FROM inbox_pushes p WHERE p.request_id = r.id AND p.outcome IN ('sending', 'sent', 'grouped')
+		AND p.sent_at >= l.confirmed_at AND p.sent_at BETWEEN ? AND ?`
+	noMessage := ` AND NOT EXISTS (SELECT 1 FROM inbox_slack_messages m WHERE m.user_id = l.user_id
+		AND (m.request_id = r.id OR m.request_ids LIKE '%"' || r.id || '"%')`
+	order := ` ORDER BY r.created_at, r.id`
+
+	// A reminder and the end of a snooze send the card again: a card from
+	// before them does not count.
+	for _, reason := range []string{"reminder", "snooze_end"} {
+		if err := s.queueFound(ctx, reason, items+notified+` AND p.reason = ?`+noMessage+` AND m.created_at >= p.due_at))`+order,
+			linkActive, inbox.StatusPending, now.UnixMilli(), from, to, reason); err != nil {
+			return err
+		}
+	}
 	digested := `CAST(COALESCE(` + s.db.Dialect.JSONText("r.doc", "digested_at") + `, '0') AS BIGINT)`
-	return s.queueFound(ctx, `SELECT r.id FROM inbox_requests r
-		JOIN inbox_slack_links l ON l.state = ? AND (r.agent_id = '`+inbox.SystemAgentID("")+`' || l.user_id
-			OR EXISTS (SELECT 1 FROM agents a WHERE a.id = r.agent_id AND a.owner_user = l.user_id))
-		WHERE r.status = ? AND r.expires_at > ?
-			AND (EXISTS (SELECT 1 FROM inbox_pushes p WHERE p.request_id = r.id AND p.outcome IN ('sending', 'sent', 'grouped')
-					AND p.sent_at >= l.confirmed_at AND p.sent_at BETWEEN ? AND ?)
-				OR (`+digested+` >= l.confirmed_at AND `+digested+` BETWEEN ? AND ?))
-			AND NOT EXISTS (SELECT 1 FROM legacy_inbox_owners o WHERE o.request_id = r.id)
-			AND NOT EXISTS (SELECT 1 FROM inbox_slack_messages m WHERE m.user_id = l.user_id
-				AND (m.request_id = r.id OR m.request_ids LIKE '%"' || r.id || '"%'))
-		ORDER BY r.created_at, r.id`,
+	return s.queueFound(ctx, "new", items+`(`+notified+`) OR `+digested+` >= l.confirmed_at AND `+digested+` BETWEEN ? AND ?)`+noMessage+`)`+order,
 		linkActive, inbox.StatusPending, now.UnixMilli(), from, to, from, to)
 }
 
 // queueFound queues the items that query selects.
-func (s *Service) queueFound(ctx context.Context, query string, args ...any) error {
+func (s *Service) queueFound(ctx context.Context, reason, query string, args ...any) error {
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
@@ -164,7 +187,7 @@ func (s *Service) queueFound(ctx context.Context, query string, args ...any) err
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	s.enqueue(ctx, "new", ids)
+	s.enqueue(ctx, reason, ids)
 	return nil
 }
 
@@ -251,7 +274,7 @@ var appTrouble = map[string]bool{"invalid_auth": true, "not_authed": true, "acco
 
 // goneTrouble are errors that a retry of the same message does not repair.
 var goneTrouble = map[string]bool{"channel_not_found": true, "is_archived": true, "message_not_found": true, "cant_update_message": true,
-	"edit_window_closed": true, "messages_tab_disabled": true, "user_disabled": true, "restricted_action": true}
+	"edit_window_closed": true, "messages_tab_disabled": true, "user_disabled": true, "restricted_action": true, "not_enabled": true, "view_too_large": true, "user_not_found": true}
 
 // hold reports whether err ends the pass: the channel is off, or Slack is
 // not taking any call. Then it also stops every call for a while.
@@ -315,7 +338,7 @@ func (s *Service) sendPending(ctx context.Context, c *config) error {
 				state = msgFailed
 				s.log.Warn("a message was not sent", "request", m.RequestID, "err", err)
 			}
-			next := s.now().Add(min(syncEvery<<n, 10*time.Minute)).UnixMilli()
+			next := s.now().Add(retryIn(n)).UnixMilli()
 			if err := s.setMsg(ctx, m.ID, `state = ?, attempts = ?, next_at = ?, error = ?`, state, n, next, clip(err.Error(), 300)); err != nil {
 				return err
 			}
@@ -329,9 +352,7 @@ func (s *Service) sendOne(ctx context.Context, c *config, m msg) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.active(ctx, m.UserID); err != nil && !errors.Is(err, errNotConnected) {
-		return err
-	} else if err != nil || l == nil || l.State != linkActive {
+	if l == nil || l.State != linkActive {
 		return s.setMsg(ctx, m.ID, `state = ?`, msgDone)
 	}
 	var versions []message
@@ -357,7 +378,9 @@ func (s *Service) sendOne(ctx context.Context, c *config, m msg) error {
 				return err
 			}
 		}
-		if !mine { // decided, or somebody else's, before it was sent
+		// Decided, somebody else's, or snoozed before it was sent. The end
+		// of a snooze brings its own card.
+		if !mine || r.SnoozedUntil > s.now().UnixMilli() {
 			return s.setMsg(ctx, m.ID, `state = ?`, msgDone)
 		}
 		if len(picturesOf(r)) > 0 {
@@ -445,7 +468,7 @@ func (s *Service) show(ctx context.Context, c *config, m msg, versions []message
 		return err
 	}
 	if n := m.Attempts + 1; n < maxAttempts && !goneTrouble[errorCode(err)] && !tooMuch(err) {
-		return s.setMsg(ctx, m.ID, `attempts = ?, next_at = ?, error = ?`, n, s.now().Add(min(syncEvery<<n, 10*time.Minute)).UnixMilli(), clip(err.Error(), 300))
+		return s.setMsg(ctx, m.ID, `attempts = ?, next_at = ?, error = ?`, n, s.now().Add(retryIn(n)).UnixMilli(), clip(err.Error(), 300))
 	}
 	s.log.Warn("a message was not updated", "request", m.RequestID, "err", err)
 	return s.setMsg(ctx, m.ID, `state = ?, error = ?`, msgFailed, clip(err.Error(), 300))
@@ -520,7 +543,8 @@ func (s *Service) page(view string) string {
 // ---- the Home tab ----
 
 func (s *Service) refreshHomes(ctx context.Context, c *config) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+linkColumns+` FROM inbox_slack_links WHERE state = ? AND home_seen_at > ?`, linkActive, s.now().Add(-homeFor).UnixMilli())
+	rows, err := s.db.QueryContext(ctx, `SELECT `+linkColumns+` FROM inbox_slack_links WHERE state = ? AND home_seen_at > ?
+		AND EXISTS (SELECT 1 FROM users u WHERE u.id = inbox_slack_links.user_id AND u.status = ?)`, linkActive, s.now().Add(-homeFor).UnixMilli(), identity.StatusActive)
 	if err != nil {
 		return err
 	}
@@ -542,14 +566,25 @@ func (s *Service) refreshHomes(ctx context.Context, c *config) error {
 		if err != nil {
 			return err
 		}
-		if sig == l.HomeShown {
+		if sig == l.HomeShown || s.homeWaits(l.UserID) {
 			continue
 		}
-		if err := s.showHome(ctx, c, l, sig); err != nil && s.hold(err) {
-			return err
+		if err := s.showHome(ctx, c, l, sig); err != nil {
+			if s.hold(err) || ctx.Err() != nil {
+				return err
+			}
+			s.log.Warn("the Home tab was not updated", "err", err)
 		}
 	}
 	return nil
+}
+
+// homeWaits reports whether the last try to update a Home tab failed just
+// now.
+func (s *Service) homeWaits(userID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.now().Before(s.homeAt[userID])
 }
 
 // showHome publishes the person's open items on the app's Home tab.
@@ -563,12 +598,13 @@ func (s *Service) showHome(ctx context.Context, c *config, l *link, sig string) 
 		items[i] = s.item(ctx, &rs[i])
 	}
 	err = c.publishHome(ctx, l.SlackUserID, homeBlocks(items, s.page("")))
-	if err != nil && !s.hold(err) {
-		// Do not try the same list again every few seconds.
-		s.log.Warn("the Home tab was not updated", "err", err)
-	} else if err != nil {
+	if err != nil && !goneTrouble[errorCode(err)] && !tooMuch(err) {
+		s.mu.Lock()
+		s.homeAt[l.UserID] = s.now().Add(homeRetry)
+		s.mu.Unlock()
 		return err
 	}
+	// Shown, or Slack never takes this list: the next one can work.
 	_, dberr := s.db.ExecContext(ctx, `UPDATE inbox_slack_links SET home_shown = ? WHERE user_id = ?`, sig, l.UserID)
 	return errors.Join(err, dberr)
 }
@@ -603,7 +639,7 @@ func picturesOf(r *inbox.Request) []picture {
 // picturesLeft lists the pictures of an item that are not handled yet for
 // this card.
 func picturesLeft(r *inbox.Request, m msg) []picture {
-	return slices.DeleteFunc(picturesOf(r), func(p picture) bool { return slices.Contains(m.PicturesDone, p.blob) })
+	return slices.DeleteFunc(picturesOf(r), func(p picture) bool { return m.PictureTries[p.blob] == pictureDone })
 }
 
 var errPictureTooLarge = errors.New("the picture is too large")
@@ -628,33 +664,30 @@ func (s *Service) sendPictures(ctx context.Context, c *config) error {
 		if err == nil {
 			left = picturesLeft(r, m)
 		}
-		again := false
+		due, next := 0, int64(0)
 		for _, p := range left {
-			err := s.sendPicture(ctx, c, m, p)
-			if err != nil {
+			n := pictureDone
+			if err := s.sendPicture(ctx, c, m, p); err != nil {
 				if s.hold(err) || ctx.Err() != nil {
 					return err
 				}
-				if m.Pictures < pictureTries && !errors.Is(err, errPictureTooLarge) {
-					again = true
-					continue
+				if n = m.PictureTries[p.blob] + 1; n >= pictureTries || errors.Is(err, errPictureTooLarge) {
+					n = pictureDone
+					s.log.Warn("a picture was not sent", "request", m.RequestID, "err", err)
+				} else {
+					due, next = 1, max(next, s.now().Add(retryIn(n)).UnixMilli())
 				}
-				s.log.Warn("a picture was not sent", "request", m.RequestID, "err", err)
 			}
-			m.PicturesDone = append(m.PicturesDone, p.blob)
-			done, err := json.Marshal(m.PicturesDone)
+			m.PictureTries[p.blob] = n
+			tries, err := json.Marshal(m.PictureTries)
 			if err != nil {
 				return err
 			}
-			if err := s.setMsg(ctx, m.ID, `pictures_done = ?`, string(done)); err != nil {
+			if err := s.setMsg(ctx, m.ID, `picture_tries = ?`, string(tries)); err != nil {
 				return err
 			}
 		}
-		n, next := 0, int64(0)
-		if again {
-			n, next = m.Pictures+1, s.now().Add(syncEvery<<m.Pictures).UnixMilli()
-		}
-		if err := s.setMsg(ctx, m.ID, `pictures = ?, pictures_at = ?`, n, next); err != nil {
+		if err := s.setMsg(ctx, m.ID, `pictures = ?, pictures_at = ?`, due, next); err != nil {
 			return err
 		}
 	}

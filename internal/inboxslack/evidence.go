@@ -69,7 +69,7 @@ func attachment(a inbox.Attachment, left *budget) []block {
 	}
 	switch a.Type {
 	case "markdown":
-		out = append(out, left.markdown(messageText(a.Body))...)
+		out = append(out, left.message(a.Body)...)
 	case "code", "log":
 		fenced(a.Body)
 	case "diff":

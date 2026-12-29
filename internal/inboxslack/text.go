@@ -228,6 +228,84 @@ func textInput(multiline bool, maxLen int, initial string) map[string]any {
 // blocks of one payload.
 type budget struct{ left int }
 
+// maxParts is how many blocks one text of the agent may take.
+const maxParts = 20
+
+// message shows a text that an agent wrote in Markdown. A code block is
+// shown as it is (a diff that changes a link must show both addresses); the
+// rest goes through messageText. A text with very many code blocks is shown
+// as it is from the start to the end.
+func (b *budget) message(s string) []block {
+	var out []block
+	for _, p := range codeParts(s) {
+		if !p.code {
+			out = append(out, b.markdown(messageText(p.text))...)
+			continue
+		}
+		for _, c := range chunks(visible(p.text), preChunk) {
+			out = append(out, rich(pre(c)))
+		}
+	}
+	if len(out) <= maxParts {
+		return out
+	}
+	out = nil
+	for _, c := range chunks(visible(strings.TrimSpace(s)), preChunk) {
+		out = append(out, rich(runs(run{text: c})))
+	}
+	return out
+}
+
+// part is a piece of Markdown: the inside of a fenced code block, or the
+// text between two of them.
+type part struct {
+	text string
+	code bool
+}
+
+// codeParts splits Markdown at its fenced code blocks. A fence that it does
+// not know (inside a list or a quote) stays text.
+func codeParts(s string) []part {
+	var out []part
+	var lines []string
+	open := "" // the fence that started the code block
+	end := func(code bool) {
+		if t := strings.Join(lines, "\n"); strings.TrimSpace(t) != "" {
+			out = append(out, part{t, code})
+		}
+		lines = nil
+	}
+	for _, line := range strings.Split(s, "\n") {
+		fence, rest := fenceOf(line)
+		switch {
+		case open == "" && fence != "" && (fence[0] == '~' || !strings.Contains(rest, "`")):
+			end(false)
+			open = fence
+		case open != "" && strings.HasPrefix(fence, open) && strings.TrimSpace(rest) == "":
+			end(true)
+			open = ""
+		default:
+			lines = append(lines, line)
+		}
+	}
+	end(open != "")
+	return out
+}
+
+// fenceOf is the code fence at the start of a line, and what follows it.
+func fenceOf(line string) (fence, rest string) {
+	t := strings.TrimLeft(line, " ")
+	if len(line)-len(t) > 3 {
+		return "", ""
+	}
+	for _, c := range []string{"`", "~"} {
+		if rest = strings.TrimLeft(t, c); len(t)-len(rest) >= 3 {
+			return t[:len(t)-len(rest)], rest
+		}
+	}
+	return "", ""
+}
+
 // markdown shows agent-written Markdown. What goes over the limit follows as
 // plain text, so nothing of it is missing.
 func (b *budget) markdown(s string) []block {
