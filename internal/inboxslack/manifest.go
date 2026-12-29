@@ -3,6 +3,7 @@ package inboxslack
 import (
 	"encoding/json"
 	"net/url"
+	"strings"
 )
 
 // Manifest is the Slack app this package needs, for Slack's "create an app
@@ -32,5 +33,7 @@ func Manifest() map[string]any {
 // ManifestURL opens Slack's page to create the app, filled in.
 func ManifestURL() string {
 	b, _ := json.Marshal(Manifest())
-	return "https://api.slack.com/apps?" + url.Values{"new_app": {"1"}, "manifest_json": {string(b)}}.Encode()
+	q := url.Values{"new_app": {"1"}, "manifest_json": {string(b)}}.Encode()
+	// "%20" is a space for every reader of a link; "+" only for some.
+	return "https://api.slack.com/apps?" + strings.ReplaceAll(q, "+", "%20")
 }
