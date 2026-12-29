@@ -231,14 +231,56 @@ type message struct {
 	Blocks []block
 }
 
-func (c *client) postMessage(ctx context.Context, channel string, m message) (ts string, err error) {
+// postMessage sends a message. id, when set, is its hidden mark, by which
+// findMessage finds it. Every app of the workspace can read a mark, so it
+// says nothing else.
+func (c *client) postMessage(ctx context.Context, channel, id string, m message) (ts string, err error) {
+	body := map[string]any{"channel": channel, "text": esc(m.Text), "blocks": m.Blocks, "unfurl_links": false, "unfurl_media": false}
+	if id != "" {
+		body["metadata"] = map[string]any{"event_type": markType, "event_payload": map[string]string{"id": id}}
+	}
 	var out struct {
 		TS string `json:"ts"`
 	}
-	err = c.post(ctx, "chat.postMessage", map[string]any{
-		"channel": channel, "text": esc(m.Text), "blocks": m.Blocks, "unfurl_links": false, "unfurl_media": false,
-	}, &out)
+	err = c.post(ctx, "chat.postMessage", body, &out)
 	return out.TS, err
+}
+
+const markType = "toolyard_inbox_message"
+
+// findMessage looks for the message with this mark that Slack got after
+// since, and returns "" when it is not in the conversation.
+func (c *client) findMessage(ctx context.Context, channel, id string, since time.Time) (ts string, err error) {
+	q := url.Values{"channel": {channel}, "oldest": {strconv.FormatInt(since.Unix(), 10)}, "include_all_metadata": {"true"}, "limit": {"50"}}
+	for range 100 {
+		var out struct {
+			Messages []struct {
+				TS       string `json:"ts"`
+				Metadata struct {
+					Type    string `json:"event_type"`
+					Payload struct {
+						ID any `json:"id"`
+					} `json:"event_payload"`
+				} `json:"metadata"`
+			} `json:"messages"`
+			Next struct {
+				Cursor string `json:"next_cursor"`
+			} `json:"response_metadata"`
+		}
+		if _, err := c.form(ctx, "conversations.history", c.bot, q, &out); err != nil {
+			return "", err
+		}
+		for _, m := range out.Messages {
+			if m.Metadata.Type == markType && m.Metadata.Payload.ID == id {
+				return m.TS, nil
+			}
+		}
+		if out.Next.Cursor == "" {
+			return "", nil
+		}
+		q.Set("cursor", out.Next.Cursor)
+	}
+	return "", errors.New("slack conversations.history: too many messages")
 }
 
 func (c *client) updateMessage(ctx context.Context, channel, ts string, m message) error {

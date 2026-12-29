@@ -523,7 +523,11 @@ func questionFields(i int, q *inbox.QuestionSpec, withCalls bool, loc *time.Loca
 		e := map[string]any{"type": "datetimepicker", "action_id": actValue}
 		if d, ok := q.Default.(string); ok {
 			if t, err := time.Parse(time.RFC3339, d); err == nil {
-				e["initial_date_time"] = t.Unix()
+				if n := t.Unix(); n >= 1e9 && n < 1e10 { // Slack takes ten digits
+					e["initial_date_time"] = n
+				} else {
+					add("Default: " + t.In(loc).Format("2 Jan 2006 15:04 MST") + ".")
+				}
 			}
 		}
 		field(e)

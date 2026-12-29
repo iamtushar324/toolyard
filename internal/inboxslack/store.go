@@ -113,7 +113,7 @@ func (s *Service) refuseLink(ctx context.Context, teamID, slackUserID, nonce str
 type msg struct {
 	ID, UserID, Kind, RequestID, Reason, ChannelID, TS string
 	RequestIDs                                         []string
-	SyncedAt                                           int64
+	SyncedAt, TriedAt                                  int64
 	Attempts                                           int
 	CreatedAt                                          int64
 	Pictures                                           int // 1: some are due
@@ -122,14 +122,18 @@ type msg struct {
 	PictureTries map[string]int
 }
 
-const msgColumns = `m.id, m.user_id, m.kind, m.request_id, m.request_ids, m.reason, m.channel_id, m.ts, m.synced_at, m.attempts, m.created_at, m.pictures, m.picture_tries`
+const msgColumns = `m.id, m.user_id, m.kind, m.request_id, m.request_ids, m.reason, m.channel_id, m.ts, m.synced_at, m.tried_at, m.attempts, m.created_at, m.pictures, m.picture_tries`
 
-// messages reads the message rows that where selects, of people who may sign
-// in: the messages of the others wait until they may again. The rows are read
-// in full before the caller works on them: SQLite has one connection.
+// messages reads the message rows that where selects, of people who are
+// connected and may sign in: the messages of the others wait until they are
+// back. A message in the conversation with another Slack account, or with
+// another app, waits too. The rows are read in full before the caller works
+// on them: SQLite has one connection.
 func (s *Service) messages(ctx context.Context, where string, args ...any) ([]msg, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+msgColumns+` FROM inbox_slack_messages m
-		JOIN users u ON u.id = m.user_id AND u.status = ? `+where, append([]any{identity.StatusActive}, args...)...)
+		JOIN users u ON u.id = m.user_id AND u.status = ?
+		JOIN inbox_slack_links l ON l.user_id = m.user_id AND l.state = ? AND (m.state = ? OR m.channel_id = l.channel_id) `+where,
+		append([]any{identity.StatusActive, linkActive, msgPending}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +142,7 @@ func (s *Service) messages(ctx context.Context, where string, args ...any) ([]ms
 	for rows.Next() {
 		var m msg
 		var ids, tries string
-		if err := rows.Scan(&m.ID, &m.UserID, &m.Kind, &m.RequestID, &ids, &m.Reason, &m.ChannelID, &m.TS, &m.SyncedAt, &m.Attempts, &m.CreatedAt, &m.Pictures, &tries); err != nil {
+		if err := rows.Scan(&m.ID, &m.UserID, &m.Kind, &m.RequestID, &ids, &m.Reason, &m.ChannelID, &m.TS, &m.SyncedAt, &m.TriedAt, &m.Attempts, &m.CreatedAt, &m.Pictures, &tries); err != nil {
 			return nil, err
 		}
 		if ids != "" {
@@ -175,25 +179,26 @@ func (s *Service) queue(ctx context.Context, userID, kind, requestID, requestIDs
 	return err
 }
 
-// hasCard reports whether the person has a card of this item that is sent,
-// or that waits to be sent.
-func (s *Service) hasCard(ctx context.Context, userID, requestID string) (bool, error) {
+// hasCard reports whether the person has a card of this item that is in the
+// conversation l, or that waits to be sent.
+func (s *Service) hasCard(ctx context.Context, l *link, requestID string) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_slack_messages WHERE user_id = ? AND request_id = ? AND state IN (?, ?)`,
-		userID, requestID, msgPending, msgSent).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_slack_messages WHERE user_id = ? AND request_id = ? AND (state = ? OR state = ? AND channel_id = ?)`,
+		l.UserID, requestID, msgPending, msgSent, l.ChannelID).Scan(&n)
 	return n > 0, err
 }
 
-// hasNewerCard reports whether a later card of the same item is sent, or
-// (with waiting) waits to be sent.
-func (s *Service) hasNewerCard(ctx context.Context, m msg, waiting bool) (bool, error) {
+// hasNewerCard reports whether a later card of the same item is in the
+// conversation channel, or (with waiting) waits to be sent.
+func (s *Service) hasNewerCard(ctx context.Context, m msg, channel string, waiting bool) (bool, error) {
 	also := msgSent
 	if waiting {
 		also = msgPending
 	}
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_slack_messages WHERE user_id = ? AND request_id = ? AND kind = ? AND state IN (?, ?) AND id > ?`,
-		m.UserID, m.RequestID, kindCard, msgSent, also, m.ID).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_slack_messages WHERE user_id = ? AND request_id = ? AND kind = ? AND id > ?
+		AND state IN (?, ?) AND (state = ? OR channel_id = ?)`,
+		m.UserID, m.RequestID, kindCard, m.ID, msgSent, also, msgPending, channel).Scan(&n)
 	return n > 0, err
 }
 

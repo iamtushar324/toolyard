@@ -7,6 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +28,8 @@ type fakeSlack struct {
 	next     int
 	calls    []slackCall
 	messages map[string]message // "<channel>/<ts>": what it shows now
+	marks    map[string]any     // the metadata of each message
+	now      func() time.Time   // the time of the messages
 	order    []string           // the keys of messages, oldest first
 	windows  []map[string]any   // views.open and views.update, oldest first
 	homes    map[string][]any
@@ -46,7 +51,7 @@ type slackCall struct {
 }
 
 func newFakeSlack(t *testing.T) *fakeSlack {
-	f := &fakeSlack{t: t, messages: map[string]message{}, homes: map[string][]any{}, users: map[string]map[string]any{},
+	f := &fakeSlack{t: t, messages: map[string]message{}, marks: map[string]any{}, now: time.Now, homes: map[string][]any{}, users: map[string]map[string]any{},
 		scopes: strings.Join(Scopes, ","), appID: "A1", botUser: "UBOT", fail: map[string][]string{},
 		conns: make(chan *websocket.Conn, 4), answers: make(chan map[string]any, 32)}
 	f.srv = httptest.NewServer(f)
@@ -59,7 +64,8 @@ func (f *fakeSlack) addUser(email, id, name string) {
 }
 
 // failNext makes the next calls of method fail with these errors; an empty
-// one lets its call pass.
+// one lets its call pass. After "done:" the call does its work first, and
+// "done:hangup" ends the connection without an answer.
 func (f *fakeSlack) failNext(method string, codes ...string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -106,7 +112,14 @@ func (f *fakeSlack) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	out := map[string]any{"ok": true}
+	lost := ""
 	reply := func(code string) {
+		if code == "" {
+			code = lost
+		}
+		if code == "hangup" {
+			panic(http.ErrAbortHandler)
+		}
 		if code != "" {
 			out = map[string]any{"ok": false, "error": code}
 		}
@@ -123,14 +136,17 @@ func (f *fakeSlack) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.calls = append(f.calls, slackCall{method, body})
 	if q := f.fail[method]; len(q) > 0 {
 		f.fail[method] = q[1:]
-		switch q[0] {
-		case "":
-		case "ratelimited":
+		code, done := strings.CutPrefix(q[0], "done:")
+		switch {
+		case done:
+			lost = code
+		case code == "":
+		case code == "ratelimited":
 			w.Header().Set("Retry-After", "30")
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		default:
-			reply(q[0])
+			reply(code)
 			return
 		}
 	}
@@ -165,15 +181,38 @@ func (f *fakeSlack) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		key := str("channel") + "/" + str("ts")
 		if method == "chat.postMessage" {
+			mark, tagged := body["metadata"].(map[string]any)
+			if _, ok := mark["event_payload"].(map[string]any); tagged && (!ok || !eventType.MatchString(fmt.Sprint(mark["event_type"]))) {
+				f.t.Errorf("metadata %v", mark)
+			}
 			f.next++
-			out["ts"] = fmt.Sprintf("1700000000.%06d", f.next)
+			out["ts"] = fmt.Sprintf("%d.%06d", f.now().Unix(), f.next)
 			key = str("channel") + "/" + out["ts"].(string)
 			f.order = append(f.order, key)
+			f.marks[key] = body["metadata"]
 		} else if _, ok := f.messages[key]; !ok {
 			reply("message_not_found")
 			return
 		}
 		f.messages[key] = message{Text: str("text"), Blocks: toBlocks(blocks)}
+	case "conversations.history": // newest first, two on a page
+		all := []map[string]any{}
+		for _, key := range slices.Backward(f.order) {
+			ts, here := strings.CutPrefix(key, str("channel")+"/")
+			if here && ts > str("oldest") {
+				m := map[string]any{"type": "message", "ts": ts, "text": f.messages[key].Text}
+				if str("include_all_metadata") == "true" && f.marks[key] != nil {
+					m["metadata"] = f.marks[key]
+				}
+				all = append(all, m)
+			}
+		}
+		from, _ := strconv.Atoi(str("cursor"))
+		to := min(from+2, len(all))
+		out["messages"] = all[from:to]
+		if out["has_more"] = to < len(all); to < len(all) {
+			out["response_metadata"] = map[string]any{"next_cursor": strconv.Itoa(to)}
+		}
 	case "views.open", "views.update":
 		v, _ := body["view"].(map[string]any)
 		if err := checkView(v); err != nil {
@@ -201,6 +240,8 @@ func (f *fakeSlack) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	reply("")
 }
+
+var eventType = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 func toBlocks(in []any) []block {
 	out := make([]block, 0, len(in))
@@ -550,7 +591,19 @@ func checkElement(v any, surface string) error {
 			}
 		}
 		return nil
-	case "datepicker", "datetimepicker":
+	case "datepicker":
+		if d, set := e["initial_date"]; set {
+			if _, err := time.Parse(time.DateOnly, fmt.Sprint(d)); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "datetimepicker":
+		if at, set := e["initial_date_time"]; set {
+			if n, _ := at.(float64); n < 1e9 || n >= 1e10 {
+				return fmt.Errorf("initial_date_time %v does not have ten digits", at)
+			}
+		}
 		return nil
 	}
 	return fmt.Errorf("unknown element type %q", kind)

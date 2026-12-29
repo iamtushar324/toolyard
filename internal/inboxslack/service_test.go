@@ -83,6 +83,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		rules: inbox.AttentionConfig{Location: time.UTC, DigestTimes: []string{}}}
 	e.gate = &gate{passkeys: e.passkeys}
 	now := func() time.Time { e.mu.Lock(); defer e.mu.Unlock(); return e.at }
+	e.slack.now = now
 	var err error
 	if e.settings, err = settings.New(e.ctx, e.db); err != nil {
 		t.Fatal(err)

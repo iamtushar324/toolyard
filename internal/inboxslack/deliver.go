@@ -30,6 +30,7 @@ const (
 	// record of its notifications for 7 days).
 	missedAfter = time.Minute
 	missedFor   = 7 * day
+	clockSkew   = 5 * time.Minute // between this clock and Slack's
 )
 
 // retryIn is how long to wait after the nth failed try.
@@ -71,7 +72,8 @@ func (s *Service) enqueue(ctx context.Context, reason string, ids []string) {
 		if err != nil || uid == "" {
 			return err
 		}
-		if l, err := s.linkOf(ctx, uid); err != nil || l == nil || l.State != linkActive {
+		l, err := s.linkOf(ctx, uid)
+		if err != nil || l == nil || l.State != linkActive {
 			return err
 		}
 		if r.Kind == inbox.KindUpdate {
@@ -82,7 +84,7 @@ func (s *Service) enqueue(ctx context.Context, reason string, ids []string) {
 			return nil
 		}
 		if reason != "reminder" && reason != "snooze_end" {
-			if has, err := s.hasCard(ctx, uid, id); err != nil || has {
+			if has, err := s.hasCard(ctx, l, id); err != nil || has {
 				return err
 			}
 		}
@@ -355,7 +357,18 @@ func (s *Service) sendOne(ctx context.Context, c *config, m msg) error {
 		return err
 	}
 	if l == nil || l.State != linkActive {
-		return s.setMsg(ctx, m.ID, `state = ?`, msgDone)
+		return errWaits
+	}
+	if m.TriedAt > 0 && m.ChannelID == l.ChannelID {
+		// Slack can have the message although its answer to the last try got
+		// lost. Then this is the message: a second one would never close.
+		ts, err := c.findMessage(ctx, m.ChannelID, m.ID, time.UnixMilli(m.TriedAt).Add(-clockSkew))
+		if err != nil {
+			return err
+		}
+		if ts != "" { // refreshCards and refreshDigests bring it up to date
+			return s.setMsg(ctx, m.ID, `state = ?, ts = ?, synced_at = 0, attempts = 0, next_at = 0, error = ''`, msgSent, ts)
+		}
 	}
 	var versions []message
 	var at int64
@@ -388,7 +401,7 @@ func (s *Service) sendOne(ctx context.Context, c *config, m msg) error {
 				return err
 			}
 		}
-		newer, err := s.hasNewerCard(ctx, m, true)
+		newer, err := s.hasNewerCard(ctx, m, l.ChannelID, true)
 		if err != nil {
 			return err
 		}
@@ -403,13 +416,16 @@ func (s *Service) sendOne(ctx context.Context, c *config, m msg) error {
 		at = r.UpdatedAt
 		versions = forms(s.item(ctx, r), func(it item) message { return card(it, m.Reason) })
 	}
+	if m.TriedAt == 0 || m.ChannelID != l.ChannelID {
+		if err := s.setMsg(ctx, m.ID, `channel_id = ?, tried_at = ?`, l.ChannelID, s.now().UnixMilli()); err != nil {
+			return err
+		}
+	}
 	var ts string
-	if err := put(versions, func(v message) error { ts, err = c.postMessage(ctx, l.ChannelID, v); return err }); err != nil {
+	if err := put(versions, func(v message) error { ts, err = c.postMessage(ctx, l.ChannelID, m.ID, v); return err }); err != nil {
 		return err
 	}
-	// A stop between the call above and this write sends the message once
-	// more: twice is better than never.
-	return s.setMsg(ctx, m.ID, `state = ?, channel_id = ?, ts = ?, synced_at = ?, request_ids = ?, pictures = ?, attempts = 0, next_at = 0, error = ''`, msgSent, l.ChannelID, ts, at, listed, pictures)
+	return s.setMsg(ctx, m.ID, `state = ?, ts = ?, synced_at = ?, request_ids = ?, pictures = ?, attempts = 0, next_at = 0, error = ''`, msgSent, ts, at, listed, pictures)
 }
 
 // snoozedSince reports whether the person snoozed an item after m was queued:
@@ -427,7 +443,8 @@ func (s *Service) owns(ctx context.Context, userID string, r *inbox.Request) (bo
 func (s *Service) refreshCards(ctx context.Context, c *config) error {
 	ms, err := s.messages(ctx, `LEFT JOIN inbox_requests r ON r.id = m.request_id
 		WHERE m.kind = ? AND m.state = ? AND m.next_at <= ? AND (r.id IS NULL OR r.updated_at <> m.synced_at OR r.status <> ? OR NOT `+ownedBy("m.user_id")+`
-			OR EXISTS (SELECT 1 FROM inbox_slack_messages n WHERE n.user_id = m.user_id AND n.request_id = m.request_id AND n.kind = m.kind AND n.state = m.state AND n.id > m.id))
+			OR EXISTS (SELECT 1 FROM inbox_slack_messages n WHERE n.user_id = m.user_id AND n.request_id = m.request_id AND n.kind = m.kind AND n.state = m.state
+				AND n.channel_id = m.channel_id AND n.id > m.id))
 		ORDER BY m.created_at, m.id LIMIT 200`,
 		kindCard, msgSent, s.now().UnixMilli(), inbox.StatusPending)
 	if err != nil {
@@ -444,7 +461,7 @@ func (s *Service) refreshCards(ctx context.Context, c *config) error {
 			if mine, oerr = s.owns(ctx, m.UserID, r); oerr != nil {
 				return oerr
 			}
-			if moved, oerr = s.hasNewerCard(ctx, m, false); oerr != nil {
+			if moved, oerr = s.hasNewerCard(ctx, m, m.ChannelID, false); oerr != nil {
 				return oerr
 			}
 		}

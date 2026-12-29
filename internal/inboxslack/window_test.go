@@ -49,6 +49,19 @@ func everyAnswer(at time.Time) map[string]any {
 	}
 }
 
+// Slack's picker takes only times of ten digits, the years 2001 to 2286.
+func TestAnOldDefaultTimeStillOpensTheWindow(t *testing.T) {
+	e := ready(t)
+	for at, filled := range map[string]bool{"1999-12-31T10:00:00Z": false, "2030-01-02T10:00:00Z": true} {
+		r := e.send(e.adaAgent, question(inbox.UrgencyNow, inbox.QuestionSpec{ID: "at", Type: inbox.QuestionDateTime, Prompt: "Since when?", Default: at}))
+		e.press("U1", actReview, r.ID)
+		w := e.slack.window(t)
+		if got := elements(w)[actValue]["initial_date_time"] != nil; got != filled || strings.Contains(words(w), "Default: 31 Dec 1999 10:00 UTC.") == filled {
+			t.Fatalf("%s: filled in %v: %s", at, got, words(w))
+		}
+	}
+}
+
 func TestEveryQuestionTypeIsAnsweredInSlack(t *testing.T) {
 	e := ready(t)
 	kolkata := time.FixedZone("IST", 5*3600+1800)

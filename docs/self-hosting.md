@@ -941,8 +941,10 @@ needs no address that reaches your gateway.
 5. Paste both tokens in the dashboard and save. toolyard checks them with
    Slack, seals them with `secrets.key` and turns the channel on.
 
-The app asks for `chat:write`, `files:write`, `im:write`, `users:read` and
-`users:read.email`. It reads no channel and no message.
+The app asks for `chat:write`, `files:write`, `im:history`, `im:write`,
+`users:read` and `users:read.email`. It reads no channel. In its own direct
+messages it looks for one thing: a message that it sent and whose answer from
+Slack got lost.
 
 **What leaves your gateway.** Once the channel is on, the text of an item,
 the exact values of its calls and its pictures go to that Slack workspace,
@@ -950,7 +952,8 @@ for the people who connected. Slack's own retention applies to them. Turn
 the channel on only for a workspace you would trust with your Inbox.
 
 **Off** stops every message and every decision from Slack, and keeps the
-tokens and the connected accounts. **Remove** forgets both. An operator
+tokens and the connected accounts. **Remove** forgets both, and the messages
+stay in Slack, where their buttons do nothing. An operator
 token can do neither: both need an admin signed in to the dashboard. Tokens
 of another Slack app disconnect everybody: each person connects once more,
 because a direct message belongs to the app that opened it.
@@ -962,6 +965,10 @@ same email address and asks it to confirm: the person presses **Connect** in
 Slack within 24 hours. One Slack account decides for one person. The person
 gets up to ten of their open items, then each new one as it is due.
 
+After **Disconnect** the messages stay in Slack, but they do not change any
+more and their buttons do nothing. When the same Slack account connects
+again, they follow their items again.
+
 ### What comes, and when
 
 The rules of *When your phone buzzes* above decide the time: urgency, the
@@ -972,7 +979,8 @@ end of a snooze.
   Pictures follow in its thread. A picture Slack does not take is tried for
   an hour, and is always on the dashboard.
 - Updates: together, up to 20 in one message, at the digest times.
-- The app's **Home** tab lists every open item.
+- The app's **Home** tab lists the open items, up to 45. The dashboard has
+  the others.
 - An item that came due while the channel was off, or while Slack did not
   answer, follows when it works again, if it is still open and not older than
   seven days.
@@ -1028,7 +1036,8 @@ Slack refused in the last day.
 
 `inbox_slack_messages` records which message shows which item (rows older
 than 30 days go once their item is closed), and `inbox_slack_links` who
-connected. A gateway that stops between a send and its record can send one message twice.
+connected. When Slack's answer to a new message gets lost, toolyard looks for
+the message in the conversation before it sends it again.
 
 ## Web Push (PWA notifications)
 

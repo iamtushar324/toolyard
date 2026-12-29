@@ -52,8 +52,9 @@ const (
 	connectTTL = 24 * time.Hour
 )
 
-// Scopes are the bot scopes the app needs (see Manifest).
-var Scopes = []string{"chat:write", "files:write", "im:write", "users:read", "users:read.email"}
+// Scopes are the bot scopes the app needs (see Manifest). im:history is for
+// findMessage: the app reads its own direct messages only.
+var Scopes = []string{"chat:write", "files:write", "im:history", "im:write", "users:read", "users:read.email"}
 
 // Options build a Service.
 type Options struct {
@@ -286,7 +287,8 @@ func (s *Service) SetEnabled(ctx context.Context, on bool) error {
 	return nil
 }
 
-// Remove forgets the tokens and every connected account.
+// Remove forgets the tokens and every connected account. The records of the
+// messages stay, for when the same app comes back (messages).
 func (s *Service) Remove(ctx context.Context) error {
 	return s.Settings.SetAll(ctx, map[string]any{
 		settings.SlackEnabled: false, settings.SlackBotToken: "", settings.SlackAppToken: "", settings.SlackTeamID: "",
@@ -414,7 +416,7 @@ func (s *Service) Connect(ctx context.Context, u *identity.User) error {
 	if err := s.saveLink(ctx, l); err != nil {
 		return err
 	}
-	ts, err := c.postMessage(ctx, dm, connectMessage(u, nonce))
+	ts, err := c.postMessage(ctx, dm, "", connectMessage(u, nonce))
 	if err != nil {
 		_ = s.refuseLink(ctx, l.TeamID, l.SlackUserID, nonce)
 		return err
@@ -437,7 +439,8 @@ func connectMessage(u *identity.User, nonce string) message {
 }
 
 // Disconnect forgets the person's Slack account. The messages in Slack stay
-// there; their buttons decide nothing any more.
+// there, and their buttons decide nothing. When the same account is connected
+// again, they follow their items again (messages).
 func (s *Service) Disconnect(ctx context.Context, u *identity.User) error {
 	l, err := s.linkOf(ctx, u.ID)
 	if err != nil || l == nil {
@@ -449,7 +452,7 @@ func (s *Service) Disconnect(ctx context.Context, u *identity.User) error {
 	if l.State == linkActive {
 		s.linkChanged(ctx, u, "disconnect", l)
 		if c, err := s.config(); err == nil {
-			_, _ = c.postMessage(ctx, l.ChannelID, message{Text: "Disconnected from toolyard", Blocks: []block{
+			_, _ = c.postMessage(ctx, l.ChannelID, "", message{Text: "Disconnected from toolyard", Blocks: []block{
 				section("This Slack account is no longer connected to toolyard. The buttons in the messages above do nothing now."),
 			}})
 		}
@@ -495,7 +498,7 @@ func (s *Service) Test(ctx context.Context, u *identity.User) error {
 	if l == nil || l.State != linkActive {
 		return errors.New("connect your Slack account first")
 	}
-	_, err = c.postMessage(ctx, l.ChannelID, message{Text: "toolyard is connected", Blocks: []block{
+	_, err = c.postMessage(ctx, l.ChannelID, "", message{Text: "toolyard is connected", Blocks: []block{
 		section("✅ *toolyard is connected.* Your Inbox items come here."),
 	}})
 	return err

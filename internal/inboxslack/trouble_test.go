@@ -314,6 +314,179 @@ func TestOneCardAfterTroubleAndAReminder(t *testing.T) {
 	last(3, "Back, as you asked")
 }
 
+// answer answers a question on the dashboard.
+func (e *testEnv) answer(r *inbox.Request) {
+	e.t.Helper()
+	if _, err := e.inbox.Decide(e.ctx, r.ID, inbox.Decision{Action: "answer", RequestRevision: r.Revision, SubmissionID: "page-" + r.ID,
+		Answers: map[string]inbox.Answer{"go": {Value: true}}, Decider: actor.Decider{UserID: e.ada.ID, Name: "ada", Via: actor.ViaDashboard}}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// active are the messages of a conversation that still have a button which
+// decides something.
+func (e *testEnv) active(channel string) (out []message) {
+	for _, m := range e.slack.shown(channel) {
+		buttons := elements(m)
+		delete(buttons, actOpen) // a link
+		if len(buttons) > 0 {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// Slack can store a message and lose its answer, and the gateway can stop
+// before it writes the answer down. The message is found again: it does not
+// come twice, and it closes.
+func TestALostAnswerMakesNoSecondMessage(t *testing.T) {
+	for _, trouble := range []string{"done:internal_error", "done:hangup", "a stop"} {
+		for _, early := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, decided early: %v", trouble, early), func(t *testing.T) {
+				e := ready(t)
+				lose := func() {
+					if trouble != "a stop" {
+						e.slack.failNext("chat.postMessage", trouble)
+					}
+					e.svc.Sync(e.ctx)
+					if trouble == "a stop" {
+						if _, err := e.db.Exec(`UPDATE inbox_slack_messages SET state = ?, ts = '' WHERE state = ?`, msgPending, msgSent); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				card := e.send(e.adaAgent, question(inbox.UrgencyNow))
+				lose()
+				if n := len(e.active("D-U1")); n != 1 {
+					t.Fatalf("%d cards at the start", n)
+				}
+				if early {
+					e.answer(card)
+				}
+				// Slack has it further up, on another page of the conversation.
+				for range 3 {
+					e.answer(e.sent(question(inbox.UrgencyNow)))
+				}
+				e.advance(maxWait)
+				e.svc.Sync(e.ctx)
+				want := 1
+				if early {
+					want = 0
+				}
+				if ms := e.active("D-U1"); len(ms) != want || len(e.slack.shown("D-U1")) != 5 {
+					t.Fatalf("%d open cards, want %d: %s", len(ms), want, words(e.slack.shown("D-U1")))
+				}
+				if !early {
+					e.answer(card)
+					e.svc.Sync(e.ctx)
+				}
+				if ms := e.active("D-U1"); len(ms) != 0 {
+					t.Fatalf("a card is still open: %s", words(ms))
+				}
+
+				one := e.send(e.adaAgent, update("Update 1")).ID
+				e.svc.Deliver(e.ctx, inbox.Push{Reason: "digest", RequestIDs: []string{one}})
+				lose()
+				e.advance(maxWait)
+				e.svc.Sync(e.ctx)
+				if ms := e.active("D-U1"); len(ms) != 1 || len(e.slack.shown("D-U1")) != 6 {
+					t.Fatalf("%d open digests: %s", len(ms), words(e.slack.shown("D-U1")))
+				}
+				e.press("U1", actReadAll, one)
+				e.svc.Sync(e.ctx)
+				if ms := e.active("D-U1"); len(ms) != 0 {
+					t.Fatalf("the digest is still open: %s", words(ms))
+				}
+			})
+		}
+	}
+}
+
+// sent is a question of ada's agent that Slack shows.
+func (e *testEnv) sent(sub *inbox.Submission) *inbox.Request {
+	e.t.Helper()
+	r := e.send(e.adaAgent, sub)
+	e.svc.Sync(e.ctx)
+	e.advance(time.Second)
+	return r
+}
+
+// The messages from before a disconnect follow their items again when the
+// same Slack account is back.
+func TestOldCardsFollowAgainAfterAReconnect(t *testing.T) {
+	for name, leave := range map[string]func(e *testEnv) error{
+		"the person disconnects": func(e *testEnv) error { return e.svc.Disconnect(e.ctx, e.ada) },
+		"an admin removes the app": func(e *testEnv) error {
+			if err := e.svc.Remove(e.ctx); err != nil {
+				return err
+			}
+			e.configure()
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := ready(t)
+			one, two := e.sent(question(inbox.UrgencyNow)), e.sent(question(inbox.UrgencyNow))
+			e.slack.failNext("chat.postMessage", "done:hangup")
+			lost := e.sent(question(inbox.UrgencyNow))
+			if n := len(e.active("D-U1")); n != 3 {
+				t.Fatalf("%d cards at the start", n)
+			}
+			if err := leave(e); err != nil {
+				t.Fatal(err)
+			}
+			e.answer(one)
+			e.advance(maxWait)
+			calls := e.slack.count("chat.update")
+			e.svc.Sync(e.ctx)
+			if n := e.slack.count("chat.update") - calls; n != 0 {
+				t.Fatalf("%d updates while nobody is connected", n)
+			}
+			e.connect(e.ada, "U1")
+			e.svc.Sync(e.ctx)
+			ms := e.active("D-U1")
+			if len(ms) != 2 || elements(ms[0])[actReview]["value"] != two.ID || elements(ms[1])[actReview]["value"] != lost.ID {
+				t.Fatalf("%d open cards after the reconnect, want one for each open item: %s", len(ms), words(ms))
+			}
+			e.answer(two)
+			e.answer(lost)
+			e.svc.Sync(e.ctx)
+			if ms := e.active("D-U1"); len(ms) != 0 {
+				t.Fatalf("still open: %s", words(ms))
+			}
+		})
+	}
+}
+
+// Another Slack account gets the open items. The conversation with the first
+// one does not change any more, and decides nothing.
+func TestAnotherAccountLeavesTheFirstOneAlone(t *testing.T) {
+	e := ready(t)
+	r := e.sent(question(inbox.UrgencyNow))
+	if err := e.svc.Disconnect(e.ctx, e.ada); err != nil {
+		t.Fatal(err)
+	}
+	before := words(e.slack.shown("D-U1"))
+	e.slack.addUser("ada@example.com", "U9", "ada.new")
+	e.connect(e.ada, "U9")
+	e.svc.Sync(e.ctx)
+	if n := len(e.active("D-U9")); n != 1 {
+		t.Fatalf("%d cards for the new account", n)
+	}
+	e.press("U1", actOption+":0", r.ID)
+	if !e.get(r.ID).IsOpen() {
+		t.Fatal("the first account decided")
+	}
+	e.answer(r)
+	e.svc.Sync(e.ctx)
+	if n := len(e.active("D-U9")); n != 0 {
+		t.Fatalf("%d cards are still open", n)
+	}
+	if after := words(e.slack.shown("D-U1")); after != before {
+		t.Fatalf("the first conversation changed:\n%s", after)
+	}
+}
+
 // Slack can be down for hours. The card comes, and it closes.
 func TestALongOutageLosesNothing(t *testing.T) {
 	e := ready(t)

@@ -17,12 +17,17 @@
 -- One Slack account decides for one person: the unique index on active
 -- links.
 --
--- inbox_slack_messages (one row per message with Inbox items in it):
+-- inbox_slack_messages (one row per message with Inbox items in it). The
+-- rows stay when the person disconnects: the messages follow their items
+-- again when the same account is back. Columns:
 --   kind         'card' (one item) or 'digest' (several updates)
 --   request_id   the card's item, '' for a digest
 --   request_ids  the digest's items (JSON list), '' for a card
 --   reason       why it is sent: new, reminder, snooze_end, digest
---   channel_id, ts  where Slack put it, '' before it is sent
+--   channel_id   the conversation it goes to, '' before the first try
+--   tried_at     when Slack was first asked to put it there, 0 before that:
+--                the message can be there although the answer got lost
+--   ts           Slack's id of it in that conversation, '' before it is sent
 --   state        'pending' (to send), 'sent' (follows its item), 'done'
 --                (shows the outcome; not touched again), 'failed'
 --   synced_at    the item's updated_at that the message shows
@@ -57,7 +62,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_slack_links_account ON inbox_slack_l
 
 CREATE TABLE IF NOT EXISTS inbox_slack_messages (
     id          TEXT PRIMARY KEY,
-    user_id     TEXT NOT NULL REFERENCES inbox_slack_links(user_id) ON DELETE CASCADE,
+    user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     kind        TEXT NOT NULL CHECK (kind IN ('card', 'digest')),
     request_id  TEXT NOT NULL DEFAULT '',
     request_ids TEXT NOT NULL DEFAULT '',
@@ -69,6 +74,7 @@ CREATE TABLE IF NOT EXISTS inbox_slack_messages (
     pictures    BIGINT NOT NULL DEFAULT 0,
     pictures_at BIGINT NOT NULL DEFAULT 0,
     picture_tries TEXT NOT NULL DEFAULT '',
+    tried_at    BIGINT NOT NULL DEFAULT 0,
     attempts    BIGINT NOT NULL DEFAULT 0,
     next_at     BIGINT NOT NULL DEFAULT 0,
     error       TEXT NOT NULL DEFAULT '',
