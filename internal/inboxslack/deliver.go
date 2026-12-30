@@ -228,7 +228,7 @@ func (s *Service) clean(ctx context.Context) {
 		s.now().Add(-keepMessages).UnixMilli(), msgDone, msgFailed, linkActive); err != nil && ctx.Err() == nil {
 		s.log.Warn("delete old messages", "err", err)
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM inbox_slack_links WHERE state = ? AND nonce NOT LIKE ? AND created_at < ?`, linkPending, autoNonce+"%", s.now().Add(-connectTTL).UnixMilli()); err != nil && ctx.Err() == nil {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM inbox_slack_links WHERE state = ? AND nonce NOT LIKE ? AND nonce_expires_at < ?`, linkPending, autoNonce+"%", s.now().UnixMilli()); err != nil && ctx.Err() == nil {
 		s.log.Warn("delete old Connect messages", "err", err)
 	}
 }

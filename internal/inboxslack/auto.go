@@ -36,13 +36,17 @@ const (
 	// autoNonce starts the nonce of a link that waits for the message to the
 	// person, not for a press.
 	autoNonce = "auto-"
-	// autoClaim is how long one try has a person for itself (claim).
+	// autoClaim is how long one try has a person for itself (claim), and how
+	// long a question keeps them when Slack's answer to it did not come
+	// (openQuestion).
 	autoClaim = 2 * time.Minute
 )
 
 var (
 	// errAsk says that toolyard may not connect this person by itself.
 	errAsk = errors.New("this person must confirm in Slack")
+	// errChanged ends a try: the person is not as it began.
+	errChanged = errors.New("your toolyard account, or its connection to Slack, changed in this moment. Look at it, and press Connect again if you want it")
 	// errBusy says that another try connects this person now.
 	errBusy  = errors.New("this person is being connected")
 	errQuiet = errors.New("the quiet hours began")
@@ -51,18 +55,14 @@ var (
 // autoWho says in SQL that toolyard may connect the person u by itself. Two
 // people here with one email address are never connected by it: it does not
 // say whose Slack account it is.
-const autoWho = `u.status = '` + identity.StatusActive + `' AND u.is_guest = 0 AND COALESCE(u.email, '') <> ''
-	AND NOT EXISTS (SELECT 1 FROM inbox_slack_optouts n WHERE n.user_id = u.id)
+const autoWho = askWho + ` AND u.is_guest = 0 AND COALESCE(u.email, '') <> ''
 	AND LOWER(u.email) NOT IN (SELECT LOWER(o.email) FROM users o WHERE o.status = '` + identity.StatusActive + `' AND o.email IS NOT NULL GROUP BY LOWER(o.email) HAVING COUNT(*) > 1)`
 
-// autoOn says in SQL that an admin still wants it, with the app of a config.
-// Its arguments are autoArgs. It reads the settings where they are stored: the
-// admin can have used another replica.
-const autoOn = `(SELECT COUNT(*) FROM system_settings WHERE key IN (?, ?) AND value = 'true' OR key = ? AND value = ?) = 3`
+// autoOn is appOn, and an admin still wants toolyard to connect people by
+// itself. Its arguments are autoArgs.
+const autoOn = appOn + ` AND EXISTS (SELECT 1 FROM system_settings WHERE key = ? AND value = 'true')`
 
-func (c *config) autoArgs() []any {
-	return []any{settings.SlackEnabled, settings.SlackAutoConnect, settings.SlackBotToken, c.token()}
-}
+func (c *config) autoArgs() []any { return append(c.appArgs(), settings.SlackAutoConnect) }
 
 func (s *Service) auto() bool { return s.Settings.GetBool(settings.SlackAutoConnect) }
 
@@ -93,8 +93,8 @@ func (s *Service) autoNow() {
 // whose Connect message waits for an answer. only, when set, is the one person
 // to look at.
 func (s *Service) autoPeople(ctx context.Context, only string) ([]string, error) {
-	where := autoWho + ` AND NOT EXISTS (SELECT 1 FROM inbox_slack_links l WHERE l.user_id = u.id AND (l.state = ? OR l.nonce NOT LIKE ? AND l.nonce_expires_at > ?))`
-	args := []any{linkActive, autoNonce + "%", s.now().UnixMilli()}
+	where := autoWho + ` AND NOT EXISTS (SELECT 1 FROM inbox_slack_links WHERE inbox_slack_links.user_id = u.id AND (inbox_slack_links.state = ? OR ` + openQuestion + `))`
+	args := append([]any{linkActive}, s.openArgs()...)
 	if only != "" {
 		where, args = where+` AND u.id = ?`, append(args, only)
 	}
@@ -145,7 +145,7 @@ func (s *Service) connectPeople(ctx context.Context, c *config) error {
 		if ctx.Err() != nil || s.hold(err) {
 			return err
 		}
-		known := errors.Is(err, errNoAccount) || errors.Is(err, errAsk) || errors.Is(err, errAccountTaken) || errors.Is(err, errNotConnected)
+		known := errors.Is(err, errNoAccount) || errors.Is(err, errAsk) || errors.Is(err, errChanged) || errors.Is(err, errAccountTaken) || errors.Is(err, errNotConnected)
 		wait := autoRetry
 		if !known {
 			wait = maxWait
@@ -163,33 +163,6 @@ func (s *Service) connectPeople(ctx context.Context, c *config) error {
 
 func (s *Service) quiet(ctx context.Context) bool { return s.inbox.Info(ctx).QuietNow }
 
-// may reports why toolyard may not connect u by itself any more: errOff when
-// an admin turned that off or changed the app that c was read from, and errAsk
-// when something about the person changed, or their claimed link l (nil before
-// the claim) is gone.
-func (s *Service) may(ctx context.Context, c *config, u *identity.User, l *link) error {
-	if err := s.still(c); err != nil {
-		return err
-	}
-	nonce := ""
-	if l != nil {
-		nonce = l.Nonce
-	}
-	var on, person, claimed bool
-	err := s.db.QueryRowContext(ctx, `SELECT `+autoOn+`, EXISTS (SELECT 1 FROM users u WHERE u.id = ? AND u.email = ? AND `+autoWho+`),
-		EXISTS (SELECT 1 FROM inbox_slack_links WHERE user_id = ? AND nonce = ? AND state = ?)`,
-		append(c.autoArgs(), u.ID, u.Email, u.ID, nonce, linkPending)...).Scan(&on, &person, &claimed)
-	switch {
-	case err != nil:
-		return err
-	case !on:
-		return errOff
-	case !person || l != nil && !claimed:
-		return errAsk
-	}
-	return nil
-}
-
 // autoConnect connects a person to the Slack account with their email
 // address, and tells them there. asked: they pressed Connect, so it does not
 // wait for the end of the quiet hours. It returns errAsk when only they can
@@ -199,7 +172,7 @@ func (s *Service) autoConnect(ctx context.Context, all *config, u *identity.User
 	// person may still be connected.
 	var claimed *link
 	one := *all
-	one.live = func() error { return s.may(ctx, all, u, claimed) }
+	one.live = func() error { return s.may(ctx, all, u, claimed, true) }
 	c := &one
 	ids, err := s.autoPeople(ctx, u.ID)
 	if err != nil {
@@ -259,7 +232,7 @@ func (s *Service) autoConnect(ctx context.Context, all *config, u *identity.User
 			return err
 		}
 	}
-	if err := s.activate(ctx, all, l, u.Email, ts); errors.Is(err, errAsk) || errors.Is(err, errAccountTaken) {
+	if err := s.activate(ctx, all, l, u.Email, ts); errors.Is(err, errChanged) || errors.Is(err, errAccountTaken) {
 		// They said no in this moment, something about them changed, or an
 		// admin turned this off. The message does not stay.
 		_ = s.refuseLink(ctx, l.TeamID, l.SlackUserID, l.Nonce)

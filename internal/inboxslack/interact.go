@@ -258,9 +258,9 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 		return c.updateMessage(ctx, in.Container.ChannelID, in.Container.MessageTS, message{Text: "Connect to toolyard", Blocks: []block{section(text)}})
 	}
 	_, off := s.config()
+	nonce, userID, expires, email := readLinkValue(a.Value)
 	if a.ActionID == actLinkNo {
 		// The question can be older than its link: the button names its person.
-		nonce, userID, _ := strings.Cut(a.Value, "|")
 		_, counts, err := s.forget(ctx, userID, `team_id = ? AND slack_user_id = ? AND state = ? AND (nonce = ? AND nonce <> '' OR user_id = ?)`,
 			in.teamID(), in.User.ID, linkPending, nonce, userID)
 		if err != nil {
@@ -277,7 +277,10 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 	if off != nil {
 		return off
 	}
-	l, err := s.confirmLink(ctx, in.teamID(), in.User.ID, a.Value)
+	if expires <= s.now().UnixMilli() {
+		nonce = ""
+	}
+	l, err := s.confirmLink(ctx, in.teamID(), in.User.ID, nonce, email)
 	if errors.Is(err, errAccountTaken) {
 		return replace(sentence(err.Error()))
 	}
@@ -285,7 +288,7 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 		return err
 	}
 	if l == nil {
-		if have, err := s.linkBy(ctx, in.teamID(), in.User.ID); err == nil && have != nil {
+		if have, err := s.linkBy(ctx, in.teamID(), in.User.ID); err == nil && have != nil && have.UserID == userID {
 			return nil // the same press again
 		}
 		return replace("This Connect button is no longer valid. Start again in the toolyard settings.")
@@ -314,18 +317,20 @@ const outOfDate = "This message is out of date. The Toolyard page shows whether 
 
 // answerWelcome handles the Disconnect button of the message that says that
 // toolyard connected this account to the person userID. It can come before the
-// link is active, or when none is left: then it stops what would come. Only the
-// person of a direct message can press its buttons.
+// link is active, or when none is left: then it stops what would come. When the
+// account belongs to somebody else now, theirs stays. Only the person of a
+// direct message can press its buttons.
 func (s *Service) answerWelcome(ctx context.Context, c *config, in *interaction, userID string, say func(title, text, url string) error) error {
-	gone, counts, err := s.forget(ctx, userID, `team_id = ? AND slack_user_id = ? AND (state = ? OR user_id = ?)`, in.teamID(), in.User.ID, linkActive, userID)
+	gone, counts, err := s.forget(ctx, userID, `team_id = ? AND slack_user_id = ? AND user_id = ?`, in.teamID(), in.User.ID, userID)
 	if err != nil {
 		return say("Toolyard", explain(err), "")
 	}
 	if len(gone) == 0 {
+		text := "The toolyard account that this message names is not connected with this Slack account."
 		if counts {
-			return say("Toolyard", "This Slack account is not connected to toolyard, and toolyard does not connect it by itself.", "")
+			text += " toolyard does not connect it by itself."
 		}
-		return say("Toolyard", explain(errNotConnected), "")
+		return say("Toolyard", text, "")
 	}
 	for _, l := range gone {
 		u, err := s.User(ctx, l.UserID)

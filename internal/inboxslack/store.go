@@ -66,35 +66,54 @@ func (s *Service) linkBy(ctx context.Context, teamID, slackUserID string) (*link
 	return scanLink(s.db.QueryRowContext(ctx, `SELECT `+linkColumns+` FROM inbox_slack_links WHERE team_id = ? AND slack_user_id = ? AND state = ?`, teamID, slackUserID, linkActive))
 }
 
-// saveLink stores a pending link. It never replaces an active one, and then
-// reports false.
-func (s *Service) saveLink(ctx context.Context, l *link) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `INSERT INTO inbox_slack_links(user_id, team_id, slack_user_id, slack_name, channel_id, state, nonce, confirm_ts, nonce_expires_at, created_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(user_id) DO UPDATE SET team_id = excluded.team_id, slack_user_id = excluded.slack_user_id, slack_name = excluded.slack_name,
-			channel_id = excluded.channel_id, state = excluded.state, nonce = excluded.nonce, confirm_ts = excluded.confirm_ts,
-			nonce_expires_at = excluded.nonce_expires_at, created_at = excluded.created_at
-		WHERE inbox_slack_links.state = excluded.state`,
-		l.UserID, l.TeamID, l.SlackUserID, l.SlackName, l.ChannelID, linkPending, l.Nonce, l.ConfirmTS, l.NonceExpires, l.CreatedAt)
-	if err != nil {
-		return false, err
+// saveLink stores the pending link l of a question, and returns its nonce.
+// While an earlier question to the same Slack account is open, the link stays
+// as it is, with its nonce: the buttons of both work. It returns "" when no
+// question may go out: the person is connected, or autoConnect has them now.
+func (s *Service) saveLink(ctx context.Context, l *link) (nonce string, err error) {
+	const same = `inbox_slack_links.nonce NOT LIKE '` + autoNonce + `%' AND inbox_slack_links.nonce_expires_at > ? AND inbox_slack_links.team_id = excluded.team_id
+		AND inbox_slack_links.slack_user_id = excluded.slack_user_id AND inbox_slack_links.channel_id = excluded.channel_id`
+	now := s.now().UnixMilli()
+	err = s.db.QueryRowContext(ctx, `INSERT INTO inbox_slack_links(user_id, team_id, slack_user_id, slack_name, channel_id, state, nonce, nonce_expires_at, created_at)
+		VALUES (?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(user_id) DO UPDATE SET team_id = excluded.team_id, slack_user_id = excluded.slack_user_id, slack_name = excluded.slack_name, channel_id = excluded.channel_id,
+			nonce = CASE WHEN `+same+` THEN inbox_slack_links.nonce ELSE excluded.nonce END,
+			confirm_ts = CASE WHEN `+same+` THEN inbox_slack_links.confirm_ts ELSE '' END,
+			nonce_expires_at = CASE WHEN `+same+` THEN inbox_slack_links.nonce_expires_at ELSE excluded.nonce_expires_at END,
+			created_at = CASE WHEN `+same+` THEN inbox_slack_links.created_at ELSE excluded.created_at END
+		WHERE inbox_slack_links.state = excluded.state AND (inbox_slack_links.nonce NOT LIKE '`+autoNonce+`%' OR inbox_slack_links.nonce_expires_at <= ?)
+		RETURNING nonce`,
+		l.UserID, l.TeamID, l.SlackUserID, l.SlackName, l.ChannelID, linkPending, l.Nonce, l.NonceExpires, l.CreatedAt, now, now, now, now, now).Scan(&nonce)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
 	}
-	n, err := res.RowsAffected()
-	return n > 0, err
+	return nonce, err
+}
+
+// openQuestion says in SQL that a link has a question in Slack that waits for
+// its answer. One of which nobody knows whether Slack has it (no confirm_ts)
+// counts for a short time only. Its arguments are openArgs.
+const openQuestion = `inbox_slack_links.nonce NOT LIKE '` + autoNonce + `%' AND inbox_slack_links.nonce_expires_at > ?
+	AND (inbox_slack_links.confirm_ts <> '' OR inbox_slack_links.created_at > ?)`
+
+func (s *Service) openArgs() []any {
+	return []any{s.now().UnixMilli(), s.now().Add(-autoClaim).UnixMilli()}
 }
 
 var errAccountTaken = errors.New("this Slack account is already connected to another toolyard account")
 
 // confirmLink makes the pending link with this nonce active. Only the Slack
-// account that the Connect message went to can confirm it.
-func (s *Service) confirmLink(ctx context.Context, teamID, slackUserID, nonce string) (*link, error) {
+// account that the Connect message went to can confirm it, for an active person
+// who still has the email address that the message names.
+func (s *Service) confirmLink(ctx context.Context, teamID, slackUserID, nonce, email string) (*link, error) {
 	if nonce == "" {
 		return nil, nil
 	}
 	now := s.now().UnixMilli()
 	res, err := s.db.ExecContext(ctx, `UPDATE inbox_slack_links SET state = ?, nonce = '', nonce_expires_at = 0, confirmed_at = ?
-		WHERE team_id = ? AND slack_user_id = ? AND nonce = ? AND nonce_expires_at > ? AND state = ?`,
-		linkActive, now, teamID, slackUserID, nonce, now, linkPending)
+		WHERE team_id = ? AND slack_user_id = ? AND nonce = ? AND nonce_expires_at > ? AND state = ?
+			AND EXISTS (SELECT 1 FROM users u WHERE u.id = inbox_slack_links.user_id AND u.status = ? AND u.email = ?)`,
+		linkActive, now, teamID, slackUserID, nonce, now, linkPending, identity.StatusActive, email)
 	if store.IsUniqueViolation(err) {
 		return nil, errAccountTaken
 	}
@@ -109,17 +128,16 @@ func (s *Service) confirmLink(ctx context.Context, teamID, slackUserID, nonce st
 
 // claim stores the pending link l of autoConnect, whose nonce_expires_at is
 // how long this try has it for itself. It reports false when somebody else is
-// at it: another try, or a Connect message that still waits for its answer.
-// It never drops the nonce of an earlier try that l does not know: Slack can
-// have the message of that try.
+// at it: another try, or a question that is open. It never drops the nonce of
+// an earlier try that l does not know: Slack can have the message of that try.
 func (s *Service) claim(ctx context.Context, l *link) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `INSERT INTO inbox_slack_links(user_id, team_id, slack_user_id, slack_name, channel_id, state, nonce, nonce_expires_at, created_at)
 		VALUES (?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(user_id) DO UPDATE SET team_id = excluded.team_id, slack_user_id = excluded.slack_user_id, slack_name = excluded.slack_name,
 			channel_id = excluded.channel_id, nonce = excluded.nonce, confirm_ts = '', nonce_expires_at = excluded.nonce_expires_at, created_at = excluded.created_at
-		WHERE inbox_slack_links.state = excluded.state AND inbox_slack_links.nonce_expires_at <= ?
-			AND (inbox_slack_links.nonce = excluded.nonce OR inbox_slack_links.nonce NOT LIKE ? OR inbox_slack_links.channel_id <> excluded.channel_id)`,
-		l.UserID, l.TeamID, l.SlackUserID, l.SlackName, l.ChannelID, linkPending, l.Nonce, l.NonceExpires, l.CreatedAt, s.now().UnixMilli(), autoNonce+"%")
+		WHERE inbox_slack_links.state = excluded.state AND NOT (`+openQuestion+`) AND (inbox_slack_links.nonce NOT LIKE '`+autoNonce+`%'
+			OR inbox_slack_links.nonce_expires_at <= ? AND (inbox_slack_links.nonce = excluded.nonce OR inbox_slack_links.channel_id <> excluded.channel_id))`,
+		append(append([]any{l.UserID, l.TeamID, l.SlackUserID, l.SlackName, l.ChannelID, linkPending, l.Nonce, l.NonceExpires, l.CreatedAt}, s.openArgs()...), s.now().UnixMilli())...)
 	if err != nil {
 		return false, err
 	}
@@ -138,10 +156,10 @@ func (s *Service) release(ctx context.Context, l *link) {
 }
 
 // activate makes the pending link l of autoConnect active, now that the
-// person has the message ts about it. It returns errAsk when toolyard may not
-// connect them any more: they said no, are blocked, or have another email
-// address than the one their Slack account was found by, or an admin turned
-// it off or changed the app that c was read from.
+// person has the message ts about it. It returns errChanged when toolyard may
+// not connect them any more: they said no, are blocked, or have another email
+// address than the one their Slack account was found by, or an admin turned it
+// off or changed the app that c was read from.
 func (s *Service) activate(ctx context.Context, c *config, l *link, email, ts string) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE inbox_slack_links SET state = ?, nonce = '', nonce_expires_at = 0, confirm_ts = ?, confirmed_at = ?
 		WHERE user_id = ? AND nonce = ? AND state = ? AND EXISTS (SELECT 1 FROM users u WHERE u.id = inbox_slack_links.user_id AND u.email = ? AND `+autoWho+`)
@@ -156,7 +174,7 @@ func (s *Service) activate(ctx context.Context, c *config, l *link, email, ts st
 	if n, err := res.RowsAffected(); err != nil {
 		return err
 	} else if n == 0 {
-		return errAsk
+		return errChanged
 	}
 	return nil
 }

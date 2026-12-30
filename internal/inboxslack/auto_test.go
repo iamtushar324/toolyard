@@ -491,36 +491,175 @@ func TestALostMessageIsFoundAfterAPause(t *testing.T) {
 // The person presses Connect on the page twice, because the first answer of
 // Slack got lost. Both questions work.
 func TestAQuestionThatWasAskedTwice(t *testing.T) {
-	for i := range 2 {
-		t.Run(fmt.Sprintf("question %d", i+1), func(t *testing.T) {
+	for _, lost := range []string{"done:hangup", "done:internal_error"} {
+		for i := range 2 {
+			t.Run(fmt.Sprintf("%s, question %d", lost, i+1), func(t *testing.T) {
+				e := newTestEnv(t)
+				e.configure()
+				e.slack.failNext("chat.postMessage", lost)
+				if err := e.svc.Connect(e.ctx, e.ada); err == nil {
+					t.Fatal("no error")
+				}
+				// Slack refuses the next one: the first stays as it is.
+				e.slack.failNext("chat.postMessage", "ratelimited")
+				if err := e.svc.Connect(e.ctx, e.ada); err == nil {
+					t.Fatal("no error")
+				}
+				if err := e.svc.Connect(e.ctx, e.ada); err != nil {
+					t.Fatal(err)
+				}
+				e.pressIt("U1", i, actLinkYes)
+				if st := e.mine(e.ada); st.State != linkActive {
+					t.Fatalf("%+v", st)
+				}
+			})
+		}
+	}
+}
+
+// Two replicas ask at the same time. Whatever Slack says to one of them, every
+// question that is in Slack works.
+func TestTwoQuestionsAtTheSameTime(t *testing.T) {
+	for name, c := range map[string]struct {
+		method    string
+		fails     []string // the question of the other replica goes out first
+		questions int
+	}{
+		"both before the link":     {"conversations.open", nil, 2},
+		"while Slack takes one":    {"chat.postMessage", nil, 2},
+		"while Slack refuses one":  {"chat.postMessage", []string{"", "messages_tab_disabled"}, 1},
+		"while the answer is lost": {"chat.postMessage", []string{"", "done:hangup"}, 2},
+	} {
+		for i := range c.questions {
+			t.Run(fmt.Sprintf("%s, question %d", name, i+1), func(t *testing.T) {
+				e := newTestEnv(t)
+				e.configure()
+				other := e.another()
+				e.slack.failNext("chat.postMessage", c.fails...)
+				e.during(c.method, func() {
+					if err := other.Connect(e.ctx, e.ada); err != nil {
+						t.Error(err)
+					}
+				})
+				if err := e.svc.Connect(e.ctx, e.ada); (err != nil) != (c.fails != nil) {
+					t.Fatal(err)
+				}
+				if n := len(e.slack.shown("D-U1")); n != c.questions || e.mine(e.ada).State != linkPending {
+					t.Fatalf("%d questions, %+v", n, e.mine(e.ada))
+				}
+				e.pressIt("U1", i, actLinkYes)
+				if st := e.mine(e.ada); st.State != linkActive {
+					t.Fatalf("%+v", st)
+				}
+			})
+		}
+	}
+}
+
+// Each question ends after its own 24 hours, whatever came after it.
+func TestEachQuestionHasItsOwnEnd(t *testing.T) {
+	for name, c := range map[string]struct {
+		fails string
+		after time.Duration // the time of the press, from the second question
+		press int
+		works bool
+	}{
+		"the first, after a refused one": {"messages_tab_disabled", 30 * time.Minute, 0, true},
+		"the first, too late":            {"messages_tab_disabled", 2 * time.Hour, 0, false},
+		"the first, after a second one":  {"", 2 * time.Hour, 0, false},
+		"the second":                     {"", 23 * time.Hour, 1, true},
+		"the second, too late":           {"", 25 * time.Hour, 1, false},
+	} {
+		t.Run(name, func(t *testing.T) {
 			e := newTestEnv(t)
 			e.configure()
-			e.slack.failNext("chat.postMessage", "done:hangup")
-			if err := e.svc.Connect(e.ctx, e.ada); err == nil {
-				t.Fatal("no error")
-			}
-			// Slack refuses the next one: the first stays as it is.
-			e.slack.failNext("chat.postMessage", "ratelimited")
-			if err := e.svc.Connect(e.ctx, e.ada); err == nil {
-				t.Fatal("no error")
-			}
 			if err := e.svc.Connect(e.ctx, e.ada); err != nil {
 				t.Fatal(err)
 			}
-			e.pressIt("U1", i, actLinkYes)
-			if st := e.mine(e.ada); st.State != linkActive {
+			e.later(connectTTL - time.Hour)
+			e.slack.failNext("chat.postMessage", c.fails)
+			if err := e.svc.Connect(e.ctx, e.ada); (err != nil) != (c.fails != "") {
+				t.Fatal(err)
+			}
+			e.later(c.after)
+			e.svc.clean(e.ctx)
+			e.pressIt("U1", c.press, actLinkYes)
+			if st := e.mine(e.ada); (st.State == linkActive) != c.works {
 				t.Fatalf("%+v", st)
 			}
 		})
 	}
-	t.Run("refused", func(t *testing.T) {
-		e := newTestEnv(t)
-		e.configure()
-		e.slack.failNext("chat.postMessage", "messages_tab_disabled")
-		if err := e.svc.Connect(e.ctx, e.ada); err == nil || e.mine(e.ada).State != "" {
-			t.Fatalf("a question that Slack refused waits for an answer: %v %+v", err, e.mine(e.ada))
-		}
-	})
+}
+
+// Slack refuses the question. The page does not say that it waits for an
+// answer, and the person is connected by itself when an admin allows it.
+func TestARefusedQuestionKeepsNobody(t *testing.T) {
+	e := newTestEnv(t)
+	e.configure()
+	e.slack.failNext("chat.postMessage", "messages_tab_disabled")
+	if err := e.svc.Connect(e.ctx, e.ada); err == nil || e.mine(e.ada).State != "" {
+		t.Fatalf("%v %+v", err, e.mine(e.ada))
+	}
+	if err := e.svc.SetAutoConnect(e.ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	e.later(autoClaim + time.Minute)
+	if st := e.mine(e.ada); st.State != linkActive || len(e.slack.shown("D-U1")) != 1 {
+		t.Fatalf("%+v, %d messages", st, len(e.slack.shown("D-U1")))
+	}
+}
+
+// The person changes after the question went out: the button connects only who
+// it names.
+func TestAChangeAfterTheQuestion(t *testing.T) {
+	for name, c := range map[string]struct {
+		change func(e *testEnv)
+		works  bool
+	}{
+		"nothing":         {func(*testEnv) {}, true},
+		"blocked":         {func(e *testEnv) { e.set(e.ada.ID, "status", identity.StatusBlocked) }, false},
+		"another address": {func(e *testEnv) { e.set(e.ada.ID, "email", "ada@example.org") }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newTestEnv(t)
+			e.configure()
+			if err := e.svc.Connect(e.ctx, e.ada); err != nil {
+				t.Fatal(err)
+			}
+			c.change(e)
+			e.pressIt("U1", 0, actLinkYes)
+			if l, err := e.svc.linkOf(e.ctx, e.ada.ID); err != nil || (l.State == linkActive) != c.works || (e.log() != "") != c.works {
+				t.Fatalf("%+v %v, audit %s", l, err, e.log())
+			}
+		})
+	}
+}
+
+// One Slack account belongs to ada first, and to bob after that. The buttons
+// of ada's messages change nothing for bob.
+func TestAnOldMessageLeavesTheNextPersonAlone(t *testing.T) {
+	e := newTestEnv(t)
+	delete(e.slack.users, "bob@example.com")
+	e.configureAuto()
+	e.svc.Sync(e.ctx)
+	if err := e.svc.Disconnect(e.ctx, e.ada); err != nil {
+		t.Fatal(err)
+	}
+	delete(e.slack.users, "ada@example.com")
+	e.slack.addUser("bob@example.com", "U1", "bob.b")
+	e.later(2 * autoRetry)
+	if st := e.mine(e.bob); st.State != linkActive {
+		t.Fatalf("bob: %+v", st)
+	}
+	e.pressIt("U1", 0, actLinkOff)
+	if st := e.mine(e.bob); st.State != linkActive {
+		t.Fatalf("ada's button disconnected bob: %+v", st)
+	}
+	last := len(e.slack.shown("D-U1")) - 1
+	e.pressIt("U1", last, actLinkOff)
+	if st := e.mine(e.bob); st.State != "" || st.Auto {
+		t.Fatalf("bob's own button: %+v", st)
+	}
 }
 
 // The question of a person who did not answer it does not block them for ever.
@@ -571,10 +710,10 @@ func TestTurnedOffWhileSlackTakesTheMessage(t *testing.T) {
 	}
 }
 
-// Something changes while Slack opens the conversation: no message says that
-// the person is connected.
+// Something changes while Slack opens the conversation: nothing is sent, not
+// even a question.
 func TestAChangeBeforeTheMessage(t *testing.T) {
-	for name, change := range map[string]func(e *testEnv){
+	changes := map[string]func(e *testEnv){
 		"blocked":         func(e *testEnv) { e.set(e.ada.ID, "status", identity.StatusBlocked) },
 		"a guest now":     func(e *testEnv) { e.set(e.ada.ID, "is_guest", 1) },
 		"another address": func(e *testEnv) { e.set(e.ada.ID, "email", "ada@example.org") },
@@ -588,17 +727,38 @@ func TestAChangeBeforeTheMessage(t *testing.T) {
 				e.t.Error(err)
 			}
 		},
+	}
+	page := func(e *testEnv) {
+		if err := e.svc.Connect(e.ctx, e.ada); err == nil {
+			e.t.Error("the page says that it worked")
+		}
+	}
+	for name, c := range map[string]struct {
+		auto bool
+		run  func(e *testEnv)
+	}{
+		"a pass":             {true, func(e *testEnv) { e.svc.Sync(e.ctx) }},
+		"the page":           {true, page},
+		"the page, by press": {false, page},
 	} {
-		t.Run(name, func(t *testing.T) {
-			e := newTestEnv(t)
-			delete(e.slack.users, "bob@example.com")
-			e.configureAuto()
-			e.during("conversations.open", func() { change(e) })
-			e.svc.Sync(e.ctx)
-			if n := len(e.slack.shown("D-U1")); n != 0 || e.mine(e.ada).State != "" || e.log() != "" {
-				t.Fatalf("%d messages, %+v, audit %s", n, e.mine(e.ada), e.log())
+		for what, change := range changes {
+			if !c.auto && (what == "a guest now" || what == "turned off") {
+				continue // a guest may confirm, and it was off before
 			}
-		})
+			t.Run(name+", "+what, func(t *testing.T) {
+				e := newTestEnv(t)
+				delete(e.slack.users, "bob@example.com")
+				e.configure()
+				if c.auto {
+					e.configureAuto()
+				}
+				e.during("conversations.open", func() { change(e) })
+				c.run(e)
+				if n := len(e.slack.shown("D-U1")); n != 0 || e.mine(e.ada).State != "" || e.log() != "" {
+					t.Fatalf("%d messages, %+v, audit %s", n, e.mine(e.ada), e.log())
+				}
+			})
+		}
 	}
 }
 
@@ -678,6 +838,27 @@ func TestANoCountsWhileTheChannelIsOff(t *testing.T) {
 			e.configureAuto()
 			e.neverAda()
 		})
+	}
+}
+
+// The page asks on a replica that does not know yet that an admin turned it
+// on, while another one sends the message: that try goes on.
+func TestNoQuestionInTheMiddleOfATry(t *testing.T) {
+	e := newTestEnv(t)
+	delete(e.slack.users, "bob@example.com")
+	e.configure()
+	stale := e.another()
+	if err := e.svc.SetAutoConnect(e.ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	e.during("chat.postMessage", func() {
+		if err := stale.Connect(e.ctx, e.ada); err != nil {
+			t.Error(err)
+		}
+	})
+	e.svc.Sync(e.ctx)
+	if ms := e.slack.shown("D-U1"); len(ms) != 1 || elements(ms[0])[actLinkOff] == nil || e.mine(e.ada).State != linkActive {
+		t.Fatalf("%d messages: %s, %+v", len(ms), words(ms), e.mine(e.ada))
 	}
 }
 

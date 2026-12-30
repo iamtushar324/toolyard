@@ -33,6 +33,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -187,25 +188,50 @@ func (s *Service) still(c *config) error {
 	return nil
 }
 
-// stored is still, read from the database: an admin can have used another
-// replica a moment ago.
-func (s *Service) stored(ctx context.Context, c *config) error {
+const (
+	// appOn says in SQL that the channel is on, with the app of a config. Its
+	// arguments are appArgs. It reads the settings where they are stored: an
+	// admin can have used another replica a moment ago.
+	appOn = `(SELECT COUNT(*) FROM system_settings WHERE key = ? AND value = 'true' OR key = ? AND value = ?) = 2`
+	// askWho says in SQL that toolyard may write to the person u about a
+	// connection: they may sign in, and did not say no since they asked for it.
+	askWho = `u.status = '` + identity.StatusActive + `' AND NOT EXISTS (SELECT 1 FROM inbox_slack_optouts n WHERE n.user_id = u.id)`
+)
+
+func (c *config) appArgs() []any {
+	token, _ := json.Marshal(c.sealed[0]) // as settings stores it
+	return []any{settings.SlackEnabled, settings.SlackBotToken, string(token)}
+}
+
+// may is asked before each call to Slack that is about connecting u, by itself
+// (auto) or with a question. It returns errOff when an admin turned that off
+// or changed the app that c was read from, and errChanged when u is not as
+// the try began, or its stored link l (nil before that) is gone.
+func (s *Service) may(ctx context.Context, c *config, u *identity.User, l *link, auto bool) error {
 	if err := s.still(c); err != nil {
 		return err
 	}
-	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM system_settings WHERE key = ? AND value = 'true' OR key = ? AND value = ?`,
-		settings.SlackEnabled, settings.SlackBotToken, c.token()).Scan(&n)
-	if err == nil && n < 2 {
-		return errOff
+	on, who, args := appOn, askWho, c.appArgs()
+	if auto {
+		on, who, args = autoOn, autoWho, c.autoArgs()
 	}
-	return err
-}
-
-// token is the bot token as system_settings has it.
-func (c *config) token() string {
-	b, _ := json.Marshal(c.sealed[0])
-	return string(b)
+	nonce := ""
+	if l != nil {
+		nonce = l.Nonce
+	}
+	var app, person, stored bool
+	err := s.db.QueryRowContext(ctx, `SELECT `+on+`, EXISTS (SELECT 1 FROM users u WHERE u.id = ? AND u.email = ? AND `+who+`),
+		EXISTS (SELECT 1 FROM inbox_slack_links WHERE user_id = ? AND nonce = ? AND state = ?)`,
+		append(args, u.ID, u.Email, u.ID, nonce, linkPending)...).Scan(&app, &person, &stored)
+	switch {
+	case err != nil:
+		return err
+	case !app:
+		return errOff
+	case !person || l != nil && !stored:
+		return errChanged
+	}
+	return nil
 }
 
 // errWaits stops a call to Slack for a person who may not get it now.
@@ -406,7 +432,8 @@ func (s *Service) Mine(ctx context.Context, u *identity.User) (MyStatus, error) 
 	if s.HasPasskey != nil {
 		out.HasPasskey, _ = s.HasPasskey(ctx, u.ID)
 	}
-	if l == nil || l.auto() || l.State == linkPending && l.NonceExpires <= s.now().UnixMilli() {
+	// Without confirm_ts, nobody knows whether Slack has the question.
+	if l == nil || l.auto() || l.State == linkPending && (l.NonceExpires <= s.now().UnixMilli() || l.ConfirmTS == "") {
 		if out.Available && s.auto() {
 			ids, err := s.autoPeople(ctx, u.ID)
 			if err != nil {
@@ -450,7 +477,15 @@ func (s *Service) Connect(ctx context.Context, u *identity.User) error {
 			return err
 		}
 	}
-	c.live = func() error { return s.stored(ctx, c) }
+	return s.ask(ctx, c, u)
+}
+
+// ask sends the person the question whether to connect their Slack account.
+func (s *Service) ask(ctx context.Context, all *config, u *identity.User) error {
+	var stored *link
+	one := *all
+	one.live = func() error { return s.may(ctx, all, u, stored, false) }
+	c := &one
 	su, err := s.account(ctx, c, u)
 	if err != nil {
 		return err
@@ -459,29 +494,16 @@ func (s *Service) Connect(ctx context.Context, u *identity.User) error {
 	if err != nil {
 		return err
 	}
-	// An earlier question that is still open, also one whose answer from
-	// Slack got lost: the buttons of both work.
-	old, err := s.linkOf(ctx, u.ID)
-	if err != nil {
-		return err
-	}
-	again := old != nil && old.State == linkPending && !old.auto() && old.ChannelID == l.ChannelID && old.NonceExpires > s.now().UnixMilli()
-	if again {
-		l.Nonce = old.Nonce
-	}
 	// The row first: the answer can come back before Slack's reply does.
-	if stored, err := s.saveLink(ctx, l); err != nil || !stored {
-		return err // not stored: connected in this moment
+	if l.Nonce, err = s.saveLink(ctx, l); err != nil || l.Nonce == "" {
+		return err // no nonce: another replica connected them, or does it now
 	}
-	ts, err := c.postMessage(ctx, l.ChannelID, "", connectMessage(u, l.Nonce))
-	if !again && (errors.Is(err, errOff) || errorCode(err) != "") {
-		// Not sent, or refused. Any other error can come after Slack took it.
-		_ = s.refuseLink(ctx, l.TeamID, l.SlackUserID, l.Nonce)
-	}
+	stored = l
+	ts, err := c.postMessage(ctx, l.ChannelID, "", connectMessage(u, l))
 	if err != nil {
-		return err
+		return err // the row stays: Slack can have the question all the same
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE inbox_slack_links SET confirm_ts = ? WHERE user_id = ? AND nonce = ?`, ts, u.ID, l.Nonce)
+	_, err = s.db.ExecContext(ctx, `UPDATE inbox_slack_links SET confirm_ts = ?, nonce_expires_at = ? WHERE user_id = ? AND nonce = ?`, ts, l.NonceExpires, u.ID, l.Nonce)
 	return err
 }
 
@@ -530,12 +552,27 @@ func accountName(u *identity.User) string {
 	return name
 }
 
-func connectMessage(u *identity.User, nonce string) message {
+// linkValue is what the buttons of a question carry: its nonce, who it is
+// about, when it ends, and the email address it names. So each button counts
+// for its own message, whatever happened to the link after that.
+func linkValue(u *identity.User, l *link) string {
+	return strings.Join([]string{l.Nonce, u.ID, strconv.FormatInt(l.NonceExpires, 10), u.Email}, "|")
+}
+
+// readLinkValue reads a linkValue. A button from before it has a nonce only.
+func readLinkValue(v string) (nonce, userID string, expires int64, email string) {
+	p := append(strings.SplitN(v, "|", 4), "", "", "")
+	expires, _ = strconv.ParseInt(p[2], 10, 64)
+	return p[0], p[1], expires, p[3]
+}
+
+func connectMessage(u *identity.User, l *link) message {
+	value := linkValue(u, l)
 	return message{Text: "Connect this Slack account to toolyard?", Blocks: []block{
 		header("Connect this Slack account to toolyard?"),
 		section("The toolyard account *" + esc(flat(accountName(u))) + "* asked for this.\n\nAfter you connect, the Inbox items of that account come here as direct messages, " +
 			"and what you press here decides them: also calls that change something. Connect only if this is your own toolyard account."),
-		{"type": "actions", "elements": []map[string]any{button(actLinkYes, "Connect", nonce, "primary"), button(actLinkNo, "Do not connect", nonce+"|"+u.ID, "")}},
+		{"type": "actions", "elements": []map[string]any{button(actLinkYes, "Connect", value, "primary"), button(actLinkNo, "Do not connect", value, "")}},
 	}}
 }
 
