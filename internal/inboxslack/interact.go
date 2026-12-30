@@ -257,9 +257,7 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 	replace := func(text string) error {
 		return c.updateMessage(ctx, in.Container.ChannelID, in.Container.MessageTS, message{Text: "Connect to toolyard", Blocks: []block{section(text)}})
 	}
-	if _, err := s.config(); err != nil {
-		return err
-	}
+	_, off := s.config()
 	if a.ActionID == actLinkNo {
 		// The question can be older than its link: the button names its person.
 		nonce, userID, _ := strings.Cut(a.Value, "|")
@@ -268,10 +266,16 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 		if err != nil {
 			return err
 		}
+		if off != nil {
+			return off // the no counts, and nothing is sent while the channel is off
+		}
 		if !counts {
 			return replace(outOfDate)
 		}
 		return replace("This Slack account was not connected to toolyard.")
+	}
+	if off != nil {
+		return off
 	}
 	l, err := s.confirmLink(ctx, in.teamID(), in.User.ID, a.Value)
 	if errors.Is(err, errAccountTaken) {

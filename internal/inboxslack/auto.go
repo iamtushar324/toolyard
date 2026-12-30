@@ -2,7 +2,6 @@ package inboxslack
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -62,8 +61,7 @@ const autoWho = `u.status = '` + identity.StatusActive + `' AND u.is_guest = 0 A
 const autoOn = `(SELECT COUNT(*) FROM system_settings WHERE key IN (?, ?) AND value = 'true' OR key = ? AND value = ?) = 3`
 
 func (c *config) autoArgs() []any {
-	token, _ := json.Marshal(c.sealed[0]) // as settings stores it
-	return []any{settings.SlackEnabled, settings.SlackAutoConnect, settings.SlackBotToken, string(token)}
+	return []any{settings.SlackEnabled, settings.SlackAutoConnect, settings.SlackBotToken, c.token()}
 }
 
 func (s *Service) auto() bool { return s.Settings.GetBool(settings.SlackAutoConnect) }

@@ -633,6 +633,52 @@ func TestAnotherAppInTheMiddleOfAPass(t *testing.T) {
 			}
 		})
 	}
+	t.Run("the page asks", func(t *testing.T) {
+		e := newTestEnv(t)
+		e.configure()
+		e.during("conversations.open", func() {
+			e.slack.mu.Lock()
+			e.slack.botUser = "UBOT2"
+			e.slack.mu.Unlock()
+			if err := e.another().Configure(e.ctx, "xoxb-1", "xapp-1-A1-1", nil); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := e.svc.Connect(e.ctx, e.ada); err == nil || len(e.slack.shown("D-U1")) != 0 || e.mine(e.ada).State != "" {
+			t.Fatalf("a question of the old app: %v, %d messages, %+v", err, len(e.slack.shown("D-U1")), e.mine(e.ada))
+		}
+	})
+}
+
+// The no reaches toolyard just after an admin turned the channel off.
+func TestANoCountsWhileTheChannelIsOff(t *testing.T) {
+	for name, auto := range map[string]bool{actLinkNo: false, actLinkOff: true} {
+		t.Run(name, func(t *testing.T) {
+			e := newTestEnv(t)
+			e.configure()
+			if auto {
+				e.configureAuto()
+			}
+			if err := e.svc.Connect(e.ctx, e.ada); err != nil {
+				t.Fatal(err)
+			}
+			c, err := e.svc.config()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := e.svc.SetEnabled(e.ctx, false); err != nil {
+				t.Fatal(err)
+			}
+			posts, updates := e.slack.count("chat.postMessage"), e.slack.count("chat.update")
+			value := elements(e.newest("D-U1"))[name]["value"]
+			e.pressOn(c, "T1", "U1", map[string]any{"action_id": name, "value": value}, nil)
+			if e.slack.count("chat.postMessage") != posts || e.slack.count("chat.update") != updates {
+				t.Fatal("a message while the channel is off")
+			}
+			e.configureAuto()
+			e.neverAda()
+		})
+	}
 }
 
 // The page asks for a press while another replica connects the person: no

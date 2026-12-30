@@ -26,6 +26,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -184,6 +185,27 @@ func (s *Service) still(c *config) error {
 		return errOff
 	}
 	return nil
+}
+
+// stored is still, read from the database: an admin can have used another
+// replica a moment ago.
+func (s *Service) stored(ctx context.Context, c *config) error {
+	if err := s.still(c); err != nil {
+		return err
+	}
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM system_settings WHERE key = ? AND value = 'true' OR key = ? AND value = ?`,
+		settings.SlackEnabled, settings.SlackBotToken, c.token()).Scan(&n)
+	if err == nil && n < 2 {
+		return errOff
+	}
+	return err
+}
+
+// token is the bot token as system_settings has it.
+func (c *config) token() string {
+	b, _ := json.Marshal(c.sealed[0])
+	return string(b)
 }
 
 // errWaits stops a call to Slack for a person who may not get it now.
@@ -417,7 +439,6 @@ func (s *Service) Connect(ctx context.Context, u *identity.User) error {
 	} else if l != nil && l.State == linkActive && !s.auto() {
 		return errors.New("your Slack account is already connected")
 	}
-	c.live = func() error { return s.still(c) }
 	// They want it, whatever they said before.
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM inbox_slack_optouts WHERE user_id = ?`, u.ID); err != nil {
 		return err
@@ -429,6 +450,7 @@ func (s *Service) Connect(ctx context.Context, u *identity.User) error {
 			return err
 		}
 	}
+	c.live = func() error { return s.stored(ctx, c) }
 	su, err := s.account(ctx, c, u)
 	if err != nil {
 		return err
@@ -452,8 +474,8 @@ func (s *Service) Connect(ctx context.Context, u *identity.User) error {
 		return err // not stored: connected in this moment
 	}
 	ts, err := c.postMessage(ctx, l.ChannelID, "", connectMessage(u, l.Nonce))
-	if errorCode(err) != "" && !again {
-		// Slack refused it. Any other error can come after Slack took it.
+	if !again && (errors.Is(err, errOff) || errorCode(err) != "") {
+		// Not sent, or refused. Any other error can come after Slack took it.
 		_ = s.refuseLink(ctx, l.TeamID, l.SlackUserID, l.Nonce)
 	}
 	if err != nil {
