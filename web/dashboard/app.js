@@ -4712,32 +4712,35 @@ async function loadChatStatus() {
 // ---- Slack ------------------------------------------------------------------
 //
 // The Inbox in Slack: an admin stores the two tokens of the workspace's Slack
-// app once (Settings › Notifications), then each person connects their own
-// Slack account from the Inbox. The tokens stay in memory until they are saved
-// and are never written to browser storage.
+// app once (Settings › Notifications). Then toolyard connects the members by
+// their email address, if the admin wants that, and the others connect their
+// own Slack account from the Inbox. The tokens stay in memory until they are
+// saved and are never written to browser storage.
 
-const slackUI = { mine: null, loading: false, busy: false, error: '', open: false, poll: 0, bot: '', app: '', replace: false, adminBusy: false, adminError: '' };
+const slackUI = { mine: null, loading: false, busy: false, error: '', open: false, poll: 0, waits: 0, bot: '', app: '', auto: null, replace: false, adminBusy: false, adminError: '' };
 
 function slackReset() {
   clearTimeout(slackUI.poll);
-  Object.assign(slackUI, { mine: null, loading: false, busy: false, error: '', open: false, poll: 0, bot: '', app: '', replace: false, adminBusy: false, adminError: '' });
+  Object.assign(slackUI, { mine: null, loading: false, busy: false, error: '', open: false, poll: 0, waits: 0, bot: '', app: '', auto: null, replace: false, adminBusy: false, adminError: '' });
 }
 
 // slackMine applies the caller's own connection. While Slack waits for the
-// person's click it is asked again every few seconds.
+// person's click it is asked again every few seconds, and for two minutes
+// while toolyard is about to connect them by itself.
 function slackMine(st) {
   slackUI.mine = st || {};
   clearTimeout(slackUI.poll);
-  if (slackUI.mine.state === 'pending') slackUI.poll = setTimeout(loadMySlack, 4000);
+  const wait = slackUI.mine.state === 'pending' ? 4000 : slackUI.mine.auto && slackUI.waits++ < 8 ? 15000 : 0;
+  if (wait) slackUI.poll = setTimeout(loadMySlack, wait);
 }
 async function loadMySlack() {
   if (slackUI.loading) return;
   slackUI.loading = true;
-  const before = slackUI.mine && slackUI.mine.state;
+  const before = slackUI.mine || {};
   try {
     slackMine(await api('/v1/me/slack'));
     slackUI.error = '';
-    if (before === 'pending' && slackUI.mine.state === 'active') toast('Slack is connected.');
+    if ((before.state === 'pending' || before.auto) && slackUI.mine.state === 'active') toast('Slack is connected.');
   } catch (e) {
     slackUI.mine = slackUI.mine || {};
     slackUI.error = e.message;
@@ -4778,9 +4781,13 @@ function renderMySlackPanel() {
     body = el('div', { class: 'ib-slack-body' },
       el('p', { class: 'meta' }, 'We sent a message to ' + (st.account || 'your Slack account') + (st.team ? ' in ' + st.team : '') + '. Press Connect in that message.'),
       el('div', { class: 'ib-inline' }, open, act('Send it again', 'connect'), act('Cancel', 'disconnect')));
+  } else if (st.auto) {
+    body = el('div', { class: 'ib-slack-body' },
+      el('p', { class: 'meta' }, 'Toolyard connects your Slack account' + (st.team ? ' in ' + st.team : '') + ' by itself in a few minutes, or after the quiet hours, and tells you there. If nothing comes, press Connect now: it says what is missing, or asks you to confirm in Slack.'),
+      el('div', { class: 'ib-inline' }, act(busy ? 'Looking for your account…' : 'Connect now', 'connect', { class: 'primary' }), act('Do not connect', 'disconnect')));
   } else {
     body = el('div', { class: 'ib-slack-body' },
-      el('p', { class: 'meta' }, 'Get your Inbox items as direct messages' + (st.team ? ' in ' + st.team : '') + ' and answer them there. We find your Slack account by your email address, then you confirm in Slack.'),
+      el('p', { class: 'meta' }, 'Get your Inbox items as direct messages' + (st.team ? ' in ' + st.team : '') + ' and answer them there. We find your Slack account by your email address and write to you there.'),
       el('div', { class: 'ib-inline' }, act(busy ? 'Looking for your account…' : 'Connect Slack', 'connect', { class: 'primary' })));
   }
   return el('div', {}, body, slackUI.error ? el('div', { class: 'settings-notice error', role: 'alert' }, slackUI.error) : null);
@@ -4811,7 +4818,7 @@ function renderSlackCard() {
     try {
       const out = await api('/v1/chat/slack/' + action, { method: 'POST', body: body || {} });
       state.chat = Object.assign({}, state.chat, { slack: out.slack });
-      Object.assign(slackUI, { bot: '', app: '', replace: false, mine: null });
+      Object.assign(slackUI, { bot: '', app: '', auto: null, replace: false, mine: null, waits: 0 });
       toast(done);
     } catch (e) { slackUI.adminError = e.message; }
     slackUI.adminBusy = false; render();
@@ -4819,6 +4826,12 @@ function renderSlackCard() {
   const token = (key, id, name, help, placeholder) => el('label', { class: 'settings-secret-field', for: id }, name,
     el('input', { id, type: 'password', autocomplete: 'off', placeholder, value: slackUI[key], on: { input: e => { slackUI[key] = e.target.value; } } }),
     el('span', { class: 'meta' }, help));
+  const autoBox = (checked, change) => el('label', { class: 'ib-check' },
+    el('input', { type: 'checkbox', checked, disabled: slackUI.adminBusy, on: { change } }),
+    el('span', {}, 'Connect people automatically. Each member with a Slack account under the same email address is connected without a press, gets a message about it there, and can turn it off. Whoever uses that Slack account then decides for them. Guests always confirm in Slack.'));
+  // Connected without a press is what most workspaces want: one admin
+  // decides it here, together with the app.
+  const auto = () => slackUI.auto === null ? (st.configured ? !!st.auto_connect : true) : slackUI.auto;
   const form = !st.configured || slackUI.replace ? el('div', { class: 'ib-slack-body' },
     el('ol', { class: 'ib-slack-steps' },
       el('li', {}, st.manifest_url ? el('a', { href: st.manifest_url, target: '_blank', rel: 'noopener noreferrer' }, 'Create the Slack app') : 'Create the Slack app',
@@ -4827,18 +4840,21 @@ function renderSlackCard() {
       el('li', {}, 'Open Basic Information › App-Level Tokens. Generate a token with the scope ', el('code', {}, 'connections:write'), ' and copy it.')),
     token('bot', 'slack-bot-token', 'Bot token', 'Starts with xoxb-.', 'xoxb-…'),
     token('app', 'slack-app-token', 'App token', 'Starts with xapp-.', 'xapp-…'),
+    autoBox(auto(), e => { slackUI.auto = e.target.checked; }),
     el('div', { class: 'ib-inline' },
       el('button', { class: 'primary', disabled: slackUI.adminBusy, on: { click: () => {
         if (!slackUI.bot.trim() || !slackUI.app.trim()) { slackUI.adminError = 'Paste both tokens.'; render(); return; }
-        return send('configure', { bot_token: slackUI.bot.trim(), app_token: slackUI.app.trim() }, 'Slack is set up');
+        return send('configure', { bot_token: slackUI.bot.trim(), app_token: slackUI.app.trim(), auto_connect: auto() }, 'Slack is set up');
       } } }, slackUI.adminBusy ? 'Checking…' : 'Save and turn on'),
-      st.configured ? el('button', { on: { click: () => { Object.assign(slackUI, { bot: '', app: '', replace: false, adminError: '' }); render(); } } }, 'Cancel') : null)) : null;
+      st.configured ? el('button', { on: { click: () => { Object.assign(slackUI, { bot: '', app: '', auto: null, replace: false, adminError: '' }); render(); } } }, 'Cancel') : null)) : null;
   return el('div', { class: 'card' },
     el('h2', {}, 'Slack ', el('span', { class: 'badge' + (ok ? ' allow' : '') }, label)),
     el('p', { class: 'meta' }, 'Send each person their Inbox items as Slack direct messages. They can answer questions and accept or reject calls there, and each decision is recorded like one on this page. Titles, texts, tool parameters and pictures of the items go to your Slack workspace.'),
     st.configured && !slackUI.replace ? el('div', { class: 'ib-slack-body' },
       el('p', { class: 'meta' }, [st.team ? 'Workspace: ' + st.team : '', (st.people || 0) + (st.people === 1 ? ' connected account' : ' connected accounts'),
+        st.auto_connect && st.waiting ? st.waiting + (st.waiting === 1 ? ' member not connected yet' : ' members not connected yet') : '',
         st.failed ? st.failed + ' messages refused in the last day' : ''].filter(Boolean).join(' · ')),
+      autoBox(!!st.auto_connect, e => send(e.target.checked ? 'auto_on' : 'auto_off', null, e.target.checked ? 'People are connected automatically' : 'People connect themselves')),
       el('div', { class: 'ib-inline' },
         st.enabled ? el('button', { disabled: slackUI.adminBusy, on: { click: () => send('disable', null, 'Slack is off') } }, 'Turn off')
           : el('button', { class: 'primary', disabled: slackUI.adminBusy, on: { click: () => send('enable', null, 'Slack is on') } }, 'Turn on'),

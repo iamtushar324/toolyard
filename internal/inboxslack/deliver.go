@@ -220,14 +220,16 @@ func (s *Service) RunSync(ctx context.Context) {
 
 // clean deletes the old rows that nothing uses any more: of messages that are
 // not touched again, of messages in a conversation that is not connected, and
-// of Connect messages that nobody answered.
+// of Connect messages that nobody answered. The link of an automatic try stays:
+// its nonce finds the message, when Slack has it (autoConnect). So does the link
+// of a question of the first version: it says whose no its button gives.
 func (s *Service) clean(ctx context.Context) {
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM inbox_slack_messages WHERE created_at < ? AND (state IN (?, ?) OR NOT EXISTS (
 		SELECT 1 FROM inbox_slack_links l WHERE l.user_id = inbox_slack_messages.user_id AND l.state = ? AND inbox_slack_messages.channel_id IN ('', l.channel_id)))`,
 		s.now().Add(-keepMessages).UnixMilli(), msgDone, msgFailed, linkActive); err != nil && ctx.Err() == nil {
 		s.log.Warn("delete old messages", "err", err)
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM inbox_slack_links WHERE state = ? AND nonce_expires_at < ?`, linkPending, s.now().UnixMilli()); err != nil && ctx.Err() == nil {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM inbox_slack_links WHERE state = ? AND nonce LIKE ? AND nonce_expires_at < ?`, linkPending, askNonce+"%", s.now().UnixMilli()); err != nil && ctx.Err() == nil {
 		s.log.Warn("delete old Connect messages", "err", err)
 	}
 }
@@ -244,12 +246,14 @@ func (s *Service) Sync(ctx context.Context) {
 	if err := s.queueLegacy(ctx); err != nil && ctx.Err() == nil {
 		s.log.Warn("look for old approvals", "err", err)
 	}
+	steps := []func(context.Context, *config) error{s.sendPending, s.refreshCards, s.refreshDigests, s.refreshHomes, s.sendPictures}
 	if s.lookAgain() {
 		if err := s.queueMissed(ctx); err != nil && ctx.Err() == nil {
 			s.log.Warn("look for items without a message", "err", err)
 		}
+		steps = append(steps, s.connectPeople)
 	}
-	for _, step := range []func(context.Context, *config) error{s.sendPending, s.refreshCards, s.refreshDigests, s.refreshHomes, s.sendPictures} {
+	for _, step := range steps {
 		if err := step(ctx, c); err != nil {
 			if errors.Is(err, errOff) {
 				return
@@ -264,8 +268,8 @@ func (s *Service) Sync(ctx context.Context) {
 	}
 }
 
-// lookAgain reports, once per missedAfter, that queueMissed is due: it reads
-// more than the rest of a pass.
+// lookAgain reports, once per missedAfter, that queueMissed and
+// connectPeople are due: they read more than the rest of a pass.
 func (s *Service) lookAgain() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()

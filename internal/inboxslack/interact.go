@@ -124,6 +124,8 @@ func (s *Service) press(ctx context.Context, c *config, in *interaction, a press
 		return nil
 	case actLinkYes, actLinkNo:
 		return s.answerConnect(ctx, c, in, a)
+	case actLinkOff:
+		return s.answerWelcome(ctx, c, in, a.Value, say)
 	}
 	p, err := s.person(ctx, in.teamID(), in.User.ID)
 	if err != nil {
@@ -255,16 +257,31 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 	replace := func(text string) error {
 		return c.updateMessage(ctx, in.Container.ChannelID, in.Container.MessageTS, message{Text: "Connect to toolyard", Blocks: []block{section(text)}})
 	}
-	if _, err := s.config(); err != nil {
-		return err
-	}
+	_, off := s.config()
+	nonce, userID, expires, email := readLinkValue(a.Value)
 	if a.ActionID == actLinkNo {
-		if err := s.refuseLink(ctx, in.teamID(), in.User.ID, a.Value); err != nil {
+		// The question can be older than their connection: this no is newer.
+		_, counts, err := s.sayNo(ctx, in, userID)
+		if err != nil {
 			return err
 		}
-		return replace("This Slack account was not connected to toolyard.")
+		if off != nil {
+			return off // the no counts, and nothing is sent while the channel is off
+		}
+		if !counts {
+			return replace(outOfDate)
+		}
+		return replace("This Slack account is not connected to toolyard.")
 	}
-	l, err := s.confirmLink(ctx, in.teamID(), in.User.ID, a.Value)
+	if off != nil {
+		return off
+	}
+	// A button of the first version names nobody (readLinkValue): its link
+	// says when it ends.
+	if userID != "" && expires <= s.now().UnixMilli() {
+		nonce = ""
+	}
+	l, err := s.confirmLink(ctx, c, in.teamID(), in.User.ID, nonce, email)
 	if errors.Is(err, errAccountTaken) {
 		return replace(sentence(err.Error()))
 	}
@@ -272,7 +289,7 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 		return err
 	}
 	if l == nil {
-		if have, err := s.linkBy(ctx, in.teamID(), in.User.ID); err == nil && have != nil {
+		if have, err := s.linkBy(ctx, in.teamID(), in.User.ID); err == nil && have != nil && (userID == "" || have.UserID == userID) {
 			return nil // the same press again
 		}
 		return replace("This Connect button is no longer valid. Start again in the toolyard settings.")
@@ -295,6 +312,58 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 		text += "\n" + plural(n, "item waits", "items wait") + " for you, below."
 	}
 	return replace(text)
+}
+
+const outOfDate = "This message is out of date. The Toolyard page shows whether this Slack account is connected."
+
+// sayNo ends the connection of the Slack account that pressed a button with
+// the person userID whom its message names, or stops what would come. A button
+// of the first version names nobody: its no is about the Slack account that
+// pressed it, whoever has it here. It returns what forget returns.
+func (s *Service) sayNo(ctx context.Context, in *interaction, userID string) (gone []*link, counts bool, err error) {
+	where, args := `team_id = ? AND slack_user_id = ?`, []any{in.teamID(), in.User.ID}
+	if userID != "" {
+		where, args = where+` AND user_id = ?`, append(args, userID)
+	}
+	gone, counts, err = s.forget(ctx, userID, where, args...)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, l := range gone {
+		if l.State != linkActive {
+			continue
+		}
+		u, err := s.User(ctx, l.UserID)
+		if err != nil {
+			return nil, false, err
+		}
+		s.linkChanged(ctx, u, "disconnect", l)
+	}
+	return gone, counts, nil
+}
+
+// answerWelcome handles the Disconnect button of the message that says that
+// toolyard connected this account to the person userID. It can come before the
+// link is active, or when none is left: then it stops what would come. When the
+// account belongs to somebody else now, theirs stays. Only the person of a
+// direct message can press its buttons.
+func (s *Service) answerWelcome(ctx context.Context, c *config, in *interaction, userID string, say func(title, text, url string) error) error {
+	gone, counts, err := s.sayNo(ctx, in, userID)
+	if err != nil {
+		return say("Toolyard", explain(err), "")
+	}
+	if len(gone) == 0 {
+		text := "The toolyard account that this message names is not connected with this Slack account."
+		if counts {
+			text += " toolyard does not connect it by itself."
+		}
+		return say("Toolyard", text, "")
+	}
+	if _, err := s.config(); err != nil {
+		return nil // nothing is sent while the channel is off
+	}
+	_, err = c.postMessage(ctx, gone[0].ChannelID, "", goodbye)
+	return err
 }
 
 // snoozeMinutes is how long "in 1 hour", "tonight" and "tomorrow" are, as on

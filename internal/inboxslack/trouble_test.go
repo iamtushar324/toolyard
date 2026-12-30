@@ -983,7 +983,7 @@ func TestTheAppIsStoredInOnePiece(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := e.svc.Configure(e.ctx, "xoxb-1", "xapp-1-A1-1"); err == nil {
+	if err := e.svc.Configure(e.ctx, "xoxb-1", "xapp-1-A1-1", nil); err == nil {
 		t.Fatal("stored without the tables")
 	}
 	stored, err := settings.New(e.ctx, e.db)

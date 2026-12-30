@@ -436,6 +436,11 @@ Slack](../self-hosting.md#the-inbox-in-slack)). The rules:
 - **Agent text stays text.** It cannot mention people, make a link that
   hides its address, or imitate the message's own parts. A code block shows
   its content unchanged, so a diff is the real diff.
+- **Connecting needs a yes, or an admin's.** A person confirms their Slack
+  account in Slack. Or an admin lets toolyard connect the members whose email
+  address is one confirmed, full member of the workspace. Then the person is
+  told in Slack before anything can be decided there, never in the quiet
+  hours, and their no lasts until they connect themselves.
 - **A passkey still counts.** With one registered, high-risk calls are
   accepted in Slack only if the person allowed that on the dashboard.
 

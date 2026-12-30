@@ -24,8 +24,15 @@ type fakeInboxSlack struct {
 
 func (f *fakeInboxSlack) call(s string) error { f.calls = append(f.calls, s); return f.err }
 
-func (f *fakeInboxSlack) Configure(_ context.Context, bot, app string) error {
-	return f.call("configure " + bot + " " + app)
+func (f *fakeInboxSlack) Configure(_ context.Context, bot, app string, auto *bool) error {
+	say := ""
+	if auto != nil {
+		say = map[bool]string{true: " auto", false: " no auto"}[*auto]
+	}
+	return f.call("configure " + bot + " " + app + say)
+}
+func (f *fakeInboxSlack) SetAutoConnect(_ context.Context, on bool) error {
+	return f.call(map[bool]string{true: "auto on", false: "auto off"}[on])
 }
 func (f *fakeInboxSlack) SetEnabled(_ context.Context, on bool) error {
 	return f.call(map[bool]string{true: "enable", false: "disable"}[on])
@@ -79,6 +86,10 @@ func TestInboxSlackRoutes(t *testing.T) {
 		{"/v1/me/slack/passkey", map[string]any{"skip": false}, "require tester"},
 		{"/v1/me/slack/disconnect", nil, "disconnect tester"},
 		{"/v1/chat/slack/configure", map[string]any{"bot_token": "xoxb-1", "app_token": "xapp-1"}, "configure xoxb-1 xapp-1"},
+		{"/v1/chat/slack/configure", map[string]any{"bot_token": "xoxb-1", "app_token": "xapp-1", "auto_connect": true}, "configure xoxb-1 xapp-1 auto"},
+		{"/v1/chat/slack/configure", map[string]any{"bot_token": "xoxb-1", "app_token": "xapp-1", "auto_connect": false}, "configure xoxb-1 xapp-1 no auto"},
+		{"/v1/chat/slack/auto_on", nil, "auto on"},
+		{"/v1/chat/slack/auto_off", nil, "auto off"},
 		{"/v1/chat/slack/disable", nil, "disable"},
 		{"/v1/chat/slack/enable", nil, "enable"},
 		{"/v1/chat/slack/remove", nil, "remove"},
@@ -124,7 +135,7 @@ func TestInboxSlackRoutes(t *testing.T) {
 	if err := f.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(CASE WHEN COALESCE(result_summary,'') LIKE '%xoxb%' OR COALESCE(result_summary,'') LIKE '%xapp%' THEN 1 ELSE 0 END), 0) FROM audit_events WHERE event_type LIKE 'chat.slack.%'`).Scan(&n, &leaks); err != nil {
 		t.Fatal(err)
 	}
-	if n != 4 || leaks != 0 {
+	if n != 8 || leaks != 0 {
 		t.Fatalf("%d audit rows of the channel, %d with a token", n, leaks)
 	}
 }
@@ -140,7 +151,7 @@ func TestOperatorTokensCannotChangeTheSlackChannel(t *testing.T) {
 	}
 	h := f.srv.RoleGuard(f.mux)
 	for _, path := range []string{"/v1/me/slack/connect", "/v1/me/slack/disconnect", "/v1/me/slack/passkey", "/v1/me/slack/test",
-		"/v1/chat/slack/configure", "/v1/chat/slack/enable", "/v1/chat/slack/disable", "/v1/chat/slack/remove"} {
+		"/v1/chat/slack/configure", "/v1/chat/slack/enable", "/v1/chat/slack/disable", "/v1/chat/slack/auto_on", "/v1/chat/slack/auto_off", "/v1/chat/slack/remove"} {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"skip":true}`))
 		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("Content-Type", "application/json")
