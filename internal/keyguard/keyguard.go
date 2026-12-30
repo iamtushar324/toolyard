@@ -446,7 +446,7 @@ var sealedColumns = []struct{ table, where string }{
 	{"local_connections", `COALESCE(credential_enc, '') <> ''`},
 	{"host_connections", `COALESCE(credential_enc, '') <> ''`},
 	{"skill_sources", `COALESCE(token_sealed, '') <> '' OR COALESCE(webhook_secret_sealed, '') <> ''`},
-	{"system_settings", `key IN ('telegram_bot_token', 'skills_github_token') AND value NOT IN ('', '""', 'null')`},
+	{"system_settings", `key IN ('telegram_bot_token', 'skills_github_token', 'slack_bot_token', 'slack_app_token') AND value NOT IN ('', '""', 'null')`},
 }
 
 // sealedTables names the tables that hold sealed values. A table that

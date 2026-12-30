@@ -61,11 +61,14 @@ const (
 	ViaPushToken      = "push_token"
 	ViaPasskey        = "passkey"
 	ViaTelegram       = "telegram"
-	ViaAutoRule       = "auto_rule"
-	ViaPolicy         = "policy"
-	ViaInboxGrant     = "inbox_grant"
-	ViaAgentCancel    = "agent_cancel"
-	ViaExpiry         = "expiry"
+	// ViaSlack is a decision the person made in the Inbox's Slack app, from
+	// the Slack account they connected. Ref is their Slack user id.
+	ViaSlack       = "slack"
+	ViaAutoRule    = "auto_rule"
+	ViaPolicy      = "policy"
+	ViaInboxGrant  = "inbox_grant"
+	ViaAgentCancel = "agent_cancel"
+	ViaExpiry      = "expiry"
 	// ViaOperator is a decision sent with an operator token (a person's
 	// automation key), not by the person in the dashboard.
 	ViaOperator = "operator"
@@ -77,7 +80,7 @@ const LegacyAutoRulePrefix = "rule:"
 
 // Legacy is the value for the historical free-text decided_by column. A
 // person instrument (dashboard, dashboard_batch, push_token, passkey,
-// telegram, inbox_grant) yields the user id when one is known, else
+// telegram, slack, inbox_grant) yields the user id when one is known, else
 // "<via>:<ref>" or "<via>". A machine instrument (auto_rule, policy,
 // agent_cancel, expiry) never yields a user id, so an auto-approval is
 // not mistaken for a person's click: auto_rule keeps the historical

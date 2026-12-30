@@ -114,7 +114,8 @@ type SystemHandler func(ctx context.Context, r *Request) (note string, err error
 // SystemOptions say how the items of one system kind may be decided.
 type SystemOptions struct {
 	// HumanOnly: an answer must come from the person the item belongs to,
-	// in person: the dashboard, their own notification, or a passkey. An
+	// in person: the dashboard, their own notification, a passkey, or the
+	// Slack account they connected (internal/inboxslack). An
 	// operator token, a batch click, a rule, a grant, Telegram or a
 	// decision that names no person is refused with ErrHumanOnly, and the
 	// item stays open. Use it for kinds whose approval acts with that
@@ -125,12 +126,12 @@ type SystemOptions struct {
 
 // ErrHumanOnly refuses an answer that a HumanOnly system item needs from
 // its owner in person.
-var ErrHumanOnly = errors.New("this item needs your own decision in the dashboard, from your notification, or with a passkey")
+var ErrHumanOnly = errors.New("this item needs your own decision in the dashboard, in Slack, from your notification, or with a passkey")
 
 // humanVias are the instruments of a decision made by the person in
 // person (the same set the approval bus accepts for a personal GitHub
 // write, without the batch click).
-var humanVias = map[string]bool{actor.ViaDashboard: true, actor.ViaPushToken: true, actor.ViaPasskey: true}
+var humanVias = map[string]bool{actor.ViaDashboard: true, actor.ViaPushToken: true, actor.ViaPasskey: true, actor.ViaSlack: true}
 
 // HandleSystem registers the handler for one system item kind, with its
 // options. Register every kind on every node at start, before the Inbox

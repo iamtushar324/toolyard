@@ -79,6 +79,20 @@ const (
 	TelegramChatID       = "telegram_chat_id"
 	TelegramUserID       = "telegram_user_id"
 	TelegramUpdateOffset = "telegram_update_offset"
+	// Slack channel of the Inbox (internal/inboxslack): the bot token and
+	// the app-level (Socket Mode) token, sealed with secrets.key, and what
+	// Slack said they belong to. They are internal keys: only
+	// /v1/chat/slack/ writes them, and All never returns them.
+	SlackEnabled   = "slack_enabled"
+	SlackBotToken  = "slack_bot_token"
+	SlackAppToken  = "slack_app_token"
+	SlackTeamID    = "slack_team_id"
+	SlackTeamName  = "slack_team_name"
+	SlackAppID     = "slack_app_id"
+	SlackBotUserID = "slack_bot_user_id"
+	// SlackAutoConnect: toolyard connects each member to the Slack account
+	// with their email address, with no press (inboxslack/auto.go).
+	SlackAutoConnect = "slack_auto_connect"
 	// ChatIncludeDetails gates whether approval reason + args appear in chat
 	// messages (default true).
 	ChatIncludeDetails = "chat_include_details"
@@ -182,6 +196,14 @@ var retiredKeys = map[string]struct{}{
 // them. They are not secret keys, so Reveal refuses them too.
 var internalKeys = map[string]struct{}{
 	SkillsGitHubToken: {},
+	SlackEnabled:      {},
+	SlackBotToken:     {},
+	SlackAppToken:     {},
+	SlackTeamID:       {},
+	SlackTeamName:     {},
+	SlackAppID:        {},
+	SlackBotUserID:    {},
+	SlackAutoConnect:  {},
 }
 
 // isInternalKey reports whether key is one of internalKeys.
@@ -504,31 +526,42 @@ func (s *Service) Patch(ctx context.Context, updates map[string]any) error {
 			return errors.New("this setting is written only by its own endpoint: " + k)
 		}
 	}
-	updates = normalise(updates)
+	return s.SetAll(ctx, normalise(updates), nil)
+}
+
+// SetAll persists several keys in one transaction and then updates the
+// cache: a reader never sees half of them. also, when it is not nil, writes
+// what belongs to them in the same transaction. Like Set it takes any key;
+// what a caller may change is checked before it.
+func (s *Service) SetAll(ctx context.Context, values map[string]any, also func(*sql.Tx) error) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }()
 	now := time.Now().UnixMilli()
 	type row struct {
 		k string
 		b []byte
 	}
-	rows := make([]row, 0, len(updates))
-	for k, v := range updates {
+	rows := make([]row, 0, len(values))
+	for k, v := range values {
 		body, err := json.Marshal(v)
 		if err != nil {
-			_ = tx.Rollback()
 			return err
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO system_settings(key, value, updated_at) VALUES(?,?,?)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
 			k, string(body), now); err != nil {
-			_ = tx.Rollback()
 			return err
 		}
 		rows = append(rows, row{k, body})
+	}
+	if also != nil {
+		if err := also(tx); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err

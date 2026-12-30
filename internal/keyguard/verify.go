@@ -117,6 +117,16 @@ var sealedSources = []sealedSource{
 		Query: `SELECT value FROM system_settings WHERE key = 'telegram_bot_token' AND value NOT IN ('', '""', 'null')`,
 		AAD:   func([]string) []byte { return []byte("toolyard.chat.v1|telegram|bot_token") },
 		JSON:  true}},
+	// internal/inboxslack: the Slack app's bot token and app-level token,
+	// sealed and stored the same way (one row each at most).
+	{col: SealedColumn{Key: SecretsKey, Table: "system_settings",
+		Query: `SELECT value FROM system_settings WHERE key = 'slack_bot_token' AND value NOT IN ('', '""', 'null')`,
+		AAD:   func([]string) []byte { return []byte("toolyard.inbox.slack.v1|bot_token") },
+		JSON:  true}},
+	{col: SealedColumn{Key: SecretsKey, Table: "system_settings",
+		Query: `SELECT value FROM system_settings WHERE key = 'slack_app_token' AND value NOT IN ('', '""', 'null')`,
+		AAD:   func([]string) []byte { return []byte("toolyard.inbox.slack.v1|app_token") },
+		JSON:  true}},
 	// internal/callnote: the private half of the call note signing key,
 	// sealed under its purpose. purpose is unique: one row at most.
 	{col: SealedColumn{Key: SecretsKey, Table: "server_keys",

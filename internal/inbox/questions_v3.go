@@ -598,6 +598,32 @@ func validateAnswers(r *Request, in map[string]Answer, requireAll bool) (map[str
 	return out, nil
 }
 
+// AnswerProblems checks a draft of answers one question at a time and
+// returns what is wrong with each refused one, keyed by question ID (empty
+// when Decide would take them). Decide stops at the first problem; a form
+// that marks each field needs all of them.
+func AnswerProblems(r *Request, in map[string]Answer, requireAll bool) map[string]string {
+	out := map[string]string{}
+	for i := range r.Questions {
+		q := r.Questions[i]
+		draft := map[string]Answer{}
+		if a, ok := in[q.ID]; ok {
+			draft[q.ID] = a
+		}
+		_, err := validateAnswers(&Request{Questions: []QuestionSpec{q}}, draft, requireAll)
+		if err == nil {
+			continue
+		}
+		msg := strings.TrimPrefix(err.Error(), ErrBadAnswer.Error()+": answers."+q.ID)
+		msg = strings.TrimPrefix(strings.TrimPrefix(msg, ".text"), ": ")
+		if strings.HasPrefix(msg, "required;") {
+			msg = "this question needs an answer"
+		}
+		out[q.ID] = capitalize(msg)
+	}
+	return out
+}
+
 func emptyValue(v any) bool {
 	switch x := v.(type) {
 	case nil:

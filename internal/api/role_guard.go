@@ -123,6 +123,12 @@ var memberRoutes = map[string]string{
 	"/v1/agents/enroll": http.MethodPost,
 	// Which servers and data groups this member may use.
 	"/v1/me/servers": http.MethodGet,
+	// The member's own Slack account for their own Inbox.
+	"/v1/me/slack":            http.MethodGet,
+	"/v1/me/slack/connect":    http.MethodPost,
+	"/v1/me/slack/disconnect": http.MethodPost,
+	"/v1/me/slack/test":       http.MethodPost,
+	"/v1/me/slack/passkey":    http.MethodPost,
 	// Connected apps (OAuth clients) and per-agent scopes: the handlers
 	// act only on the member's own apps and agents.
 	"/v1/me/apps":           http.MethodGet,

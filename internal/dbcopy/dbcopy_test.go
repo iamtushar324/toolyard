@@ -31,7 +31,7 @@ import (
 // database storetest gives each test (TOOLYARD_TEST_DB=postgres).
 
 // plaintexts sealed or stored in the source: no report may show one.
-var plaintexts = []string{"ag_identity.secret-token", "gho_access", "ghr_refresh", "value-one", "value-two", "123:bot", "lake-password"}
+var plaintexts = []string{"ag_identity.secret-token", "gho_access", "ghr_refresh", "value-one", "value-two", "123:bot", "xo-slack_bot_token", "xo-slack_app_token", "lake-password"}
 
 type source struct {
 	dir     string
@@ -123,6 +123,11 @@ func seedSource(t *testing.T) *source {
 	// internal/chatnotify/telegram: a sealed bot token kept as a JSON string.
 	tok, _ := json.Marshal(seal(keyguard.SecretsKey, "123:bot", []byte("toolyard.chat.v1|telegram|bot_token")))
 	exec(`INSERT INTO system_settings(key, value, updated_at) VALUES('telegram_bot_token', ?, ?)`, string(tok), now)
+	// internal/inboxslack: the Slack app's two tokens, kept the same way.
+	for key, aad := range map[string]string{"slack_bot_token": "toolyard.inbox.slack.v1|bot_token", "slack_app_token": "toolyard.inbox.slack.v1|app_token"} {
+		tok, _ := json.Marshal(seal(keyguard.SecretsKey, "xo-"+key, []byte(aad)))
+		exec(`INSERT INTO system_settings(key, value, updated_at) VALUES(?, ?, ?)`, key, string(tok), now)
+	}
 	exec(`INSERT INTO system_settings(key, value, updated_at) VALUES('theme', '"dark"', ?)`, now)
 	exec(`INSERT INTO system_settings(key, value, updated_at) VALUES('clickhouse_password', '"lake-password"', ?)`, now) // skipped
 	exec(`INSERT INTO user_server_access(user_id, server, created_at) VALUES(?, 'github', ?)`, u.ID, now)
@@ -237,8 +242,8 @@ func TestCopyThenVerify(t *testing.T) {
 
 	rep, err := Copy(ctx, src, s.blobDir, dst, CopyOptions{})
 	mustOK(t, "copy", rep, err)
-	// telegram_bot_token and theme; clickhouse_password is skipped.
-	if tr := tableReport(t, rep, "system_settings"); tr.SkippedRows != 1 || tr.CopiedRows != 2 || !tr.Match {
+	// The three bot tokens and theme; clickhouse_password is skipped.
+	if tr := tableReport(t, rep, "system_settings"); tr.SkippedRows != 1 || tr.CopiedRows != 4 || !tr.Match {
 		t.Fatalf("system_settings: %+v", tr)
 	}
 	if tr := tableReport(t, rep, "user_server_access"); tr.SkippedRows != 1 || tr.CopiedRows != 1 {
@@ -285,11 +290,11 @@ func TestCopyThenVerify(t *testing.T) {
 		if !sr.Match || !sr.KeyLoaded || sr.SourceValues != sr.TargetValues {
 			t.Fatalf("sealed %s.%s: %+v", sr.Table, sr.Column, sr)
 		}
-		values[sr.Table+"."+sr.Column] = sr.SourceValues
+		values[sr.Table+"."+sr.Column] += sr.SourceValues // system_settings has an entry per token
 	}
 	for col, want := range map[string]int{
 		"user_identity_keys.key_sealed": 1, "oauth_tokens.access_token_enc": 1, "oauth_tokens.refresh_token_enc": 1,
-		"secrets.value_enc": 2, "system_settings.value": 1, "server_keys.private_key": 1,
+		"secrets.value_enc": 2, "system_settings.value": 3, "server_keys.private_key": 1,
 	} {
 		if values[col] != want {
 			t.Fatalf("%s: %d sealed values opened, want %d (%v)", col, values[col], want, values)

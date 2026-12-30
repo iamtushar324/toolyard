@@ -60,6 +60,9 @@ migration is mechanical. Tables (see `internal/store/migrations/0001_init.sql`):
 - `push_subscriptions`  browser PushSubscription rows
 - `server_keys`         VAPID + Ed25519 approval-signing keys, and the
                         call note key (sealed with `secrets.key`)
+- `inbox_slack_links`, `inbox_slack_messages`, `inbox_slack_optouts`  who is
+  connected with Slack, which Slack message shows which Inbox item, and whom
+  toolyard does not connect by itself
 
 ## Security model
 
@@ -76,6 +79,14 @@ migration is mechanical. Tables (see `internal/store/migrations/0001_init.sql`):
 - An upstream can ask for a signed note of who is behind each call of a tool,
   and can protect a tool from every rule but one on the tool itself
   ([call-notes.md](guidelines/call-notes.md)).
+- Slack (off by default): one outgoing Socket Mode connection, so nothing new
+  listens. Slack's servers name the account that pressed a button; toolyard
+  accepts it only for the one active person that account is connected to, and
+  only for their own items. The person confirmed the account in Slack, or an
+  admin lets toolyard connect the members by their email address. The two
+  tokens are sealed with `secrets.key`.
+  Before and after: [diagram](design/inbox-slack.png)
+  ([source](design/inbox-slack.html)).
 
 ## Failure modes / observed timeouts
 

@@ -689,7 +689,7 @@ func (b *Bus) decide(ctx context.Context, id, action string, d actor.Decider, ru
 	}
 	personal := existing.PersonalOwner() != ""
 	if personal {
-		if d.UserID != existing.PersonalOwner() || (d.Via != actor.ViaDashboard && d.Via != actor.ViaDashboardBatch && d.Via != actor.ViaPushToken && d.Via != actor.ViaPasskey) {
+		if d.UserID != existing.PersonalOwner() || (d.Via != actor.ViaDashboard && d.Via != actor.ViaDashboardBatch && d.Via != actor.ViaPushToken && d.Via != actor.ViaPasskey && d.Via != actor.ViaSlack) {
 			return nil, ErrWrongOwner
 		}
 		if existing.ExpiresAt <= time.Now().UnixMilli() {
@@ -1223,7 +1223,7 @@ func (b *Bus) CancelByAgent(ctx context.Context, id, agentID string) (*Request, 
 	}
 	personal := existing.PersonalOwner() != ""
 	if personal {
-		if d.UserID != existing.PersonalOwner() || (d.Via != actor.ViaDashboard && d.Via != actor.ViaDashboardBatch && d.Via != actor.ViaPushToken && d.Via != actor.ViaPasskey) {
+		if d.UserID != existing.PersonalOwner() || (d.Via != actor.ViaDashboard && d.Via != actor.ViaDashboardBatch && d.Via != actor.ViaPushToken && d.Via != actor.ViaPasskey && d.Via != actor.ViaSlack) {
 			return nil, ErrWrongOwner
 		}
 		if existing.ExpiresAt <= time.Now().UnixMilli() {

@@ -58,8 +58,9 @@ func TestHumanOnlySystemItemRefusesOtherDeciders(t *testing.T) {
 	if _, err := e.svc.Decide(ctx, r2.ID, Decision{Action: "deny", Decider: actor.Decider{UserID: "u_1", Via: actor.ViaOperator}}); err != nil {
 		t.Fatalf("deny with an operator token: %v", err)
 	}
-	// The owner in person: the dashboard, their notification, a passkey.
-	for i, via := range []string{actor.ViaDashboard, actor.ViaPushToken, actor.ViaPasskey} {
+	// The owner in person: the dashboard, their notification, a passkey,
+	// their connected Slack account.
+	for i, via := range []string{actor.ViaDashboard, actor.ViaPushToken, actor.ViaPasskey, actor.ViaSlack} {
 		it := item
 		it.Ref = "skp_ok" + via
 		ri, err := e.svc.CreateSystemItem(ctx, it)

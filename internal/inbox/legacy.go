@@ -183,6 +183,10 @@ func (s *Service) SyncLegacy(ctx context.Context) error {
 					r.Tools[0].Flags = prev.Tools[0].Flags // as the person who decided saw it
 				}
 			}
+			if r.Status == StatusPending { // what the person and the notifications did so far
+				r.SnoozedUntil, r.RemindedAt = prev.SnoozedUntil, prev.RemindedAt
+				r.UpdatedAt = max(r.UpdatedAt, prev.UpdatedAt)
+			}
 		} else if e != sql.ErrNoRows {
 			return e
 		}

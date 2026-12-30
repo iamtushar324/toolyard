@@ -233,6 +233,7 @@ function settingsNotifications() {
     settingsSection('Privacy', '', settingsToggle(page, 'inbox_push_details', 'Include request details', 'Show request titles and summaries in device notifications.')));
   const voice = state.inbox.info?.voice_available || state.settings.inbox_voice_enabled;
   return el('div', {}, form, renderPushCard(),
+    state.authConfig?.environment !== 'stage' ? renderSlackCard() : null,
     state.authConfig?.environment !== 'stage' ? renderChatCard() : null,
     voice ? ibVoiceSettings(state.settings, async body => {
       try { Object.assign(state.settings, await api('/v1/settings', { method: 'PATCH', body })); state.inbox.info = null; render(); toast('Saved'); }

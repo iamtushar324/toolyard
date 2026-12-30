@@ -919,6 +919,167 @@ Settings → **Inbox & permissions**:
   you lose every device, start the gateway once with
   `-inbox-reset-passkeys`.
 
+## The Inbox in Slack
+
+Each person can get their own Inbox items as direct messages from a private
+Slack app, and answer, accept or reject them there. An item decided in Slack
+closes on the dashboard, and the other way round. The channel is off until
+an admin sets it up. Then toolyard connects the members by itself, if the
+admin wants that, or each person connects their own Slack account.
+
+toolyard holds one outgoing connection to Slack (Socket Mode), so Slack
+needs no address that reaches your gateway.
+
+### Set up the app (an admin, one time)
+
+1. Open **Settings → Notifications → Slack** and press **Create the Slack
+   app**. Slack opens with the app's manifest filled in. Choose the
+   workspace, then **Create**.
+2. In Slack, press **Install to Workspace** and allow it.
+3. Copy the **Bot User OAuth Token** (`xoxb-…`) from **OAuth &
+   Permissions**.
+4. Under **Basic Information → App-Level Tokens**, generate a token with the
+   scope `connections:write` and copy it (`xapp-…`).
+5. Paste both tokens in the dashboard. Leave **Connect people
+   automatically** on, or turn it off (see below).
+6. Save. toolyard checks the tokens with Slack, seals them with
+   `secrets.key` and turns the channel on.
+
+The app asks for `chat:write`, `files:write`, `im:history`, `im:write`,
+`users:read` and `users:read.email`. It reads no channel. In its own direct
+messages it looks for one thing: a message that it sent and whose answer from
+Slack got lost.
+
+**What leaves your gateway.** Once the channel is on, the text of an item,
+the exact values of its calls and its pictures go to that Slack workspace,
+for the people who connected. Slack's own retention applies to them. Turn
+the channel on only for a workspace you would trust with your Inbox.
+
+To change **Connect people automatically** later, press its checkbox on the
+same card. That needs no token.
+
+**Off** stops every message and every decision from Slack, and keeps the
+tokens and the connected accounts. **Remove** forgets both, and the messages
+stay in Slack, where their buttons do nothing. An operator
+token can do neither: both need an admin signed in to the dashboard. Tokens
+of another Slack app disconnect everybody, because a direct message belongs
+to the app that opened it: then toolyard connects the members again, or each
+person does.
+
+### Connect people automatically
+
+With **Connect people automatically** on, nobody has to press anything.
+toolyard looks for the Slack account of each active member by their email
+address and connects it. The person gets a message in Slack that says so,
+with a **Disconnect** button. No message goes out in the quiet hours. New
+members, and members who get a Slack account later, follow within an hour or
+so.
+
+toolyard connects only a clear match. These people connect themselves, and
+confirm in Slack:
+
+- guests of toolyard, and guests of the Slack workspace;
+- people whose email address two toolyard accounts have, that Slack does not
+  call confirmed, or that belongs to another workspace;
+- people whose **Connect** message from before still waits for an answer.
+
+A person who presses **Disconnect** or **Do not connect** stays disconnected
+until they press **Connect Slack** themselves. Both buttons count in an older
+message too. toolyard remembers this also when you remove the Slack app.
+Turning the switch off connects nobody new, and disconnects nobody.
+
+**What you accept with it.** The email address alone says whose Slack account
+it is: nobody proves that they have both accounts. Whoever can use an
+employee's Slack account can then accept what that person's agents ask for,
+so your Slack sign-in must be as strong as your toolyard sign-in. A
+registered passkey still protects high-risk calls (see **Passkeys** below).
+The audit log has one `inbox.slack.auto_connect` entry for each person.
+
+### Connect an account (each person)
+
+Press **Connect Slack** on the **Inbox** page. toolyard finds the Slack account with the
+same email address and asks it to confirm: the person presses **Connect** in
+Slack within 24 hours. When toolyard connects people automatically, that press
+is not needed for a member. One Slack account decides for one person. The
+person gets up to ten of their open items, then each new one as it is due.
+
+After **Disconnect** the messages stay in Slack, but they do not change any
+more and their buttons do nothing. When the same Slack account connects
+again, those of the last 30 days follow their items again.
+
+### What comes, and when
+
+The rules of *When your phone buzzes* above decide the time: urgency, the
+cap per agent, grouping, quiet hours, the digest times, one reminder and the
+end of a snooze.
+
+- A question, a blocker and a request for permission: one message per item.
+  Pictures follow in its thread. A picture Slack does not take is tried for
+  an hour, and is always on the dashboard.
+- Updates: together, up to 20 in one message, at the digest times.
+- The app's **Home** tab lists the open items, up to 45. The dashboard has
+  the others.
+- An item that came due while the channel was off, or while Slack did not
+  answer, follows when it works again, if it is still open and not older than
+  seven days.
+- A person you block gets nothing new, on the Home tab either. What still
+  waits follows if you unblock them.
+
+### What can be decided there
+
+| Item | In Slack |
+| --- | --- |
+| A yes/no question, or one choice of up to four short options | One press on the message, or an answer in words where the question allows it |
+| Every other question | A window with a field for each question |
+| Calls that need permission | A window with every call, its exact values, its warnings, and **Accept** or **Reject** for each |
+| Deny, dismiss, snooze, mark as read | Buttons and the ⋯ menu of the message |
+
+A message never accepts a call by itself: accepting always happens in the
+window, which shows the exact values. If the item changed after the window
+opened, nothing is decided and the window shows the new content. The window
+says who runs an accepted call: the agent, or toolyard itself right after you
+submit.
+
+An item toolyard itself sends, such as a server that needs a new sign-in, is
+always read in its window first.
+
+These need the dashboard, and the message links to it: an item that a Slack
+window cannot show in full, and narrowing the values of a call before
+accepting it.
+
+**Passkeys.** Slack cannot ask for a passkey. A person who registered one
+accepts high-risk calls on the dashboard only, until they turn on **Accept
+high-risk calls in Slack without my passkey** in the same panel. Only they
+can turn it on, signed in to the dashboard, and the audit log keeps it.
+Their Slack account can then accept anything their Inbox can, so it needs
+the same care as their toolyard sign-in.
+
+**The record.** A decision keeps who made it and `slack` as the way, and has
+the same audit entry, grant and callback as one on the dashboard. It counts
+as made by the person: an item that only a person can decide accepts it.
+
+### When it does not work
+
+**Settings → Notifications → Slack** shows the connection and the messages
+Slack refused in the last day.
+
+| You see | Do this |
+| --- | --- |
+| *Slack refused the app token* | Give the token the scope `connections:write`, and check that Socket Mode is on |
+| *the Slack app misses these bot scopes* | Add them under **OAuth & Permissions**, and install the app again |
+| *has no active account with your email address* | Use the same email address in Slack and toolyard |
+| *members not connected yet* | toolyard found no Slack account of theirs, or no clear match. They can press **Connect Slack**, then **Connect now**, on the **Inbox** page: it says what is missing, or asks them to confirm in Slack |
+| *Connected on another replica* | Nothing: one replica at a time holds the connection |
+| *Toolyard is busy* in Slack | Submit once more in a minute: too many presses arrived at the same time. The same decision never counts twice |
+| Messages stopped after a token was revoked | **Replace the tokens**. Waiting messages are sent then |
+
+`inbox_slack_messages` records which message shows which item (rows older
+than 30 days go once their item is closed, or when nobody is connected with
+their conversation), `inbox_slack_links` who is connected, and
+`inbox_slack_optouts` who does not want to be. When Slack's answer to a new
+message gets lost, toolyard looks for the message in the conversation before
+it sends it again.
+
 ## Web Push (PWA notifications)
 
 1. Open the dashboard and visit **Settings → Enable push**.
@@ -1485,7 +1646,8 @@ How the replicas share the work:
   refresher, the Clerk membership sync, the session purge, the retention
   compactor, the auto-approval proposer, the anomaly detector and reason
   scorer, the events pollers and retention, the Telegram poller and chat
-  reconciler, the memory-webhook worker, the notes scanner, the skills
+  reconciler, the Inbox's Slack connection (`inbox-slack-socket`) and its
+  messages (`inbox-slack-sync`), the memory-webhook worker, the notes scanner, the skills
   hub's sync loop (`skills-sync`) and Inbox sweep (`skills-inbox-sweep`),
   the retry of failed identity-key removals, and the recovery of stopped
   replicas' work. Each holds a Postgres advisory lock (a leader lease).
@@ -1651,7 +1813,7 @@ session key:
 | --- | --- |
 | `identity.key` | per-person identity keys |
 | `oauth.key` | upstream OAuth client secrets and tokens |
-| `secrets.key` | the secrets broker, callback and connection credentials, the Telegram bot token, the call note signing key |
+| `secrets.key` | the secrets broker, callback and connection credentials, the Telegram bot token, the two tokens of the Inbox's Slack app, the call note signing key |
 | `session.key` | dashboard session cookies (signing only; nothing stored) |
 
 Each file holds the base64 encoding of 32 random bytes. Surrounding
