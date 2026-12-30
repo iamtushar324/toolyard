@@ -417,6 +417,7 @@ func (s *Service) Connect(ctx context.Context, u *identity.User) error {
 	} else if l != nil && l.State == linkActive && !s.auto() {
 		return errors.New("your Slack account is already connected")
 	}
+	c.live = func() error { return s.still(c) }
 	// They want it, whatever they said before.
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM inbox_slack_optouts WHERE user_id = ?`, u.ID); err != nil {
 		return err
@@ -436,13 +437,26 @@ func (s *Service) Connect(ctx context.Context, u *identity.User) error {
 	if err != nil {
 		return err
 	}
-	// The row first: the answer can come back before Slack's reply does.
-	if err := s.saveLink(ctx, *l); err != nil {
+	// An earlier question that is still open, also one whose answer from
+	// Slack got lost: the buttons of both work.
+	old, err := s.linkOf(ctx, u.ID)
+	if err != nil {
 		return err
 	}
+	again := old != nil && old.State == linkPending && !old.auto() && old.ChannelID == l.ChannelID && old.NonceExpires > s.now().UnixMilli()
+	if again {
+		l.Nonce = old.Nonce
+	}
+	// The row first: the answer can come back before Slack's reply does.
+	if stored, err := s.saveLink(ctx, l); err != nil || !stored {
+		return err // not stored: connected in this moment
+	}
 	ts, err := c.postMessage(ctx, l.ChannelID, "", connectMessage(u, l.Nonce))
-	if err != nil {
+	if errorCode(err) != "" && !again {
+		// Slack refused it. Any other error can come after Slack took it.
 		_ = s.refuseLink(ctx, l.TeamID, l.SlackUserID, l.Nonce)
+	}
+	if err != nil {
 		return err
 	}
 	_, err = s.db.ExecContext(ctx, `UPDATE inbox_slack_links SET confirm_ts = ? WHERE user_id = ? AND nonce = ?`, ts, u.ID, l.Nonce)
@@ -499,7 +513,7 @@ func connectMessage(u *identity.User, nonce string) message {
 		header("Connect this Slack account to toolyard?"),
 		section("The toolyard account *" + esc(flat(accountName(u))) + "* asked for this.\n\nAfter you connect, the Inbox items of that account come here as direct messages, " +
 			"and what you press here decides them: also calls that change something. Connect only if this is your own toolyard account."),
-		{"type": "actions", "elements": []map[string]any{button(actLinkYes, "Connect", nonce, "primary"), button(actLinkNo, "Do not connect", nonce, "")}},
+		{"type": "actions", "elements": []map[string]any{button(actLinkYes, "Connect", nonce, "primary"), button(actLinkNo, "Do not connect", nonce+"|"+u.ID, "")}},
 	}}
 }
 
@@ -508,7 +522,7 @@ func connectMessage(u *identity.User, nonce string) message {
 // buttons decide nothing. When the same account is connected again, they
 // follow their items again (messages).
 func (s *Service) Disconnect(ctx context.Context, u *identity.User) error {
-	gone, err := s.forget(ctx, u.ID, `user_id = ?`, u.ID)
+	gone, _, err := s.forget(ctx, u.ID, `user_id = ?`, u.ID)
 	if err != nil || len(gone) == 0 || gone[0].State != linkActive {
 		return err
 	}

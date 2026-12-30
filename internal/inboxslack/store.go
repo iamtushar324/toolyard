@@ -13,7 +13,6 @@ import (
 
 	"github.com/tusharbhardwaj/toolyard/internal/identity"
 	"github.com/tusharbhardwaj/toolyard/internal/inbox"
-	"github.com/tusharbhardwaj/toolyard/internal/settings"
 	"github.com/tusharbhardwaj/toolyard/internal/store"
 )
 
@@ -67,16 +66,21 @@ func (s *Service) linkBy(ctx context.Context, teamID, slackUserID string) (*link
 	return scanLink(s.db.QueryRowContext(ctx, `SELECT `+linkColumns+` FROM inbox_slack_links WHERE team_id = ? AND slack_user_id = ? AND state = ?`, teamID, slackUserID, linkActive))
 }
 
-// saveLink stores a pending link. It never replaces an active one.
-func (s *Service) saveLink(ctx context.Context, l link) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO inbox_slack_links(user_id, team_id, slack_user_id, slack_name, channel_id, state, nonce, confirm_ts, nonce_expires_at, created_at)
+// saveLink stores a pending link. It never replaces an active one, and then
+// reports false.
+func (s *Service) saveLink(ctx context.Context, l *link) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `INSERT INTO inbox_slack_links(user_id, team_id, slack_user_id, slack_name, channel_id, state, nonce, confirm_ts, nonce_expires_at, created_at)
 		VALUES (?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(user_id) DO UPDATE SET team_id = excluded.team_id, slack_user_id = excluded.slack_user_id, slack_name = excluded.slack_name,
 			channel_id = excluded.channel_id, state = excluded.state, nonce = excluded.nonce, confirm_ts = excluded.confirm_ts,
 			nonce_expires_at = excluded.nonce_expires_at, created_at = excluded.created_at
 		WHERE inbox_slack_links.state = excluded.state`,
 		l.UserID, l.TeamID, l.SlackUserID, l.SlackName, l.ChannelID, linkPending, l.Nonce, l.ConfirmTS, l.NonceExpires, l.CreatedAt)
-	return err
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 var errAccountTaken = errors.New("this Slack account is already connected to another toolyard account")
@@ -137,13 +141,12 @@ func (s *Service) release(ctx context.Context, l *link) {
 // person has the message ts about it. It returns errAsk when toolyard may not
 // connect them any more: they said no, are blocked, or have another email
 // address than the one their Slack account was found by, or an admin turned
-// it off. It reads the switches where they are stored: the admin can have used
-// another replica.
-func (s *Service) activate(ctx context.Context, l *link, email, ts string) error {
+// it off or changed the app that c was read from.
+func (s *Service) activate(ctx context.Context, c *config, l *link, email, ts string) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE inbox_slack_links SET state = ?, nonce = '', nonce_expires_at = 0, confirm_ts = ?, confirmed_at = ?
 		WHERE user_id = ? AND nonce = ? AND state = ? AND EXISTS (SELECT 1 FROM users u WHERE u.id = inbox_slack_links.user_id AND u.email = ? AND `+autoWho+`)
-			AND (SELECT COUNT(*) FROM system_settings WHERE key IN (?, ?) AND value = 'true') = 2`,
-		linkActive, ts, s.now().UnixMilli(), l.UserID, l.Nonce, linkPending, email, settings.SlackEnabled, settings.SlackAutoConnect)
+			AND `+autoOn,
+		append([]any{linkActive, ts, s.now().UnixMilli(), l.UserID, l.Nonce, linkPending, email}, c.autoArgs()...)...)
 	if store.IsUniqueViolation(err) {
 		return errAccountTaken
 	}
@@ -160,18 +163,19 @@ func (s *Service) activate(ctx context.Context, l *link, email, ts string) error
 
 // forget deletes the links that where selects, and remembers that their
 // people said no: toolyard does not connect them by itself (auto.go). userID,
-// when set, said no also without a link. It returns the deleted links.
-func (s *Service) forget(ctx context.Context, userID, where string, args ...any) ([]*link, error) {
+// when set, said no also without a link. A person who is connected after that,
+// with another Slack account, said no to something old: it does not count. It
+// returns the deleted links, and whether a no counts.
+func (s *Service) forget(ctx context.Context, userID, where string, args ...any) (gone []*link, counts bool, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	rows, err := tx.QueryContext(ctx, `DELETE FROM inbox_slack_links WHERE `+where+` RETURNING `+linkColumns, args...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	var gone []*link
 	people := map[string]bool{}
 	if userID != "" {
 		people[userID] = true
@@ -180,21 +184,29 @@ func (s *Service) forget(ctx context.Context, userID, where string, args ...any)
 		l, err := scanLink(rows)
 		if err != nil {
 			rows.Close()
-			return nil, err
+			return nil, false, err
 		}
 		gone = append(gone, l)
 		people[l.UserID] = true
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	for id := range people {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO inbox_slack_optouts(user_id, created_at) VALUES (?,?) ON CONFLICT(user_id) DO NOTHING`, id, s.now().UnixMilli()); err != nil {
-			return nil, err
+		res, err := tx.ExecContext(ctx, `INSERT INTO inbox_slack_optouts(user_id, created_at) SELECT u.id, CAST(? AS BIGINT) FROM users u
+			WHERE u.id = ? AND NOT EXISTS (SELECT 1 FROM inbox_slack_links l WHERE l.user_id = u.id AND l.state = ?)
+			ON CONFLICT(user_id) DO UPDATE SET created_at = excluded.created_at`, s.now().UnixMilli(), id, linkActive)
+		if err != nil {
+			return nil, false, err
 		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, false, err
+		}
+		counts = counts || n > 0
 	}
-	return gone, tx.Commit()
+	return gone, counts, tx.Commit()
 }
 
 // refuseLink deletes the pending link with this nonce.

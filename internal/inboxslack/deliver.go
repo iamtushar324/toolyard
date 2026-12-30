@@ -220,14 +220,15 @@ func (s *Service) RunSync(ctx context.Context) {
 
 // clean deletes the old rows that nothing uses any more: of messages that are
 // not touched again, of messages in a conversation that is not connected, and
-// of Connect messages that nobody answered.
+// of Connect messages that nobody answered. The link of an automatic try stays:
+// its nonce finds the message, when Slack has it (autoConnect).
 func (s *Service) clean(ctx context.Context) {
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM inbox_slack_messages WHERE created_at < ? AND (state IN (?, ?) OR NOT EXISTS (
 		SELECT 1 FROM inbox_slack_links l WHERE l.user_id = inbox_slack_messages.user_id AND l.state = ? AND inbox_slack_messages.channel_id IN ('', l.channel_id)))`,
 		s.now().Add(-keepMessages).UnixMilli(), msgDone, msgFailed, linkActive); err != nil && ctx.Err() == nil {
 		s.log.Warn("delete old messages", "err", err)
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM inbox_slack_links WHERE state = ? AND created_at < ?`, linkPending, s.now().Add(-connectTTL).UnixMilli()); err != nil && ctx.Err() == nil {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM inbox_slack_links WHERE state = ? AND nonce NOT LIKE ? AND created_at < ?`, linkPending, autoNonce+"%", s.now().Add(-connectTTL).UnixMilli()); err != nil && ctx.Err() == nil {
 		s.log.Warn("delete old Connect messages", "err", err)
 	}
 }

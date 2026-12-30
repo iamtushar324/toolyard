@@ -125,7 +125,7 @@ func (s *Service) press(ctx context.Context, c *config, in *interaction, a press
 	case actLinkYes, actLinkNo:
 		return s.answerConnect(ctx, c, in, a)
 	case actLinkOff:
-		return s.answerWelcome(ctx, c, in, say)
+		return s.answerWelcome(ctx, c, in, a.Value, say)
 	}
 	p, err := s.person(ctx, in.teamID(), in.User.ID)
 	if err != nil {
@@ -261,11 +261,14 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 		return err
 	}
 	if a.ActionID == actLinkNo {
-		gone, err := s.forget(ctx, "", `team_id = ? AND slack_user_id = ? AND nonce = ? AND nonce <> '' AND state = ?`, in.teamID(), in.User.ID, a.Value, linkPending)
+		// The question can be older than its link: the button names its person.
+		nonce, userID, _ := strings.Cut(a.Value, "|")
+		_, counts, err := s.forget(ctx, userID, `team_id = ? AND slack_user_id = ? AND state = ? AND (nonce = ? AND nonce <> '' OR user_id = ?)`,
+			in.teamID(), in.User.ID, linkPending, nonce, userID)
 		if err != nil {
 			return err
 		}
-		if len(gone) == 0 {
+		if !counts {
 			return replace(outOfDate)
 		}
 		return replace("This Slack account was not connected to toolyard.")
@@ -306,14 +309,18 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 const outOfDate = "This message is out of date. The Toolyard page shows whether this Slack account is connected."
 
 // answerWelcome handles the Disconnect button of the message that says that
-// toolyard connected this account. It can come before the link is active: then
-// it stops that.
-func (s *Service) answerWelcome(ctx context.Context, c *config, in *interaction, say func(title, text, url string) error) error {
-	gone, err := s.forget(ctx, "", `team_id = ? AND slack_user_id = ? AND (state = ? OR nonce LIKE ?)`, in.teamID(), in.User.ID, linkActive, autoNonce+"%")
+// toolyard connected this account to the person userID. It can come before the
+// link is active, or when none is left: then it stops what would come. Only the
+// person of a direct message can press its buttons.
+func (s *Service) answerWelcome(ctx context.Context, c *config, in *interaction, userID string, say func(title, text, url string) error) error {
+	gone, counts, err := s.forget(ctx, userID, `team_id = ? AND slack_user_id = ? AND (state = ? OR user_id = ?)`, in.teamID(), in.User.ID, linkActive, userID)
 	if err != nil {
 		return say("Toolyard", explain(err), "")
 	}
 	if len(gone) == 0 {
+		if counts {
+			return say("Toolyard", "This Slack account is not connected to toolyard, and toolyard does not connect it by itself.", "")
+		}
 		return say("Toolyard", explain(errNotConnected), "")
 	}
 	for _, l := range gone {

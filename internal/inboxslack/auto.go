@@ -2,6 +2,7 @@ package inboxslack
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -20,7 +21,8 @@ import (
 //   - The person is told first: the account becomes active only after Slack
 //     took the message that says so, and never in the quiet hours.
 //   - They can say no, in that message or on the dashboard, and toolyard does
-//     not connect them again until they press Connect.
+//     not connect them again until they press Connect. The button names its
+//     person, so their no counts at any time, also when no link is left.
 //
 // With it on, an email address says whose Slack account it is: nobody proves
 // that they have both accounts, as they do when they confirm.
@@ -53,6 +55,16 @@ var (
 const autoWho = `u.status = '` + identity.StatusActive + `' AND u.is_guest = 0 AND COALESCE(u.email, '') <> ''
 	AND NOT EXISTS (SELECT 1 FROM inbox_slack_optouts n WHERE n.user_id = u.id)
 	AND LOWER(u.email) NOT IN (SELECT LOWER(o.email) FROM users o WHERE o.status = '` + identity.StatusActive + `' AND o.email IS NOT NULL GROUP BY LOWER(o.email) HAVING COUNT(*) > 1)`
+
+// autoOn says in SQL that an admin still wants it, with the app of a config.
+// Its arguments are autoArgs. It reads the settings where they are stored: the
+// admin can have used another replica.
+const autoOn = `(SELECT COUNT(*) FROM system_settings WHERE key IN (?, ?) AND value = 'true' OR key = ? AND value = ?) = 3`
+
+func (c *config) autoArgs() []any {
+	token, _ := json.Marshal(c.sealed[0]) // as settings stores it
+	return []any{settings.SlackEnabled, settings.SlackAutoConnect, settings.SlackBotToken, string(token)}
+}
 
 func (s *Service) auto() bool { return s.Settings.GetBool(settings.SlackAutoConnect) }
 
@@ -153,19 +165,49 @@ func (s *Service) connectPeople(ctx context.Context, c *config) error {
 
 func (s *Service) quiet(ctx context.Context) bool { return s.inbox.Info(ctx).QuietNow }
 
+// may reports why toolyard may not connect u by itself any more: errOff when
+// an admin turned that off or changed the app that c was read from, and errAsk
+// when something about the person changed, or their claimed link l (nil before
+// the claim) is gone.
+func (s *Service) may(ctx context.Context, c *config, u *identity.User, l *link) error {
+	if err := s.still(c); err != nil {
+		return err
+	}
+	nonce := ""
+	if l != nil {
+		nonce = l.Nonce
+	}
+	var on, person, claimed bool
+	err := s.db.QueryRowContext(ctx, `SELECT `+autoOn+`, EXISTS (SELECT 1 FROM users u WHERE u.id = ? AND u.email = ? AND `+autoWho+`),
+		EXISTS (SELECT 1 FROM inbox_slack_links WHERE user_id = ? AND nonce = ? AND state = ?)`,
+		append(c.autoArgs(), u.ID, u.Email, u.ID, nonce, linkPending)...).Scan(&on, &person, &claimed)
+	switch {
+	case err != nil:
+		return err
+	case !on:
+		return errOff
+	case !person || l != nil && !claimed:
+		return errAsk
+	}
+	return nil
+}
+
 // autoConnect connects a person to the Slack account with their email
 // address, and tells them there. asked: they pressed Connect, so it does not
 // wait for the end of the quiet hours. It returns errAsk when only they can
 // do it.
 func (s *Service) autoConnect(ctx context.Context, all *config, u *identity.User, asked bool) (err error) {
+	// Slack takes its time for each call, so each one first checks that the
+	// person may still be connected.
+	var claimed *link
 	one := *all
-	one.live = func() error {
-		if !s.auto() {
-			return errOff
-		}
-		return s.still(all)
-	}
+	one.live = func() error { return s.may(ctx, all, u, claimed) }
 	c := &one
+	ids, err := s.autoPeople(ctx, u.ID)
+	if err != nil {
+		return err
+	}
+	// Read after the list: a connected person is not in it either.
 	old, err := s.linkOf(ctx, u.ID)
 	if err != nil {
 		return err
@@ -173,9 +215,7 @@ func (s *Service) autoConnect(ctx context.Context, all *config, u *identity.User
 	if old != nil && old.State == linkActive {
 		return nil // connected a moment ago
 	}
-	if ids, err := s.autoPeople(ctx, u.ID); err != nil {
-		return err
-	} else if len(ids) == 0 {
+	if len(ids) == 0 {
 		return errAsk
 	}
 	su, err := s.account(ctx, c, u)
@@ -199,6 +239,7 @@ func (s *Service) autoConnect(ctx context.Context, all *config, u *identity.User
 	} else if !mine {
 		return errBusy
 	}
+	claimed = l
 	defer func() {
 		if err != nil {
 			s.release(ctx, l)
@@ -220,7 +261,7 @@ func (s *Service) autoConnect(ctx context.Context, all *config, u *identity.User
 			return err
 		}
 	}
-	if err := s.activate(ctx, l, u.Email, ts); errors.Is(err, errAsk) || errors.Is(err, errAccountTaken) {
+	if err := s.activate(ctx, all, l, u.Email, ts); errors.Is(err, errAsk) || errors.Is(err, errAccountTaken) {
 		// They said no in this moment, something about them changed, or an
 		// admin turned this off. The message does not stay.
 		_ = s.refuseLink(ctx, l.TeamID, l.SlackUserID, l.Nonce)
@@ -243,6 +284,6 @@ func welcomeMessage(u *identity.User) message {
 		section("toolyard connected this Slack account to the toolyard account *" + esc(flat(accountName(u))) + "*, because both have the same email address.\n\n" +
 			"The Inbox items of that account come here as direct messages, and what you press here decides them: also calls that change something. " +
 			"The Home tab of this app lists what is open.\n\nIf you do not want this, or it is not your toolyard account, press Disconnect. You can connect again on the Toolyard page."),
-		{"type": "actions", "elements": []map[string]any{button(actLinkOff, "Disconnect", "", "")}},
+		{"type": "actions", "elements": []map[string]any{button(actLinkOff, "Disconnect", u.ID, "")}},
 	}}
 }
