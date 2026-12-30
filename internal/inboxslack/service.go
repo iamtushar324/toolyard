@@ -494,6 +494,7 @@ func (s *Service) ask(ctx context.Context, all *config, u *identity.User) error 
 	if err != nil {
 		return err
 	}
+	l.Nonce = askNonce + l.Nonce
 	// The row first: the answer can come back before Slack's reply does.
 	if l.Nonce, err = s.saveLink(ctx, l); err != nil || l.Nonce == "" {
 		return err // no nonce: another replica connected them, or does it now
@@ -551,6 +552,11 @@ func accountName(u *identity.User) string {
 	}
 	return name
 }
+
+// askNonce starts the nonce of a question. The first version had none: its
+// buttons carry the nonce only, so its links are kept longer (clean) and never
+// share their nonce with a later question (saveLink).
+const askNonce = "ask-"
 
 // linkValue is what the buttons of a question carry: its nonce, who it is
 // about, when it ends, and the email address it names. So each button counts

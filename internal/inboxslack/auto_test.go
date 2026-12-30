@@ -658,7 +658,42 @@ func TestAChangeAfterTheQuestion(t *testing.T) {
 	}
 }
 
-// The buttons of a question that the first version sent carry its nonce only.
+// firstVersion turns ada's open question into one that the first version sent,
+// and returns what its buttons carry: the nonce only.
+func (e *testEnv) firstVersion() string {
+	e.t.Helper()
+	const nonce = "a-nonce-only"
+	if _, err := e.db.Exec(`UPDATE inbox_slack_links SET nonce = ? WHERE user_id = ?`, nonce, e.ada.ID); err != nil {
+		e.t.Fatal(err)
+	}
+	return nonce
+}
+
+// A second question replaced the first one in the first version. It still does.
+func TestASecondQuestionAfterTheFirstVersion(t *testing.T) {
+	e := newTestEnv(t)
+	e.configure()
+	if err := e.svc.Connect(e.ctx, e.ada); err != nil {
+		t.Fatal(err)
+	}
+	old := e.firstVersion()
+	e.later(connectTTL - time.Hour)
+	if err := e.svc.Connect(e.ctx, e.ada); err != nil {
+		t.Fatal(err)
+	}
+	second := e.linkNonce("U1")
+	e.later(2 * time.Hour)
+	e.press("U1", actLinkYes, old)
+	if st := e.mine(e.ada); st.State != linkPending {
+		t.Fatalf("the first question, after its end: %+v", st)
+	}
+	e.press("U1", actLinkYes, second)
+	if st := e.mine(e.ada); st.State != linkActive {
+		t.Fatalf("the second question: %+v", st)
+	}
+}
+
+// Its buttons work as they did, and its no counts at any time.
 func TestAQuestionOfTheFirstVersion(t *testing.T) {
 	const after = connectTTL + time.Hour
 	for name, c := range map[string]struct {
@@ -670,6 +705,7 @@ func TestAQuestionOfTheFirstVersion(t *testing.T) {
 		"connect":                         {false, connectTTL - time.Hour, actLinkYes, true},
 		"connect, too late":               {false, after, actLinkYes, false},
 		"no":                              {true, time.Hour, actLinkNo, false},
+		"no, too late":                    {false, after, actLinkNo, false},
 		"no, after toolyard connected it": {true, after, actLinkNo, false},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -679,11 +715,12 @@ func TestAQuestionOfTheFirstVersion(t *testing.T) {
 			if err := e.svc.Connect(e.ctx, e.ada); err != nil {
 				t.Fatal(err)
 			}
-			nonce, _, _, _ := readLinkValue(e.linkNonce("U1"))
+			nonce := e.firstVersion()
 			if err := e.svc.SetAutoConnect(e.ctx, c.auto); err != nil {
 				t.Fatal(err)
 			}
 			e.later(c.after)
+			e.svc.clean(e.ctx)
 			connected := e.mine(e.ada).State == linkActive
 			if connected != (c.auto && c.after == after) {
 				t.Fatalf("before the press: %+v", e.mine(e.ada))
@@ -701,6 +738,9 @@ func TestAQuestionOfTheFirstVersion(t *testing.T) {
 				t.Fatalf("audit: %s", e.log())
 			}
 			if c.press == actLinkNo {
+				if err := e.svc.SetAutoConnect(e.ctx, true); err != nil {
+					t.Fatal(err)
+				}
 				e.neverAda()
 			}
 		})

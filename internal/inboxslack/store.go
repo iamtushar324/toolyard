@@ -72,7 +72,7 @@ func (s *Service) linkBy(ctx context.Context, teamID, slackUserID string) (*link
 // when it ends itself. It returns "" when no question may go out: the person is
 // connected, or autoConnect has them now.
 func (s *Service) saveLink(ctx context.Context, l *link) (nonce string, err error) {
-	const same = `inbox_slack_links.nonce NOT LIKE '` + autoNonce + `%' AND inbox_slack_links.nonce_expires_at > ? AND inbox_slack_links.team_id = excluded.team_id
+	const same = `inbox_slack_links.nonce LIKE '` + askNonce + `%' AND inbox_slack_links.nonce_expires_at > ? AND inbox_slack_links.team_id = excluded.team_id
 		AND inbox_slack_links.slack_user_id = excluded.slack_user_id AND inbox_slack_links.channel_id = excluded.channel_id`
 	now := s.now().UnixMilli()
 	err = s.db.QueryRowContext(ctx, `INSERT INTO inbox_slack_links(user_id, team_id, slack_user_id, slack_name, channel_id, state, nonce, nonce_expires_at, created_at)
