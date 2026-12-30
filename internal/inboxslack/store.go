@@ -156,7 +156,7 @@ func (s *Service) release(ctx context.Context, l *link) {
 }
 
 // activate makes the pending link l of autoConnect active, now that the
-// person has the message ts about it. It returns errChanged when toolyard may
+// person has the message ts about it. It returns errStopped when toolyard may
 // not connect them any more: they said no, are blocked, or have another email
 // address than the one their Slack account was found by, or an admin turned it
 // off or changed the app that c was read from.
@@ -174,7 +174,7 @@ func (s *Service) activate(ctx context.Context, c *config, l *link, email, ts st
 	if n, err := res.RowsAffected(); err != nil {
 		return err
 	} else if n == 0 {
-		return errChanged
+		return errStopped
 	}
 	return nil
 }

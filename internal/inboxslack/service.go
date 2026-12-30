@@ -205,7 +205,7 @@ func (c *config) appArgs() []any {
 
 // may is asked before each call to Slack that is about connecting u, by itself
 // (auto) or with a question. It returns errOff when an admin turned that off
-// or changed the app that c was read from, and errChanged when u is not as
+// or changed the app that c was read from, and errStopped when u is not as
 // the try began, or its stored link l (nil before that) is gone.
 func (s *Service) may(ctx context.Context, c *config, u *identity.User, l *link, auto bool) error {
 	if err := s.still(c); err != nil {
@@ -229,7 +229,7 @@ func (s *Service) may(ctx context.Context, c *config, u *identity.User, l *link,
 	case !app:
 		return errOff
 	case !person || l != nil && !stored:
-		return errChanged
+		return errStopped
 	}
 	return nil
 }

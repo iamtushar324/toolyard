@@ -45,8 +45,8 @@ const (
 var (
 	// errAsk says that toolyard may not connect this person by itself.
 	errAsk = errors.New("this person must confirm in Slack")
-	// errChanged ends a try: the person is not as it began.
-	errChanged = errors.New("your toolyard account, or its connection to Slack, changed in this moment. Look at it, and press Connect again if you want it")
+	// errStopped ends a try: the person is not as it began.
+	errStopped = errors.New("your toolyard account, or its connection to Slack, changed in this moment. Look at it, and press Connect again if you want it")
 	// errBusy says that another try connects this person now.
 	errBusy  = errors.New("this person is being connected")
 	errQuiet = errors.New("the quiet hours began")
@@ -145,7 +145,7 @@ func (s *Service) connectPeople(ctx context.Context, c *config) error {
 		if ctx.Err() != nil || s.hold(err) {
 			return err
 		}
-		known := errors.Is(err, errNoAccount) || errors.Is(err, errAsk) || errors.Is(err, errChanged) || errors.Is(err, errAccountTaken) || errors.Is(err, errNotConnected)
+		known := errors.Is(err, errNoAccount) || errors.Is(err, errAsk) || errors.Is(err, errStopped) || errors.Is(err, errAccountTaken) || errors.Is(err, errNotConnected)
 		wait := autoRetry
 		if !known {
 			wait = maxWait
@@ -232,7 +232,7 @@ func (s *Service) autoConnect(ctx context.Context, all *config, u *identity.User
 			return err
 		}
 	}
-	if err := s.activate(ctx, all, l, u.Email, ts); errors.Is(err, errChanged) || errors.Is(err, errAccountTaken) {
+	if err := s.activate(ctx, all, l, u.Email, ts); errors.Is(err, errStopped) || errors.Is(err, errAccountTaken) {
 		// They said no in this moment, something about them changed, or an
 		// admin turned this off. The message does not stay.
 		_ = s.refuseLink(ctx, l.TeamID, l.SlackUserID, l.Nonce)
