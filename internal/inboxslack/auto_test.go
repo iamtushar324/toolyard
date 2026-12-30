@@ -346,19 +346,20 @@ func TestAPersonWhoSaidNoStaysDisconnected(t *testing.T) {
 			t.Fatalf("the question was taken away, or the others wait: %+v %+v", a, b)
 		}
 		e.press("U1", actLinkNo, no)
-		if got := words(e.newest("D-U1")); !strings.Contains(got, "was not connected") {
+		if got := words(e.newest("D-U1")); !strings.Contains(got, "is not connected") {
 			t.Fatalf("the answer: %s", got)
 		}
 		never(e)
-		// The same button after they connected on the page does not claim that
-		// they are not connected.
-		if err := e.svc.Connect(e.ctx, e.ada); err != nil {
-			t.Fatal(err)
+		// They connect on the page, and press the same button after that: it is
+		// their newest word.
+		if err := e.svc.Connect(e.ctx, e.ada); err != nil || e.mine(e.ada).State != linkActive {
+			t.Fatalf("connect: %v %+v", err, e.mine(e.ada))
 		}
 		e.press("U1", actLinkNo, no)
-		if got := words(e.newest("D-U1")); !strings.Contains(got, "out of date") || e.mine(e.ada).State != linkActive {
-			t.Fatalf("an old button: %s %+v", got, e.mine(e.ada))
+		if got := words(e.newest("D-U1")); !strings.Contains(got, "is not connected") || !strings.Contains(e.log(), "disconnect ada@example.com") {
+			t.Fatalf("an old button: %s, audit %s", got, e.log())
 		}
+		never(e)
 	})
 	t.Run("in the message, before the answer of Slack arrived", func(t *testing.T) {
 		e := newTestEnv(t)
