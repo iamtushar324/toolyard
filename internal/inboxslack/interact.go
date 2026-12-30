@@ -260,9 +260,8 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 	_, off := s.config()
 	nonce, userID, expires, email := readLinkValue(a.Value)
 	if a.ActionID == actLinkNo {
-		// The question can be older than its link: the button names its person.
-		_, counts, err := s.forget(ctx, userID, `team_id = ? AND slack_user_id = ? AND state = ? AND (nonce = ? AND nonce <> '' OR user_id = ?)`,
-			in.teamID(), in.User.ID, linkPending, nonce, userID)
+		// The question can be older than their connection: this no is newer.
+		_, counts, err := s.sayNo(ctx, in, userID, nonce)
 		if err != nil {
 			return err
 		}
@@ -272,7 +271,7 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 		if !counts {
 			return replace(outOfDate)
 		}
-		return replace("This Slack account was not connected to toolyard.")
+		return replace("This Slack account is not connected to toolyard.")
 	}
 	if off != nil {
 		return off
@@ -280,7 +279,7 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 	if expires <= s.now().UnixMilli() {
 		nonce = ""
 	}
-	l, err := s.confirmLink(ctx, in.teamID(), in.User.ID, nonce, email)
+	l, err := s.confirmLink(ctx, c, in.teamID(), in.User.ID, nonce, email)
 	if errors.Is(err, errAccountTaken) {
 		return replace(sentence(err.Error()))
 	}
@@ -315,13 +314,36 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 
 const outOfDate = "This message is out of date. The Toolyard page shows whether this Slack account is connected."
 
+// sayNo ends the connection of the Slack account that pressed a button with
+// the person userID whom its message names, or stops what would come. A button
+// from before they carried a person has only the nonce of its question. It
+// returns what forget returns.
+func (s *Service) sayNo(ctx context.Context, in *interaction, userID, nonce string) (gone []*link, counts bool, err error) {
+	gone, counts, err = s.forget(ctx, userID, `team_id = ? AND slack_user_id = ? AND (user_id = ? OR state = ? AND nonce = ? AND nonce <> '')`,
+		in.teamID(), in.User.ID, userID, linkPending, nonce)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, l := range gone {
+		if l.State != linkActive {
+			continue
+		}
+		u, err := s.User(ctx, l.UserID)
+		if err != nil {
+			return nil, false, err
+		}
+		s.linkChanged(ctx, u, "disconnect", l)
+	}
+	return gone, counts, nil
+}
+
 // answerWelcome handles the Disconnect button of the message that says that
 // toolyard connected this account to the person userID. It can come before the
 // link is active, or when none is left: then it stops what would come. When the
 // account belongs to somebody else now, theirs stays. Only the person of a
 // direct message can press its buttons.
 func (s *Service) answerWelcome(ctx context.Context, c *config, in *interaction, userID string, say func(title, text, url string) error) error {
-	gone, counts, err := s.forget(ctx, userID, `team_id = ? AND slack_user_id = ? AND user_id = ?`, in.teamID(), in.User.ID, userID)
+	gone, counts, err := s.sayNo(ctx, in, userID, "")
 	if err != nil {
 		return say("Toolyard", explain(err), "")
 	}
@@ -331,15 +353,6 @@ func (s *Service) answerWelcome(ctx context.Context, c *config, in *interaction,
 			text += " toolyard does not connect it by itself."
 		}
 		return say("Toolyard", text, "")
-	}
-	for _, l := range gone {
-		u, err := s.User(ctx, l.UserID)
-		if err != nil {
-			return err
-		}
-		if l.State == linkActive {
-			s.linkChanged(ctx, u, "disconnect", l)
-		}
 	}
 	if _, err := s.config(); err != nil {
 		return nil // nothing is sent while the channel is off

@@ -53,10 +53,10 @@ var (
 )
 
 // autoWho says in SQL that toolyard may connect the person u by itself. Two
-// people here with one email address are never connected by it: it does not
-// say whose Slack account it is.
+// people here with one email address, blocked or not, are never connected by
+// it: it does not say whose Slack account it is.
 const autoWho = askWho + ` AND u.is_guest = 0 AND COALESCE(u.email, '') <> ''
-	AND LOWER(u.email) NOT IN (SELECT LOWER(o.email) FROM users o WHERE o.status = '` + identity.StatusActive + `' AND o.email IS NOT NULL GROUP BY LOWER(o.email) HAVING COUNT(*) > 1)`
+	AND LOWER(u.email) NOT IN (SELECT LOWER(o.email) FROM users o WHERE o.email IS NOT NULL GROUP BY LOWER(o.email) HAVING COUNT(*) > 1)`
 
 // autoOn is appOn, and an admin still wants toolyard to connect people by
 // itself. Its arguments are autoArgs.

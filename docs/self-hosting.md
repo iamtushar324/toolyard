@@ -979,9 +979,9 @@ confirm in Slack:
 - people whose **Connect** message from before still waits for an answer.
 
 A person who presses **Disconnect** or **Do not connect** stays disconnected
-until they press **Connect Slack** themselves. toolyard remembers that when you
-remove the Slack app too. Turning the switch off connects nobody new, and
-disconnects nobody.
+until they press **Connect Slack** themselves. Both buttons count in an older
+message too. toolyard remembers this also when you remove the Slack app.
+Turning the switch off connects nobody new, and disconnects nobody.
 
 **What you accept with it.** The email address alone says whose Slack account
 it is: nobody proves that they have both accounts. Whoever can use an

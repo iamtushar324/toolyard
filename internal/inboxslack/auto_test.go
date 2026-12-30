@@ -164,22 +164,26 @@ func TestWhoIsNotConnectedWithoutAPress(t *testing.T) {
 	}{
 		"a guest here":              {change: func(e *testEnv) { e.set(e.bob.ID, "is_guest", 1) }, connect: linkPending},
 		"the address of two people": {change: func(e *testEnv) { e.set(e.ada.ID, "email", "Bob@example.com") }, connect: linkPending},
-		"no address here":           {change: func(e *testEnv) { e.set(e.bob.ID, "email", nil) }, refused: "no email address"},
-		"no Slack account":          {change: func(e *testEnv) { delete(e.slack.users, "bob@example.com") }, auto: true, refused: "no active account"},
-		"a deleted account":         {change: slackSays("deleted", true), auto: true, refused: "no active account"},
-		"a bot":                     {change: slackSays("is_bot", true), auto: true, refused: "no active account"},
-		"a guest in Slack":          {change: slackSays("is_restricted", true), auto: true, connect: linkPending},
-		"a guest of one channel":    {change: slackSays("is_ultra_restricted", true), auto: true, connect: linkPending},
-		"somebody from outside":     {change: slackSays("is_stranger", true), auto: true, connect: linkPending},
-		"another workspace":         {change: slackSays("team_id", "T9"), auto: true, connect: linkPending},
-		"an unconfirmed address":    {change: slackSays("is_email_confirmed", false), auto: true, connect: linkPending},
-		"an outside member":         {change: slackSays("is_external", true), auto: true, connect: linkPending},
-		"no word on a guest":        {change: slackLeavesOut("is_restricted"), auto: true, connect: linkPending},
-		"null for one channel":      {change: slackSays("is_ultra_restricted", nil), auto: true, connect: linkPending},
-		"no word on the address":    {change: slackLeavesOut("is_email_confirmed"), auto: true, connect: linkPending},
-		"null for the address":      {change: slackSays("is_email_confirmed", nil), auto: true, connect: linkPending},
-		"no word on the workspace":  {change: slackLeavesOut("team_id"), auto: true, connect: linkPending},
-		"another address in Slack":  {change: slackSays("profile", map[string]any{"email": "rob@example.com"}), auto: true, connect: linkPending},
+		"and one of them is blocked": {change: func(e *testEnv) {
+			e.set(e.ada.ID, "email", "Bob@example.com")
+			e.set(e.ada.ID, "status", identity.StatusBlocked)
+		}, connect: linkPending},
+		"no address here":          {change: func(e *testEnv) { e.set(e.bob.ID, "email", nil) }, refused: "no email address"},
+		"no Slack account":         {change: func(e *testEnv) { delete(e.slack.users, "bob@example.com") }, auto: true, refused: "no active account"},
+		"a deleted account":        {change: slackSays("deleted", true), auto: true, refused: "no active account"},
+		"a bot":                    {change: slackSays("is_bot", true), auto: true, refused: "no active account"},
+		"a guest in Slack":         {change: slackSays("is_restricted", true), auto: true, connect: linkPending},
+		"a guest of one channel":   {change: slackSays("is_ultra_restricted", true), auto: true, connect: linkPending},
+		"somebody from outside":    {change: slackSays("is_stranger", true), auto: true, connect: linkPending},
+		"another workspace":        {change: slackSays("team_id", "T9"), auto: true, connect: linkPending},
+		"an unconfirmed address":   {change: slackSays("is_email_confirmed", false), auto: true, connect: linkPending},
+		"an outside member":        {change: slackSays("is_external", true), auto: true, connect: linkPending},
+		"no word on a guest":       {change: slackLeavesOut("is_restricted"), auto: true, connect: linkPending},
+		"null for one channel":     {change: slackSays("is_ultra_restricted", nil), auto: true, connect: linkPending},
+		"no word on the address":   {change: slackLeavesOut("is_email_confirmed"), auto: true, connect: linkPending},
+		"null for the address":     {change: slackSays("is_email_confirmed", nil), auto: true, connect: linkPending},
+		"no word on the workspace": {change: slackLeavesOut("team_id"), auto: true, connect: linkPending},
+		"another address in Slack": {change: slackSays("profile", map[string]any{"email": "rob@example.com"}), auto: true, connect: linkPending},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newTestEnv(t)
@@ -398,7 +402,7 @@ func TestAPersonWhoSaidNoStaysDisconnected(t *testing.T) {
 }
 
 // The no on a message that Slack kept counts, also when toolyard has no record
-// of the message any more.
+// of the message any more, or connected the person after it.
 func TestANoCountsWithoutALink(t *testing.T) {
 	setUpAgain := func(e *testEnv) {
 		if err := e.svc.Remove(e.ctx); err != nil {
@@ -436,6 +440,20 @@ func TestANoCountsWithoutALink(t *testing.T) {
 				e.t.Fatal("no error")
 			}
 		},
+		"a question without an answer, and connected after it": func(e *testEnv) {
+			e.configure()
+			e.slack.failNext("chat.postMessage", "done:hangup")
+			if err := e.svc.Connect(e.ctx, e.ada); err == nil {
+				e.t.Fatal("no error")
+			}
+			if err := e.svc.SetAutoConnect(e.ctx, true); err != nil {
+				e.t.Fatal(err)
+			}
+			e.later(autoClaim + time.Minute)
+			if st := e.mine(e.ada); st.State != linkActive {
+				e.t.Fatalf("not connected: %+v", st)
+			}
+		},
 		"an old question": func(e *testEnv) {
 			e.configure()
 			if err := e.svc.Connect(e.ctx, e.ada); err != nil {
@@ -449,11 +467,14 @@ func TestANoCountsWithoutALink(t *testing.T) {
 			e := newTestEnv(t)
 			delete(e.slack.users, "bob@example.com")
 			before(e)
-			no := actLinkNo
-			if elements(e.newest("D-U1"))[no] == nil {
+			no, connected := actLinkNo, e.mine(e.ada).State == linkActive
+			if elements(e.slack.shown("D-U1")[0])[no] == nil {
 				no = actLinkOff
 			}
 			e.pressIt("U1", 0, no)
+			if connected && !strings.Contains(e.log(), "disconnect") {
+				t.Fatalf("audit: %s", e.log())
+			}
 			if err := e.svc.SetAutoConnect(e.ctx, true); err != nil {
 				t.Fatal(err)
 			}
@@ -569,6 +590,7 @@ func TestEachQuestionHasItsOwnEnd(t *testing.T) {
 		"the first, after a second one":  {"", 2 * time.Hour, 0, false},
 		"the second":                     {"", 23 * time.Hour, 1, true},
 		"the second, too late":           {"", 25 * time.Hour, 1, false},
+		"the second, its answer lost":    {"done:hangup", 23 * time.Hour, 1, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newTestEnv(t)
@@ -632,6 +654,23 @@ func TestAChangeAfterTheQuestion(t *testing.T) {
 				t.Fatalf("%+v %v, audit %s", l, err, e.log())
 			}
 		})
+	}
+}
+
+// An admin turned the channel off on another replica. The press on Connect that
+// arrives here a moment later connects nobody.
+func TestAPressAfterTheChannelWentOff(t *testing.T) {
+	e := newTestEnv(t)
+	e.configure()
+	if err := e.svc.Connect(e.ctx, e.ada); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.another().SetEnabled(e.ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	e.pressIt("U1", 0, actLinkYes)
+	if st := e.mine(e.ada); st.State != linkPending || e.log() != "" {
+		t.Fatalf("connected: %+v, audit %s", st, e.log())
 	}
 }
 

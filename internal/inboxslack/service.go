@@ -503,7 +503,7 @@ func (s *Service) ask(ctx context.Context, all *config, u *identity.User) error 
 	if err != nil {
 		return err // the row stays: Slack can have the question all the same
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE inbox_slack_links SET confirm_ts = ?, nonce_expires_at = ? WHERE user_id = ? AND nonce = ?`, ts, l.NonceExpires, u.ID, l.Nonce)
+	_, err = s.db.ExecContext(ctx, `UPDATE inbox_slack_links SET confirm_ts = ? WHERE user_id = ? AND nonce = ?`, ts, u.ID, l.Nonce)
 	return err
 }
 

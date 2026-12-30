@@ -67,9 +67,10 @@ func (s *Service) linkBy(ctx context.Context, teamID, slackUserID string) (*link
 }
 
 // saveLink stores the pending link l of a question, and returns its nonce.
-// While an earlier question to the same Slack account is open, the link stays
-// as it is, with its nonce: the buttons of both work. It returns "" when no
-// question may go out: the person is connected, or autoConnect has them now.
+// While an earlier question to the same Slack account is open, the link keeps
+// its nonce and ends with the new one: the buttons of both work, and each says
+// when it ends itself. It returns "" when no question may go out: the person is
+// connected, or autoConnect has them now.
 func (s *Service) saveLink(ctx context.Context, l *link) (nonce string, err error) {
 	const same = `inbox_slack_links.nonce NOT LIKE '` + autoNonce + `%' AND inbox_slack_links.nonce_expires_at > ? AND inbox_slack_links.team_id = excluded.team_id
 		AND inbox_slack_links.slack_user_id = excluded.slack_user_id AND inbox_slack_links.channel_id = excluded.channel_id`
@@ -79,11 +80,11 @@ func (s *Service) saveLink(ctx context.Context, l *link) (nonce string, err erro
 		ON CONFLICT(user_id) DO UPDATE SET team_id = excluded.team_id, slack_user_id = excluded.slack_user_id, slack_name = excluded.slack_name, channel_id = excluded.channel_id,
 			nonce = CASE WHEN `+same+` THEN inbox_slack_links.nonce ELSE excluded.nonce END,
 			confirm_ts = CASE WHEN `+same+` THEN inbox_slack_links.confirm_ts ELSE '' END,
-			nonce_expires_at = CASE WHEN `+same+` THEN inbox_slack_links.nonce_expires_at ELSE excluded.nonce_expires_at END,
+			nonce_expires_at = excluded.nonce_expires_at,
 			created_at = CASE WHEN `+same+` THEN inbox_slack_links.created_at ELSE excluded.created_at END
 		WHERE inbox_slack_links.state = excluded.state AND (inbox_slack_links.nonce NOT LIKE '`+autoNonce+`%' OR inbox_slack_links.nonce_expires_at <= ?)
 		RETURNING nonce`,
-		l.UserID, l.TeamID, l.SlackUserID, l.SlackName, l.ChannelID, linkPending, l.Nonce, l.NonceExpires, l.CreatedAt, now, now, now, now, now).Scan(&nonce)
+		l.UserID, l.TeamID, l.SlackUserID, l.SlackName, l.ChannelID, linkPending, l.Nonce, l.NonceExpires, l.CreatedAt, now, now, now, now).Scan(&nonce)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -104,16 +105,18 @@ var errAccountTaken = errors.New("this Slack account is already connected to ano
 
 // confirmLink makes the pending link with this nonce active. Only the Slack
 // account that the Connect message went to can confirm it, for an active person
-// who still has the email address that the message names.
-func (s *Service) confirmLink(ctx context.Context, teamID, slackUserID, nonce, email string) (*link, error) {
+// who still has the email address that the message names, while the channel is
+// on with the app that c was read from.
+func (s *Service) confirmLink(ctx context.Context, c *config, teamID, slackUserID, nonce, email string) (*link, error) {
 	if nonce == "" {
 		return nil, nil
 	}
 	now := s.now().UnixMilli()
 	res, err := s.db.ExecContext(ctx, `UPDATE inbox_slack_links SET state = ?, nonce = '', nonce_expires_at = 0, confirmed_at = ?
 		WHERE team_id = ? AND slack_user_id = ? AND nonce = ? AND nonce_expires_at > ? AND state = ?
-			AND EXISTS (SELECT 1 FROM users u WHERE u.id = inbox_slack_links.user_id AND u.status = ? AND u.email = ?)`,
-		linkActive, now, teamID, slackUserID, nonce, now, linkPending, identity.StatusActive, email)
+			AND EXISTS (SELECT 1 FROM users u WHERE u.id = inbox_slack_links.user_id AND u.status = ? AND u.email = ?)
+			AND `+appOn,
+		append([]any{linkActive, now, teamID, slackUserID, nonce, now, linkPending, identity.StatusActive, email}, c.appArgs()...)...)
 	if store.IsUniqueViolation(err) {
 		return nil, errAccountTaken
 	}
