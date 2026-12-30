@@ -189,10 +189,12 @@ type slackUser struct {
 	RealName string `json:"real_name"`
 	Deleted  bool   `json:"deleted"`
 	IsBot    bool   `json:"is_bot"`
-	// Guests of the workspace, and people of another one.
-	Restricted      bool  `json:"is_restricted"`
-	UltraRestricted bool  `json:"is_ultra_restricted"`
+	// Guests of the workspace, and people of another one. nil: Slack did not
+	// say it.
+	Restricted      *bool `json:"is_restricted"`
+	UltraRestricted *bool `json:"is_ultra_restricted"`
 	Stranger        bool  `json:"is_stranger"`
+	External        bool  `json:"is_external"`
 	EmailConfirmed  *bool `json:"is_email_confirmed"`
 	Profile         struct {
 		DisplayName string `json:"display_name"`
@@ -200,11 +202,13 @@ type slackUser struct {
 	} `json:"profile"`
 }
 
-// full reports whether this is a full member of the workspace who confirmed
-// this email address.
+// full reports whether Slack says that this is a full member of the
+// workspace who confirmed this email address. What Slack leaves out counts
+// as no.
 func (u *slackUser) full(teamID, email string) bool {
-	return !u.Restricted && !u.UltraRestricted && !u.Stranger && (u.TeamID == "" || u.TeamID == teamID) &&
-		(u.EmailConfirmed == nil || *u.EmailConfirmed) && (u.Profile.Email == "" || identity.EmailEqual(u.Profile.Email, email))
+	says := func(v *bool, want bool) bool { return v != nil && *v == want }
+	return says(u.Restricted, false) && says(u.UltraRestricted, false) && says(u.EmailConfirmed, true) && !u.Stranger && !u.External &&
+		u.TeamID == teamID && (u.Profile.Email == "" || identity.EmailEqual(u.Profile.Email, email))
 }
 
 func (u *slackUser) label() string {

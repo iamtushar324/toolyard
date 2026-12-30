@@ -35,17 +35,24 @@ const (
 	// autoNonce starts the nonce of a link that waits for the message to the
 	// person, not for a press.
 	autoNonce = "auto-"
+	// autoClaim is how long one try has a person for itself (claim).
+	autoClaim = 2 * time.Minute
 )
 
-// errAsk says that toolyard may not connect this person by itself.
-var errAsk = errors.New("this person must confirm in Slack")
+var (
+	// errAsk says that toolyard may not connect this person by itself.
+	errAsk = errors.New("this person must confirm in Slack")
+	// errBusy says that another try connects this person now.
+	errBusy  = errors.New("this person is being connected")
+	errQuiet = errors.New("the quiet hours began")
+)
 
 // autoWho says in SQL that toolyard may connect the person u by itself. Two
 // people here with one email address are never connected by it: it does not
 // say whose Slack account it is.
 const autoWho = `u.status = '` + identity.StatusActive + `' AND u.is_guest = 0 AND COALESCE(u.email, '') <> ''
 	AND NOT EXISTS (SELECT 1 FROM inbox_slack_optouts n WHERE n.user_id = u.id)
-	AND NOT EXISTS (SELECT 1 FROM users o WHERE o.id <> u.id AND o.status = u.status AND LOWER(o.email) = LOWER(u.email))`
+	AND LOWER(u.email) NOT IN (SELECT LOWER(o.email) FROM users o WHERE o.status = '` + identity.StatusActive + `' AND o.email IS NOT NULL GROUP BY LOWER(o.email) HAVING COUNT(*) > 1)`
 
 func (s *Service) auto() bool { return s.Settings.GetBool(settings.SlackAutoConnect) }
 
@@ -72,9 +79,12 @@ func (s *Service) autoNow() {
 }
 
 // autoPeople are the people whom toolyard may connect by itself and who are
-// not connected. only, when set, is the one person to look at.
+// not connected. An open question in Slack comes first: nobody is in the list
+// whose Connect message waits for an answer. only, when set, is the one person
+// to look at.
 func (s *Service) autoPeople(ctx context.Context, only string) ([]string, error) {
-	where, args := autoWho+` AND NOT EXISTS (SELECT 1 FROM inbox_slack_links l WHERE l.user_id = u.id AND l.state = ?)`, []any{linkActive}
+	where := autoWho + ` AND NOT EXISTS (SELECT 1 FROM inbox_slack_links l WHERE l.user_id = u.id AND (l.state = ? OR l.nonce NOT LIKE ? AND l.nonce_expires_at > ?))`
+	args := []any{linkActive, autoNonce + "%", s.now().UnixMilli()}
 	if only != "" {
 		where, args = where+` AND u.id = ?`, append(args, only)
 	}
@@ -105,17 +115,22 @@ func (s *Service) connectPeople(ctx context.Context, c *config) error {
 	}
 	s.mu.Lock()
 	ids = slices.DeleteFunc(ids, func(id string) bool { return s.now().Before(s.autoAt[id]) })
+	// Who was never looked for comes first, then who waits longest.
+	slices.SortStableFunc(ids, func(a, b string) int { return s.autoAt[a].Compare(s.autoAt[b]) })
 	s.mu.Unlock()
-	if len(ids) == 0 || s.inbox.Info(ctx).QuietNow {
+	if len(ids) == 0 || s.quiet(ctx) {
 		return nil
 	}
 	for _, id := range ids[:min(len(ids), autoPerPass)] {
 		u, err := s.active(ctx, id)
 		if err == nil {
-			err = s.autoConnect(ctx, c, u)
+			err = s.autoConnect(ctx, c, u, false)
 		}
-		if err == nil {
+		if err == nil || errors.Is(err, errBusy) {
 			continue
+		}
+		if errors.Is(err, errQuiet) {
+			return nil
 		}
 		if ctx.Err() != nil || s.hold(err) {
 			return err
@@ -136,19 +151,21 @@ func (s *Service) connectPeople(ctx context.Context, c *config) error {
 	return nil
 }
 
+func (s *Service) quiet(ctx context.Context) bool { return s.inbox.Info(ctx).QuietNow }
+
 // autoConnect connects a person to the Slack account with their email
-// address, and tells them there. It returns errAsk when only they can do it.
-func (s *Service) autoConnect(ctx context.Context, c *config, u *identity.User) error {
-	s.connecting.Lock()
-	defer s.connecting.Unlock()
-	one := *c
+// address, and tells them there. asked: they pressed Connect, so it does not
+// wait for the end of the quiet hours. It returns errAsk when only they can
+// do it.
+func (s *Service) autoConnect(ctx context.Context, all *config, u *identity.User, asked bool) (err error) {
+	one := *all
 	one.live = func() error {
 		if !s.auto() {
 			return errOff
 		}
-		return s.still(&one)
+		return s.still(all)
 	}
-	c = &one
+	c := &one
 	old, err := s.linkOf(ctx, u.ID)
 	if err != nil {
 		return err
@@ -172,30 +189,42 @@ func (s *Service) autoConnect(ctx context.Context, c *config, u *identity.User) 
 	if err != nil {
 		return err
 	}
-	l.Nonce = autoNonce + l.Nonce
-	ts := ""
-	if old != nil && old.auto() && old.ChannelID == l.ChannelID {
-		// An earlier try. Slack can have its message although the answer got
-		// lost: a second one would only confuse.
+	l.Nonce, l.NonceExpires = autoNonce+l.Nonce, s.now().Add(autoClaim).UnixMilli()
+	again := old != nil && old.auto() && old.ChannelID == l.ChannelID
+	if again {
 		l.Nonce, l.CreatedAt = old.Nonce, old.CreatedAt
+	}
+	if mine, err := s.claim(ctx, l); err != nil {
+		return err
+	} else if !mine {
+		return errBusy
+	}
+	defer func() {
+		if err != nil {
+			s.release(ctx, l)
+		}
+	}()
+	ts := ""
+	if again {
+		// Slack can have the message of the earlier try although its answer
+		// got lost: a second one would only confuse.
 		if ts, err = c.findMessage(ctx, l.ChannelID, l.Nonce, time.UnixMilli(l.CreatedAt).Add(-clockSkew)); err != nil {
 			return err
 		}
 	}
-	if err := s.saveLink(ctx, *l); err != nil {
-		return err
-	}
 	if ts == "" {
+		if !asked && s.quiet(ctx) {
+			return errQuiet
+		}
 		if ts, err = c.postMessage(ctx, l.ChannelID, l.Nonce, welcomeMessage(u)); err != nil {
 			return err
 		}
 	}
 	if err := s.activate(ctx, l, u.Email, ts); errors.Is(err, errAsk) || errors.Is(err, errAccountTaken) {
-		// They said no in this moment, or something about them changed.
+		// They said no in this moment, something about them changed, or an
+		// admin turned this off. The message does not stay.
 		_ = s.refuseLink(ctx, l.TeamID, l.SlackUserID, l.Nonce)
-		_ = c.updateMessage(ctx, l.ChannelID, ts, message{Text: "This message is out of date", Blocks: []block{
-			section("This message is out of date. The Toolyard page shows whether this Slack account is connected."),
-		}})
+		_ = all.updateMessage(ctx, l.ChannelID, ts, message{Text: "This message is out of date", Blocks: []block{section(outOfDate)}})
 		return err
 	} else if err != nil {
 		return err

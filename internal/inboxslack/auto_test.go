@@ -1,12 +1,15 @@
 package inboxslack
 
 import (
+	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tusharbhardwaj/toolyard/internal/identity"
 	"github.com/tusharbhardwaj/toolyard/internal/inbox"
+	"github.com/tusharbhardwaj/toolyard/internal/settings"
 )
 
 // configureAuto sets the app up and lets toolyard connect the members.
@@ -32,6 +35,28 @@ func (e *testEnv) mine(u *identity.User) MyStatus {
 		e.t.Fatal(err)
 	}
 	return st
+}
+
+// another is the same gateway on a second replica: the same database, and a
+// memory of its own.
+func (e *testEnv) another() *Service {
+	e.t.Helper()
+	o := e.svc.Options
+	var err error
+	if o.Settings, err = settings.New(e.ctx, e.db); err != nil {
+		e.t.Fatal(err)
+	}
+	return New(o)
+}
+
+// during runs f once, while Slack has the next message in its hands.
+func (e *testEnv) during(f func()) {
+	var ran atomic.Bool
+	e.slack.onCall = func(method string) {
+		if method == "chat.postMessage" && ran.CompareAndSwap(false, true) {
+			f()
+		}
+	}
 }
 
 func (e *testEnv) set(user, column string, value any) {
@@ -105,6 +130,9 @@ func TestWhoIsNotConnectedWithoutAPress(t *testing.T) {
 	slackSays := func(key string, value any) func(*testEnv) {
 		return func(e *testEnv) { e.slack.users["bob@example.com"][key] = value }
 	}
+	slackLeavesOut := func(key string) func(*testEnv) {
+		return func(e *testEnv) { delete(e.slack.users["bob@example.com"], key) }
+	}
 	for name, c := range map[string]struct {
 		change func(*testEnv)
 		// auto: toolyard would connect them, and Slack does not know them.
@@ -124,6 +152,12 @@ func TestWhoIsNotConnectedWithoutAPress(t *testing.T) {
 		"somebody from outside":     {change: slackSays("is_stranger", true), auto: true, connect: linkPending},
 		"another workspace":         {change: slackSays("team_id", "T9"), auto: true, connect: linkPending},
 		"an unconfirmed address":    {change: slackSays("is_email_confirmed", false), auto: true, connect: linkPending},
+		"an outside member":         {change: slackSays("is_external", true), auto: true, connect: linkPending},
+		"no word on a guest":        {change: slackLeavesOut("is_restricted"), auto: true, connect: linkPending},
+		"null for one channel":      {change: slackSays("is_ultra_restricted", nil), auto: true, connect: linkPending},
+		"no word on the address":    {change: slackLeavesOut("is_email_confirmed"), auto: true, connect: linkPending},
+		"null for the address":      {change: slackSays("is_email_confirmed", nil), auto: true, connect: linkPending},
+		"no word on the workspace":  {change: slackLeavesOut("team_id"), auto: true, connect: linkPending},
 		"another address in Slack":  {change: slackSays("profile", map[string]any{"email": "rob@example.com"}), auto: true, connect: linkPending},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -190,6 +224,22 @@ func TestALaterSlackAccountIsFound(t *testing.T) {
 	e.later(autoRetry)
 	if st := e.mine(e.bob); st.State != linkActive {
 		t.Fatalf("%+v", st)
+	}
+}
+
+// Many people without a Slack account do not keep a later one waiting.
+func TestEverybodyGetsATurn(t *testing.T) {
+	e := newTestEnv(t)
+	for i := range 4 * autoPerPass {
+		e.addPerson(fmt.Sprintf("a%02d", i)) // before bob in the list
+	}
+	delete(e.slack.users, "ada@example.com")
+	e.configureAuto()
+	for range 6 { // three passes in the time after which a person is due again
+		e.later(autoRetry / 3)
+	}
+	if st := e.mine(e.bob); st.State != linkActive {
+		t.Fatalf("%+v after %d lookups", st, e.slack.count("users.lookupByEmail"))
 	}
 }
 
@@ -264,15 +314,63 @@ func TestAPersonWhoSaidNoStaysDisconnected(t *testing.T) {
 		}
 		never(e)
 	})
+	t.Run("to a question from before", func(t *testing.T) {
+		e := newTestEnv(t)
+		e.configure()
+		if err := e.svc.Connect(e.ctx, e.ada); err != nil {
+			t.Fatal(err)
+		}
+		nonce := e.linkNonce("U1")
+		if err := e.svc.SetAutoConnect(e.ctx, true); err != nil {
+			t.Fatal(err)
+		}
+		e.svc.Sync(e.ctx)
+		if a, b := e.mine(e.ada), e.mine(e.bob); a.State != linkPending || b.State != linkActive {
+			t.Fatalf("the question was taken away, or the others wait: %+v %+v", a, b)
+		}
+		e.press("U1", actLinkNo, nonce)
+		if got := words(e.newest("D-U1")); !strings.Contains(got, "was not connected") {
+			t.Fatalf("the answer: %s", got)
+		}
+		never(e)
+		// The same button after they connected on the page does not claim that
+		// they are not connected.
+		if err := e.svc.Connect(e.ctx, e.ada); err != nil {
+			t.Fatal(err)
+		}
+		e.press("U1", actLinkNo, nonce)
+		if got := words(e.newest("D-U1")); !strings.Contains(got, "out of date") || e.mine(e.ada).State != linkActive {
+			t.Fatalf("an old button: %s %+v", got, e.mine(e.ada))
+		}
+	})
+	t.Run("in the message, before the answer of Slack arrived", func(t *testing.T) {
+		e := newTestEnv(t)
+		e.slack.failNext("chat.postMessage", "done:hangup")
+		e.configureAuto()
+		e.svc.Sync(e.ctx)
+		if st := e.mine(e.ada); st.State != "" || elements(e.newest("D-U1"))[actLinkOff] == nil {
+			t.Fatalf("%+v, %s", st, words(e.newest("D-U1")))
+		}
+		e.press("U2", actLinkOff, "") // somebody else changes nothing for them
+		if st := e.mine(e.ada); !st.Auto {
+			t.Fatalf("%+v", st)
+		}
+		e.press("U1", actLinkOff, "")
+		if got := words(e.newest("D-U1")); !strings.Contains(got, "no longer connected") {
+			t.Fatalf("no answer to the press: %s", got)
+		}
+		never(e)
+		if e.log() != "" && strings.Contains(e.log(), "ada@example.com") {
+			t.Fatalf("audit: %s", e.log())
+		}
+	})
 	t.Run("while Slack takes the message", func(t *testing.T) {
 		e := newTestEnv(t)
-		e.slack.onCall = func(method string) {
-			if method == "chat.postMessage" {
-				if err := e.svc.Disconnect(e.ctx, e.ada); err != nil {
-					t.Error(err)
-				}
+		e.during(func() {
+			if err := e.svc.Disconnect(e.ctx, e.ada); err != nil {
+				t.Error(err)
 			}
-		}
+		})
 		e.configureAuto()
 		e.svc.Sync(e.ctx)
 		e.slack.onCall = nil
@@ -284,6 +382,106 @@ func TestAPersonWhoSaidNoStaysDisconnected(t *testing.T) {
 		}
 		never(e)
 	})
+}
+
+// The question of a person who did not answer it does not block them for ever.
+func TestAnOldQuestionEnds(t *testing.T) {
+	e := newTestEnv(t)
+	e.configure()
+	if err := e.svc.Connect(e.ctx, e.ada); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.SetAutoConnect(e.ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	e.later(connectTTL - time.Minute)
+	if st := e.mine(e.ada); st.State != linkPending {
+		t.Fatalf("before the end: %+v", st)
+	}
+	e.later(2 * time.Minute)
+	if st := e.mine(e.ada); st.State != linkActive {
+		t.Fatalf("after the end: %+v", st)
+	}
+}
+
+// An admin who turns it off while a message is on its way: nobody is connected
+// after that, and the message does not say so.
+func TestTurnedOffWhileSlackTakesTheMessage(t *testing.T) {
+	for name, off := range map[string]func(e *testEnv) error{
+		"here":               func(e *testEnv) error { return e.svc.SetAutoConnect(e.ctx, false) },
+		"on another replica": func(e *testEnv) error { return e.another().SetAutoConnect(e.ctx, false) },
+		"the whole channel":  func(e *testEnv) error { return e.another().SetEnabled(e.ctx, false) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newTestEnv(t)
+			delete(e.slack.users, "bob@example.com")
+			e.during(func() {
+				if err := off(e); err != nil {
+					t.Error(err)
+				}
+			})
+			e.configureAuto()
+			e.svc.Sync(e.ctx)
+			if st := e.mine(e.ada); st.State != "" || e.log() != "" {
+				t.Fatalf("connected: %+v, audit %s", st, e.log())
+			}
+			if got := words(e.newest("D-U1")); !strings.Contains(got, "out of date") {
+				t.Fatalf("the message: %s", got)
+			}
+		})
+	}
+}
+
+// A press on the page and the pass of another replica at the same moment give
+// one message and one connection.
+func TestTwoReplicasConnectOnePerson(t *testing.T) {
+	for name, c := range map[string]struct {
+		first, second func(e *testEnv, s *Service) error
+	}{
+		"the pass, then the page": {func(e *testEnv, s *Service) error { s.Sync(e.ctx); return nil }, func(e *testEnv, s *Service) error { return s.Connect(e.ctx, e.ada) }},
+		"the page, then the pass": {func(e *testEnv, s *Service) error { return s.Connect(e.ctx, e.ada) }, func(e *testEnv, s *Service) error { s.Sync(e.ctx); return nil }},
+		"the page, twice":         {func(e *testEnv, s *Service) error { return s.Connect(e.ctx, e.ada) }, func(e *testEnv, s *Service) error { return s.Connect(e.ctx, e.ada) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newTestEnv(t)
+			delete(e.slack.users, "bob@example.com")
+			e.configureAuto()
+			other := e.another()
+			e.during(func() {
+				if err := c.second(e, other); err != nil {
+					t.Error(err)
+				}
+			})
+			if err := c.first(e, e.svc); err != nil {
+				t.Fatal(err)
+			}
+			if st := e.mine(e.ada); st.State != linkActive {
+				t.Fatalf("%+v", st)
+			}
+			if ms := e.slack.shown("D-U1"); len(ms) != 1 || elements(ms[0])[actLinkOff] == nil {
+				t.Fatalf("%d messages: %s", len(ms), words(ms))
+			}
+			if n := strings.Count(e.log(), "auto_connect"); n != 1 {
+				t.Fatalf("audit: %s", e.log())
+			}
+		})
+	}
+}
+
+// The quiet hours begin in the middle of a pass.
+func TestAPassStopsAtTheQuietHours(t *testing.T) {
+	e := newTestEnv(t)
+	e.rules.QuietHours = e.at.Add(30*time.Minute).Format("15:04") + "-" + e.at.Add(2*time.Hour).Format("15:04")
+	e.during(func() { e.advance(31 * time.Minute) })
+	e.configureAuto()
+	e.svc.Sync(e.ctx)
+	if e.mine(e.ada).State != linkActive || len(e.slack.shown("D-U2")) != 0 {
+		t.Fatalf("%+v, %d messages to bob in the quiet hours", e.mine(e.ada), len(e.slack.shown("D-U2")))
+	}
+	e.later(2 * time.Hour)
+	if e.mine(e.bob).State != linkActive || len(e.slack.shown("D-U2")) != 1 {
+		t.Fatal("not connected after the quiet hours")
+	}
 }
 
 func TestNobodyIsConnectedInQuietHours(t *testing.T) {

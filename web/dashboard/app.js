@@ -4783,7 +4783,7 @@ function renderMySlackPanel() {
       el('div', { class: 'ib-inline' }, open, act('Send it again', 'connect'), act('Cancel', 'disconnect')));
   } else if (st.auto) {
     body = el('div', { class: 'ib-slack-body' },
-      el('p', { class: 'meta' }, 'Toolyard connects your Slack account' + (st.team ? ' in ' + st.team : '') + ' by itself in a few minutes, or after the quiet hours, and tells you there. If nothing comes, your Slack account has another email address.'),
+      el('p', { class: 'meta' }, 'Toolyard connects your Slack account' + (st.team ? ' in ' + st.team : '') + ' by itself in a few minutes, or after the quiet hours, and tells you there. If nothing comes, press Connect now: it says what is missing, or asks you to confirm in Slack.'),
       el('div', { class: 'ib-inline' }, act(busy ? 'Looking for your account…' : 'Connect now', 'connect', { class: 'primary' }), act('Do not connect', 'disconnect')));
   } else {
     body = el('div', { class: 'ib-slack-body' },

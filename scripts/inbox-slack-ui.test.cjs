@@ -86,7 +86,8 @@ test('the page notices when the person confirms in Slack, and stops asking', asy
 test('while toolyard connects a person by itself, the page says so, waits a while, and lets them say no', async () => {
   const soon = { available: true, state: '', team: 'Acme', auto: true };
   let answer = soon;
-  const h = harness({ '/v1/me/slack': () => answer, '/v1/me/slack/disconnect': { available: true, state: '', team: 'Acme', auto: false } });
+  const h = harness({ '/v1/me/slack': () => answer, '/v1/me/slack/disconnect': { available: true, state: '', team: 'Acme', auto: false },
+    '/v1/me/slack/connect': { available: true, state: 'pending', team: 'Acme', account: 'ada.l' } });
   await h.run('loadMySlack()');
   const panel = h.run('renderMySlackPanel()');
   assert.match(text(panel), /connects your Slack account in Acme by itself/);
@@ -103,6 +104,13 @@ test('while toolyard connects a person by itself, the page says so, waits a whil
   same(h.toasts, ['Slack is connected.']);
 
   answer = soon;
+  await h.run('loadMySlack()');
+  // A guest of the workspace has the same address and is not connected
+  // without a press: the page names no wrong cause and leads to the question.
+  assert.match(text(h.run('renderMySlackPanel()')), /press Connect now: it says what is missing, or asks you to confirm in Slack/);
+  await button(h.run('renderMySlackPanel()'), 'Connect now').attrs.on.click();
+  assert.match(text(h.run('renderMySlackPanel()')), /Press Connect in that message/);
+
   await h.run('loadMySlack()');
   await button(h.run('renderMySlackPanel()'), 'Do not connect').attrs.on.click();
   assert.equal(h.calls.at(-1).path, '/v1/me/slack/disconnect');

@@ -974,8 +974,9 @@ toolyard connects only a clear match. These people connect themselves, and
 confirm in Slack:
 
 - guests of toolyard, and guests of the Slack workspace;
-- people whose email address two toolyard accounts have, or that Slack says is
-  not confirmed or belongs to another workspace.
+- people whose email address two toolyard accounts have, that Slack does not
+  call confirmed, or that belongs to another workspace;
+- people whose **Connect** message from before still waits for an answer.
 
 A person who presses **Disconnect** or **Do not connect** stays disconnected
 until they press **Connect Slack** themselves. toolyard remembers that when you
@@ -1062,7 +1063,7 @@ Slack refused in the last day.
 | *Slack refused the app token* | Give the token the scope `connections:write`, and check that Socket Mode is on |
 | *the Slack app misses these bot scopes* | Add them under **OAuth & Permissions**, and install the app again |
 | *has no active account with your email address* | Use the same email address in Slack and toolyard |
-| *members not connected yet* | toolyard found no Slack account of theirs, or no clear match. They can press **Connect Slack** on the **Inbox** page, which says what is wrong |
+| *members not connected yet* | toolyard found no Slack account of theirs, or no clear match. They can press **Connect Slack**, then **Connect now**, on the **Inbox** page: it says what is missing, or asks them to confirm in Slack |
 | *Connected on another replica* | Nothing: one replica at a time holds the connection |
 | *Toolyard is busy* in Slack | Submit once more in a minute: too many presses arrived at the same time. The same decision never counts twice |
 | Messages stopped after a token was revoked | **Replace the tokens**. Waiting messages are sent then |

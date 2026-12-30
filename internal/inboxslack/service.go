@@ -107,8 +107,6 @@ type Service struct {
 	done   map[string]time.Time // presses already handled (pressedBefore)
 	homeAt map[string]time.Time // by user: no try to update the Home tab before
 	autoAt map[string]time.Time // by user: no try to connect them before
-
-	connecting sync.Mutex // one autoConnect at a time
 }
 
 // New builds the service. RunSocket and RunSync do its work.
@@ -424,7 +422,9 @@ func (s *Service) Connect(ctx context.Context, u *identity.User) error {
 		return err
 	}
 	if s.auto() {
-		if err := s.autoConnect(ctx, c, u); !errors.Is(err, errAsk) {
+		if err := s.autoConnect(ctx, c, u, true); errors.Is(err, errBusy) {
+			return nil // the page shows how it ends
+		} else if !errors.Is(err, errAsk) {
 			return err
 		}
 	}
@@ -508,18 +508,20 @@ func connectMessage(u *identity.User, nonce string) message {
 // buttons decide nothing. When the same account is connected again, they
 // follow their items again (messages).
 func (s *Service) Disconnect(ctx context.Context, u *identity.User) error {
-	l, err := s.forget(ctx, u.ID, `user_id = ?`, u.ID)
-	if err != nil || l == nil || l.State != linkActive {
+	gone, err := s.forget(ctx, u.ID, `user_id = ?`, u.ID)
+	if err != nil || len(gone) == 0 || gone[0].State != linkActive {
 		return err
 	}
-	s.linkChanged(ctx, u, "disconnect", l)
+	s.linkChanged(ctx, u, "disconnect", gone[0])
 	if c, err := s.config(); err == nil {
-		_, _ = c.postMessage(ctx, l.ChannelID, "", message{Text: "Disconnected from toolyard", Blocks: []block{
-			section("This Slack account is no longer connected to toolyard. The buttons in the messages above do nothing now. You can connect it again on the Toolyard page."),
-		}})
+		_, _ = c.postMessage(ctx, gone[0].ChannelID, "", goodbye)
 	}
 	return nil
 }
+
+var goodbye = message{Text: "Not connected to toolyard", Blocks: []block{
+	section("This Slack account is no longer connected to toolyard. The buttons in the messages above do nothing now. You can connect it again on the Toolyard page."),
+}}
 
 // SetSkipPasskey says whether the person's high-risk calls can be accepted
 // in Slack, which cannot ask for a passkey. Only the person sets it, signed

@@ -60,7 +60,8 @@ func newFakeSlack(t *testing.T) *fakeSlack {
 }
 
 func (f *fakeSlack) addUser(email, id, name string) {
-	f.users[email] = map[string]any{"id": id, "team_id": "T1", "name": name, "real_name": name}
+	f.users[email] = map[string]any{"id": id, "team_id": "T1", "name": name, "real_name": name, "deleted": false, "is_bot": false,
+		"is_restricted": false, "is_ultra_restricted": false, "is_email_confirmed": true, "profile": map[string]any{"email": email}}
 }
 
 // failNext makes the next calls of method fail with these errors; an empty

@@ -124,16 +124,12 @@ func (s *Service) press(ctx context.Context, c *config, in *interaction, a press
 		return nil
 	case actLinkYes, actLinkNo:
 		return s.answerConnect(ctx, c, in, a)
+	case actLinkOff:
+		return s.answerWelcome(ctx, c, in, say)
 	}
 	p, err := s.person(ctx, in.teamID(), in.User.ID)
 	if err != nil {
 		return say("Toolyard", explain(err), "")
-	}
-	if name == actLinkOff {
-		if err := s.Disconnect(ctx, p.User); err != nil {
-			return say("Toolyard", explain(err), "")
-		}
-		return nil
 	}
 	c = s.to(ctx, c, p.ID, p.link.ChannelID)
 	switch name {
@@ -265,8 +261,12 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 		return err
 	}
 	if a.ActionID == actLinkNo {
-		if _, err := s.forget(ctx, "", `team_id = ? AND slack_user_id = ? AND nonce = ? AND nonce <> '' AND state = ?`, in.teamID(), in.User.ID, a.Value, linkPending); err != nil {
+		gone, err := s.forget(ctx, "", `team_id = ? AND slack_user_id = ? AND nonce = ? AND nonce <> '' AND state = ?`, in.teamID(), in.User.ID, a.Value, linkPending)
+		if err != nil {
 			return err
+		}
+		if len(gone) == 0 {
+			return replace(outOfDate)
 		}
 		return replace("This Slack account was not connected to toolyard.")
 	}
@@ -301,6 +301,35 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 		text += "\n" + plural(n, "item waits", "items wait") + " for you, below."
 	}
 	return replace(text)
+}
+
+const outOfDate = "This message is out of date. The Toolyard page shows whether this Slack account is connected."
+
+// answerWelcome handles the Disconnect button of the message that says that
+// toolyard connected this account. It can come before the link is active: then
+// it stops that.
+func (s *Service) answerWelcome(ctx context.Context, c *config, in *interaction, say func(title, text, url string) error) error {
+	gone, err := s.forget(ctx, "", `team_id = ? AND slack_user_id = ? AND (state = ? OR nonce LIKE ?)`, in.teamID(), in.User.ID, linkActive, autoNonce+"%")
+	if err != nil {
+		return say("Toolyard", explain(err), "")
+	}
+	if len(gone) == 0 {
+		return say("Toolyard", explain(errNotConnected), "")
+	}
+	for _, l := range gone {
+		u, err := s.User(ctx, l.UserID)
+		if err != nil {
+			return err
+		}
+		if l.State == linkActive {
+			s.linkChanged(ctx, u, "disconnect", l)
+		}
+	}
+	if _, err := s.config(); err != nil {
+		return nil // nothing is sent while the channel is off
+	}
+	_, err = c.postMessage(ctx, gone[0].ChannelID, "", goodbye)
+	return err
 }
 
 // snoozeMinutes is how long "in 1 hour", "tonight" and "tomorrow" are, as on
