@@ -559,7 +559,8 @@ func linkValue(u *identity.User, l *link) string {
 	return strings.Join([]string{l.Nonce, u.ID, strconv.FormatInt(l.NonceExpires, 10), u.Email}, "|")
 }
 
-// readLinkValue reads a linkValue. A button from before it has a nonce only.
+// readLinkValue reads a linkValue. A button of the first version has a nonce
+// only, and still works.
 func readLinkValue(v string) (nonce, userID string, expires int64, email string) {
 	p := append(strings.SplitN(v, "|", 4), "", "", "")
 	expires, _ = strconv.ParseInt(p[2], 10, 64)

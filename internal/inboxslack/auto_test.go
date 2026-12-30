@@ -658,6 +658,55 @@ func TestAChangeAfterTheQuestion(t *testing.T) {
 	}
 }
 
+// The buttons of a question that the first version sent carry its nonce only.
+func TestAQuestionOfTheFirstVersion(t *testing.T) {
+	const after = connectTTL + time.Hour
+	for name, c := range map[string]struct {
+		auto  bool          // an admin turns it on
+		after time.Duration // then the press comes
+		press string
+		works bool
+	}{
+		"connect":                         {false, connectTTL - time.Hour, actLinkYes, true},
+		"connect, too late":               {false, after, actLinkYes, false},
+		"no":                              {true, time.Hour, actLinkNo, false},
+		"no, after toolyard connected it": {true, after, actLinkNo, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newTestEnv(t)
+			delete(e.slack.users, "bob@example.com")
+			e.configure()
+			if err := e.svc.Connect(e.ctx, e.ada); err != nil {
+				t.Fatal(err)
+			}
+			nonce, _, _, _ := readLinkValue(e.linkNonce("U1"))
+			if err := e.svc.SetAutoConnect(e.ctx, c.auto); err != nil {
+				t.Fatal(err)
+			}
+			e.later(c.after)
+			connected := e.mine(e.ada).State == linkActive
+			if connected != (c.auto && c.after == after) {
+				t.Fatalf("before the press: %+v", e.mine(e.ada))
+			}
+			for range 2 { // the second press changes nothing
+				e.press("U1", c.press, nonce)
+				if st := e.mine(e.ada); (st.State == linkActive) != c.works {
+					t.Fatalf("%+v", st)
+				}
+			}
+			if got := words(e.newest("D-U1")); strings.Contains(got, "no longer valid") != (c.press == actLinkYes && !c.works) {
+				t.Fatalf("the answer: %s", got)
+			}
+			if connected && !strings.Contains(e.log(), "disconnect ada@example.com") {
+				t.Fatalf("audit: %s", e.log())
+			}
+			if c.press == actLinkNo {
+				e.neverAda()
+			}
+		})
+	}
+}
+
 // An admin turned the channel off on another replica. The press on Connect that
 // arrives here a moment later connects nobody.
 func TestAPressAfterTheChannelWentOff(t *testing.T) {

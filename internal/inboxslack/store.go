@@ -105,8 +105,9 @@ var errAccountTaken = errors.New("this Slack account is already connected to ano
 
 // confirmLink makes the pending link with this nonce active. Only the Slack
 // account that the Connect message went to can confirm it, for an active person
-// who still has the email address that the message names, while the channel is
-// on with the app that c was read from.
+// who still has the email address that the message names (a button of the first
+// version carries none: email is empty), while the channel is on with the app
+// that c was read from.
 func (s *Service) confirmLink(ctx context.Context, c *config, teamID, slackUserID, nonce, email string) (*link, error) {
 	if nonce == "" {
 		return nil, nil
@@ -114,7 +115,7 @@ func (s *Service) confirmLink(ctx context.Context, c *config, teamID, slackUserI
 	now := s.now().UnixMilli()
 	res, err := s.db.ExecContext(ctx, `UPDATE inbox_slack_links SET state = ?, nonce = '', nonce_expires_at = 0, confirmed_at = ?
 		WHERE team_id = ? AND slack_user_id = ? AND nonce = ? AND nonce_expires_at > ? AND state = ?
-			AND EXISTS (SELECT 1 FROM users u WHERE u.id = inbox_slack_links.user_id AND u.status = ? AND u.email = ?)
+			AND EXISTS (SELECT 1 FROM users u WHERE u.id = inbox_slack_links.user_id AND u.status = ? AND ? IN ('', u.email))
 			AND `+appOn,
 		append([]any{linkActive, now, teamID, slackUserID, nonce, now, linkPending, identity.StatusActive, email}, c.appArgs()...)...)
 	if store.IsUniqueViolation(err) {

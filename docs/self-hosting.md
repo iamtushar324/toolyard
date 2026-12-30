@@ -953,6 +953,9 @@ the exact values of its calls and its pictures go to that Slack workspace,
 for the people who connected. Slack's own retention applies to them. Turn
 the channel on only for a workspace you would trust with your Inbox.
 
+To change **Connect people automatically** later, press its checkbox on the
+same card. That needs no token.
+
 **Off** stops every message and every decision from Slack, and keeps the
 tokens and the connected accounts. **Remove** forgets both, and the messages
 stay in Slack, where their buttons do nothing. An operator

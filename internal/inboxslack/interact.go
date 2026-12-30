@@ -261,7 +261,7 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 	nonce, userID, expires, email := readLinkValue(a.Value)
 	if a.ActionID == actLinkNo {
 		// The question can be older than their connection: this no is newer.
-		_, counts, err := s.sayNo(ctx, in, userID, nonce)
+		_, counts, err := s.sayNo(ctx, in, userID)
 		if err != nil {
 			return err
 		}
@@ -276,7 +276,9 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 	if off != nil {
 		return off
 	}
-	if expires <= s.now().UnixMilli() {
+	// A button of the first version names nobody (readLinkValue): its link
+	// says when it ends.
+	if userID != "" && expires <= s.now().UnixMilli() {
 		nonce = ""
 	}
 	l, err := s.confirmLink(ctx, c, in.teamID(), in.User.ID, nonce, email)
@@ -287,7 +289,7 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 		return err
 	}
 	if l == nil {
-		if have, err := s.linkBy(ctx, in.teamID(), in.User.ID); err == nil && have != nil && have.UserID == userID {
+		if have, err := s.linkBy(ctx, in.teamID(), in.User.ID); err == nil && have != nil && (userID == "" || have.UserID == userID) {
 			return nil // the same press again
 		}
 		return replace("This Connect button is no longer valid. Start again in the toolyard settings.")
@@ -316,11 +318,14 @@ const outOfDate = "This message is out of date. The Toolyard page shows whether 
 
 // sayNo ends the connection of the Slack account that pressed a button with
 // the person userID whom its message names, or stops what would come. A button
-// from before they carried a person has only the nonce of its question. It
-// returns what forget returns.
-func (s *Service) sayNo(ctx context.Context, in *interaction, userID, nonce string) (gone []*link, counts bool, err error) {
-	gone, counts, err = s.forget(ctx, userID, `team_id = ? AND slack_user_id = ? AND (user_id = ? OR state = ? AND nonce = ? AND nonce <> '')`,
-		in.teamID(), in.User.ID, userID, linkPending, nonce)
+// of the first version names nobody: its no is about the Slack account that
+// pressed it, whoever has it here. It returns what forget returns.
+func (s *Service) sayNo(ctx context.Context, in *interaction, userID string) (gone []*link, counts bool, err error) {
+	where, args := `team_id = ? AND slack_user_id = ?`, []any{in.teamID(), in.User.ID}
+	if userID != "" {
+		where, args = where+` AND user_id = ?`, append(args, userID)
+	}
+	gone, counts, err = s.forget(ctx, userID, where, args...)
 	if err != nil {
 		return nil, false, err
 	}
@@ -343,7 +348,7 @@ func (s *Service) sayNo(ctx context.Context, in *interaction, userID, nonce stri
 // account belongs to somebody else now, theirs stays. Only the person of a
 // direct message can press its buttons.
 func (s *Service) answerWelcome(ctx context.Context, c *config, in *interaction, userID string, say func(title, text, url string) error) error {
-	gone, counts, err := s.sayNo(ctx, in, userID, "")
+	gone, counts, err := s.sayNo(ctx, in, userID)
 	if err != nil {
 		return say("Toolyard", explain(err), "")
 	}
