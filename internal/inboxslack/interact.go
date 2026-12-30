@@ -129,6 +129,12 @@ func (s *Service) press(ctx context.Context, c *config, in *interaction, a press
 	if err != nil {
 		return say("Toolyard", explain(err), "")
 	}
+	if name == actLinkOff {
+		if err := s.Disconnect(ctx, p.User); err != nil {
+			return say("Toolyard", explain(err), "")
+		}
+		return nil
+	}
 	c = s.to(ctx, c, p.ID, p.link.ChannelID)
 	switch name {
 	case actAcceptAll, actRejectAll:
@@ -259,7 +265,7 @@ func (s *Service) answerConnect(ctx context.Context, c *config, in *interaction,
 		return err
 	}
 	if a.ActionID == actLinkNo {
-		if err := s.refuseLink(ctx, in.teamID(), in.User.ID, a.Value); err != nil {
+		if _, err := s.forget(ctx, "", `team_id = ? AND slack_user_id = ? AND nonce = ? AND nonce <> '' AND state = ?`, in.teamID(), in.User.ID, a.Value, linkPending); err != nil {
 			return err
 		}
 		return replace("This Slack account was not connected to toolyard.")

@@ -15,13 +15,15 @@ import (
 
 // The Slack channel of the Inbox (internal/inboxslack).
 //
-//	POST /v1/chat/slack/configure   admin: {"bot_token","app_token"}
+//	POST /v1/chat/slack/configure   admin: {"bot_token","app_token","auto_connect"}
 //	POST /v1/chat/slack/enable      admin
 //	POST /v1/chat/slack/disable     admin
+//	POST /v1/chat/slack/auto_on     admin: connect the members by their email address
+//	POST /v1/chat/slack/auto_off    admin
 //	POST /v1/chat/slack/remove      admin: forget the app and every connected account
 //	GET  /v1/me/slack               the caller's own connection
-//	POST /v1/me/slack/connect       ask the caller's Slack account to confirm
-//	POST /v1/me/slack/disconnect
+//	POST /v1/me/slack/connect       connect the caller's Slack account, or ask it to confirm
+//	POST /v1/me/slack/disconnect    also: do not connect me by yourself
 //	POST /v1/me/slack/test          send the caller a message
 //	POST /v1/me/slack/passkey       {"skip": bool}: accept high-risk calls in Slack
 //
@@ -35,8 +37,9 @@ const (
 
 // InboxSlack is the Inbox's Slack channel, *inboxslack.Service.
 type InboxSlack interface {
-	Configure(ctx context.Context, botToken, appToken string) error
+	Configure(ctx context.Context, botToken, appToken string, autoConnect *bool) error
 	SetEnabled(ctx context.Context, on bool) error
+	SetAutoConnect(ctx context.Context, on bool) error
 	Remove(ctx context.Context) error
 	Status(ctx context.Context) inboxslack.Status
 	Mine(ctx context.Context, u *identity.User) (inboxslack.MyStatus, error)
@@ -85,14 +88,18 @@ func (s *Server) chatSlackDispatch(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			BotToken string `json:"bot_token"`
 			AppToken string `json:"app_token"`
+			// AutoConnect stays as it is when the caller does not send it.
+			AutoConnect *bool `json:"auto_connect"`
 		}
 		if err := decode(r, &body); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		err = s.inboxSlack.Configure(r.Context(), body.BotToken, body.AppToken)
+		err = s.inboxSlack.Configure(r.Context(), body.BotToken, body.AppToken, body.AutoConnect)
 	case "enable", "disable":
 		err = s.inboxSlack.SetEnabled(r.Context(), action == "enable")
+	case "auto_on", "auto_off":
+		err = s.inboxSlack.SetAutoConnect(r.Context(), action == "auto_on")
 	case "remove":
 		err = s.inboxSlack.Remove(r.Context())
 	default:
@@ -104,7 +111,11 @@ func (s *Server) chatSlackDispatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st := s.inboxSlack.Status(r.Context())
-	s.auditChat(r, "chat.slack."+action, st.Team)
+	summary := st.Team
+	if action == "configure" && st.AutoConnect {
+		summary += " (connects people by their email address)"
+	}
+	s.auditChat(r, "chat.slack."+action, summary)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "slack": st})
 }
 
@@ -179,7 +190,8 @@ func (s *Server) AuditSlackDecision(ctx context.Context, req *inbox.Request, by 
 }
 
 // AuditSlackLink records that a person connected or disconnected their Slack
-// account, or changed the passkey rule for it.
+// account, that toolyard connected it by itself, or that they changed the
+// passkey rule for it.
 func (s *Server) AuditSlackLink(ctx context.Context, u *identity.User, event, account string) {
 	if s.audit == nil {
 		return

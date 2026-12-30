@@ -922,8 +922,8 @@ Settings → **Inbox & permissions**:
 Each person can get their own Inbox items as direct messages from a private
 Slack app, and answer, accept or reject them there. An item decided in Slack
 closes on the dashboard, and the other way round. The channel is off until
-an admin sets it up, and a person gets nothing until they connect their own
-Slack account.
+an admin sets it up. Then toolyard connects the members by itself, if the
+admin wants that, or each person connects their own Slack account.
 
 toolyard holds one outgoing connection to Slack (Socket Mode), so Slack
 needs no address that reaches your gateway.
@@ -938,8 +938,10 @@ needs no address that reaches your gateway.
    Permissions**.
 4. Under **Basic Information → App-Level Tokens**, generate a token with the
    scope `connections:write` and copy it (`xapp-…`).
-5. Paste both tokens in the dashboard and save. toolyard checks them with
-   Slack, seals them with `secrets.key` and turns the channel on.
+5. Paste both tokens in the dashboard. Leave **Connect people
+   automatically** on, or turn it off (see below).
+6. Save. toolyard checks the tokens with Slack, seals them with
+   `secrets.key` and turns the channel on.
 
 The app asks for `chat:write`, `files:write`, `im:history`, `im:write`,
 `users:read` and `users:read.email`. It reads no channel. In its own direct
@@ -955,15 +957,45 @@ the channel on only for a workspace you would trust with your Inbox.
 tokens and the connected accounts. **Remove** forgets both, and the messages
 stay in Slack, where their buttons do nothing. An operator
 token can do neither: both need an admin signed in to the dashboard. Tokens
-of another Slack app disconnect everybody: each person connects once more,
-because a direct message belongs to the app that opened it.
+of another Slack app disconnect everybody, because a direct message belongs
+to the app that opened it: then toolyard connects the members again, or each
+person does.
+
+### Connect people automatically
+
+With **Connect people automatically** on, nobody has to press anything.
+toolyard looks for the Slack account of each active member by their email
+address and connects it. The person gets a message in Slack that says so,
+with a **Disconnect** button. No message goes out in the quiet hours. New
+members, and members who get a Slack account later, follow within an hour or
+so.
+
+toolyard connects only a clear match. These people connect themselves, and
+confirm in Slack:
+
+- guests of toolyard, and guests of the Slack workspace;
+- people whose email address two toolyard accounts have, or that Slack says is
+  not confirmed or belongs to another workspace.
+
+A person who presses **Disconnect** or **Do not connect** stays disconnected
+until they press **Connect Slack** themselves. toolyard remembers that when you
+remove the Slack app too. Turning the switch off connects nobody new, and
+disconnects nobody.
+
+**What you accept with it.** The email address alone says whose Slack account
+it is: nobody proves that they have both accounts. Whoever can use an
+employee's Slack account can then accept what that person's agents ask for,
+so your Slack sign-in must be as strong as your toolyard sign-in. A
+registered passkey still protects high-risk calls (see **Passkeys** below).
+The audit log has one `inbox.slack.auto_connect` entry for each person.
 
 ### Connect an account (each person)
 
 Press **Connect Slack** on the **Inbox** page. toolyard finds the Slack account with the
 same email address and asks it to confirm: the person presses **Connect** in
-Slack within 24 hours. One Slack account decides for one person. The person
-gets up to ten of their open items, then each new one as it is due.
+Slack within 24 hours. When toolyard connects people automatically, that press
+is not needed for a member. One Slack account decides for one person. The
+person gets up to ten of their open items, then each new one as it is due.
 
 After **Disconnect** the messages stay in Slack, but they do not change any
 more and their buttons do nothing. When the same Slack account connects
@@ -1030,15 +1062,17 @@ Slack refused in the last day.
 | *Slack refused the app token* | Give the token the scope `connections:write`, and check that Socket Mode is on |
 | *the Slack app misses these bot scopes* | Add them under **OAuth & Permissions**, and install the app again |
 | *has no active account with your email address* | Use the same email address in Slack and toolyard |
+| *members not connected yet* | toolyard found no Slack account of theirs, or no clear match. They can press **Connect Slack** on the **Inbox** page, which says what is wrong |
 | *Connected on another replica* | Nothing: one replica at a time holds the connection |
 | *Toolyard is busy* in Slack | Submit once more in a minute: too many presses arrived at the same time. The same decision never counts twice |
 | Messages stopped after a token was revoked | **Replace the tokens**. Waiting messages are sent then |
 
 `inbox_slack_messages` records which message shows which item (rows older
 than 30 days go once their item is closed, or when nobody is connected with
-their conversation), and `inbox_slack_links` who
-connected. When Slack's answer to a new message gets lost, toolyard looks for
-the message in the conversation before it sends it again.
+their conversation), `inbox_slack_links` who is connected, and
+`inbox_slack_optouts` who does not want to be. When Slack's answer to a new
+message gets lost, toolyard looks for the message in the conversation before
+it sends it again.
 
 ## Web Push (PWA notifications)
 

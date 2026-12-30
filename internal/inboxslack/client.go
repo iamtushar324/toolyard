@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/tusharbhardwaj/toolyard/internal/identity"
 )
 
 const (
@@ -187,9 +189,22 @@ type slackUser struct {
 	RealName string `json:"real_name"`
 	Deleted  bool   `json:"deleted"`
 	IsBot    bool   `json:"is_bot"`
-	Profile  struct {
+	// Guests of the workspace, and people of another one.
+	Restricted      bool  `json:"is_restricted"`
+	UltraRestricted bool  `json:"is_ultra_restricted"`
+	Stranger        bool  `json:"is_stranger"`
+	EmailConfirmed  *bool `json:"is_email_confirmed"`
+	Profile         struct {
 		DisplayName string `json:"display_name"`
+		Email       string `json:"email"`
 	} `json:"profile"`
+}
+
+// full reports whether this is a full member of the workspace who confirmed
+// this email address.
+func (u *slackUser) full(teamID, email string) bool {
+	return !u.Restricted && !u.UltraRestricted && !u.Stranger && (u.TeamID == "" || u.TeamID == teamID) &&
+		(u.EmailConfirmed == nil || *u.EmailConfirmed) && (u.Profile.Email == "" || identity.EmailEqual(u.Profile.Email, email))
 }
 
 func (u *slackUser) label() string {

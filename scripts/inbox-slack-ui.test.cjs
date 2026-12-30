@@ -83,6 +83,58 @@ test('the page notices when the person confirms in Slack, and stops asking', asy
   assert.equal(nodes(h.run('renderMySlackPanel()'), 'input').length, 0, 'no passkey choice without a passkey');
 });
 
+test('while toolyard connects a person by itself, the page says so, waits a while, and lets them say no', async () => {
+  const soon = { available: true, state: '', team: 'Acme', auto: true };
+  let answer = soon;
+  const h = harness({ '/v1/me/slack': () => answer, '/v1/me/slack/disconnect': { available: true, state: '', team: 'Acme', auto: false } });
+  await h.run('loadMySlack()');
+  const panel = h.run('renderMySlackPanel()');
+  assert.match(text(panel), /connects your Slack account in Acme by itself/);
+  button(panel, 'Connect now');
+  for (let i = 0; i < 12; i++) {
+    const next = h.timers.filter(t => t.fn && t.ms === 15000).at(-1);
+    if (!next) break;
+    const ask = next.fn; next.fn = null;
+    await ask();
+  }
+  assert.equal(h.calls.filter(c => c.path === '/v1/me/slack').length, 9, 'it stops asking');
+  answer = { available: true, state: 'active', account: 'ada.l' };
+  await h.run('loadMySlack()');
+  same(h.toasts, ['Slack is connected.']);
+
+  answer = soon;
+  await h.run('loadMySlack()');
+  await button(h.run('renderMySlackPanel()'), 'Do not connect').attrs.on.click();
+  assert.equal(h.calls.at(-1).path, '/v1/me/slack/disconnect');
+  button(h.run('renderMySlackPanel()'), 'Connect Slack');
+});
+
+test('an admin chooses if people are connected automatically', async () => {
+  const slack = { configured: false, enabled: false, connection: 'off', manifest_url: 'https://api.slack.com/apps?new_app=1' };
+  const on = { ...slack, configured: true, enabled: true, team: 'Acme', connection: 'connected', people: 3, auto_connect: true, waiting: 1 };
+  const h = harness({ '/v1/chat/status': { slack }, '/v1/chat/slack/configure': b => ({ slack: { ...on, auto_connect: b.auto_connect, waiting: 0 } }),
+    '/v1/chat/slack/auto_on': { slack: on }, '/v1/chat/slack/auto_off': { slack: { ...on, auto_connect: false, waiting: 0 } }, '/v1/me/slack': { available: true, state: '' } });
+  await h.run('loadChatStatus()');
+  const box = () => nodes(h.run('renderSlackCard()'), 'input').find(n => n.attrs.type === 'checkbox');
+  assert.equal(box().attrs.checked, true, 'on in the setup form');
+  h.run(`slackUI.bot = 'xoxb-1'; slackUI.app = 'xapp-1'`);
+  const card = h.run('renderSlackCard()');
+  nodes(card, 'input').find(n => n.attrs.type === 'checkbox').attrs.on.change({ target: { checked: false } });
+  await button(card, 'Save and turn on').attrs.on.click();
+  same(h.calls.find(c => c.path === '/v1/chat/slack/configure').body, { bot_token: 'xoxb-1', app_token: 'xapp-1', auto_connect: false });
+  assert.equal(box().attrs.checked, false);
+  await box().attrs.on.change({ target: { checked: true } });
+  assert.equal(h.calls.filter(c => c.method === 'POST').at(-1).path, '/v1/chat/slack/auto_on');
+  assert.equal(box().attrs.checked, true);
+  assert.match(text(h.run('renderSlackCard()')), /3 connected accounts · 1 member not connected yet/);
+  // Another app keeps the choice.
+  await button(h.run('renderSlackCard()'), 'Replace tokens').attrs.on.click();
+  assert.equal(box().attrs.checked, true);
+  button(h.run('renderSlackCard()'), 'Cancel').attrs.on.click();
+  await box().attrs.on.change({ target: { checked: false } });
+  assert.equal(h.calls.filter(c => c.method === 'POST').at(-1).path, '/v1/chat/slack/auto_off');
+});
+
 test('a first question that fails is asked again, without a reload', async () => {
   const answers = [() => { throw Object.assign(new Error('the gateway restarts'), { status: 502 }); }, () => ({ available: true, state: '', team: 'Acme' })];
   const h = harness({ '/v1/me/slack': () => answers.shift()() });
@@ -115,12 +167,12 @@ test('an admin saves the two tokens; they stay out of storage and go away after 
   assert.equal(nodes(card, 'a')[0].attrs.href, slack.manifest_url);
   await button(card, 'Save and turn on').attrs.on.click();
   assert.equal(h.calls.some(c => c.path === '/v1/chat/slack/configure'), false, 'empty tokens are not sent');
-  const [bot, appToken] = nodes(card, 'input');
+  const [bot, appToken] = nodes(card, 'input').filter(n => n.attrs.type === 'password');
   assert.equal(bot.attrs.type, 'password'); assert.equal(appToken.attrs.type, 'password');
   bot.attrs.on.input({ target: { value: ' xoxb-secret ' } });
   appToken.attrs.on.input({ target: { value: 'xapp-secret' } });
   await button(h.run('renderSlackCard()'), 'Save and turn on').attrs.on.click();
-  same(h.calls.find(c => c.path === '/v1/chat/slack/configure').body, { bot_token: 'xoxb-secret', app_token: 'xapp-secret' });
+  same(h.calls.find(c => c.path === '/v1/chat/slack/configure').body, { bot_token: 'xoxb-secret', app_token: 'xapp-secret', auto_connect: true });
   assert.equal(h.run('slackUI.bot + slackUI.app'), '');
   card = h.run('renderSlackCard()');
   assert.match(text(card), /Workspace: Acme · 1 connected account/);

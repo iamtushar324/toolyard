@@ -244,12 +244,14 @@ func (s *Service) Sync(ctx context.Context) {
 	if err := s.queueLegacy(ctx); err != nil && ctx.Err() == nil {
 		s.log.Warn("look for old approvals", "err", err)
 	}
+	steps := []func(context.Context, *config) error{s.sendPending, s.refreshCards, s.refreshDigests, s.refreshHomes, s.sendPictures}
 	if s.lookAgain() {
 		if err := s.queueMissed(ctx); err != nil && ctx.Err() == nil {
 			s.log.Warn("look for items without a message", "err", err)
 		}
+		steps = append(steps, s.connectPeople)
 	}
-	for _, step := range []func(context.Context, *config) error{s.sendPending, s.refreshCards, s.refreshDigests, s.refreshHomes, s.sendPictures} {
+	for _, step := range steps {
 		if err := step(ctx, c); err != nil {
 			if errors.Is(err, errOff) {
 				return
@@ -264,8 +266,8 @@ func (s *Service) Sync(ctx context.Context) {
 	}
 }
 
-// lookAgain reports, once per missedAfter, that queueMissed is due: it reads
-// more than the rest of a pass.
+// lookAgain reports, once per missedAfter, that queueMissed and
+// connectPeople are due: they read more than the rest of a pass.
 func (s *Service) lookAgain() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()

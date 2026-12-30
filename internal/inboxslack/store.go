@@ -102,6 +102,53 @@ func (s *Service) confirmLink(ctx context.Context, teamID, slackUserID, nonce st
 	return s.linkBy(ctx, teamID, slackUserID)
 }
 
+// activate makes the pending link l of autoConnect active, now that the
+// person has the message ts about it. It returns errAsk when toolyard may not
+// connect them any more: they said no, are blocked, or have another email
+// address than the one their Slack account was found by.
+func (s *Service) activate(ctx context.Context, l *link, email, ts string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE inbox_slack_links SET state = ?, nonce = '', nonce_expires_at = 0, confirm_ts = ?, confirmed_at = ?
+		WHERE user_id = ? AND nonce = ? AND state = ? AND EXISTS (SELECT 1 FROM users u WHERE u.id = inbox_slack_links.user_id AND u.email = ? AND `+autoWho+`)`,
+		linkActive, ts, s.now().UnixMilli(), l.UserID, l.Nonce, linkPending, email)
+	if store.IsUniqueViolation(err) {
+		return errAccountTaken
+	}
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return errAsk
+	}
+	return nil
+}
+
+// forget deletes the person's link that where selects, and remembers that
+// they said no: toolyard does not connect them by itself (auto.go). userID
+// can be empty when only the link says whose it is. It returns the link, nil
+// when there was none.
+func (s *Service) forget(ctx context.Context, userID, where string, args ...any) (*link, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	l, err := scanLink(tx.QueryRowContext(ctx, `DELETE FROM inbox_slack_links WHERE `+where+` RETURNING `+linkColumns, args...))
+	if err != nil {
+		return nil, err
+	}
+	if l != nil {
+		userID = l.UserID
+	}
+	if userID != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO inbox_slack_optouts(user_id, created_at) VALUES (?,?) ON CONFLICT(user_id) DO NOTHING`, userID, s.now().UnixMilli()); err != nil {
+			return nil, err
+		}
+	}
+	return l, tx.Commit()
+}
+
 // refuseLink deletes the pending link with this nonce.
 func (s *Service) refuseLink(ctx context.Context, teamID, slackUserID, nonce string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM inbox_slack_links WHERE team_id = ? AND slack_user_id = ? AND nonce = ? AND nonce <> '' AND state = ?`, teamID, slackUserID, nonce, linkPending)

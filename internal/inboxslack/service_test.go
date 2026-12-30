@@ -162,7 +162,7 @@ func (e *testEnv) addPerson(name string) (*identity.User, string) {
 
 func (e *testEnv) configure() {
 	e.t.Helper()
-	if err := e.svc.Configure(e.ctx, "xoxb-1", "xapp-1-A1-1"); err != nil {
+	if err := e.svc.Configure(e.ctx, "xoxb-1", "xapp-1-A1-1", nil); err != nil {
 		e.t.Fatal(err)
 	}
 }
@@ -371,12 +371,12 @@ func TestConfigureChecksTheTokens(t *testing.T) {
 		{"xoxb-1", "xapp-1-A2-1", "different Slack apps"},
 		{"xoxb-1", "xapp-1-A1-2", "connections:write"},
 	} {
-		if err := e.svc.Configure(e.ctx, c.bot, c.app); err == nil || !strings.Contains(err.Error(), c.want) {
+		if err := e.svc.Configure(e.ctx, c.bot, c.app, nil); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s %s: %v, want %q", c.bot, c.app, err, c.want)
 		}
 	}
 	e.slack.scopes = "chat:write"
-	if err := e.svc.Configure(e.ctx, "xoxb-1", "xapp-1-A1-1"); err == nil || !strings.Contains(err.Error(), "users:read.email") {
+	if err := e.svc.Configure(e.ctx, "xoxb-1", "xapp-1-A1-1", nil); err == nil || !strings.Contains(err.Error(), "users:read.email") {
 		t.Errorf("missing scopes: %v", err)
 	}
 	if st := e.svc.Status(e.ctx); st.Configured || st.Enabled {

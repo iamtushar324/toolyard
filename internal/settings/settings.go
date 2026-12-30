@@ -90,6 +90,9 @@ const (
 	SlackTeamName  = "slack_team_name"
 	SlackAppID     = "slack_app_id"
 	SlackBotUserID = "slack_bot_user_id"
+	// SlackAutoConnect: toolyard connects each member to the Slack account
+	// with their email address, with no press (inboxslack/auto.go).
+	SlackAutoConnect = "slack_auto_connect"
 	// ChatIncludeDetails gates whether approval reason + args appear in chat
 	// messages (default true).
 	ChatIncludeDetails = "chat_include_details"
@@ -200,6 +203,7 @@ var internalKeys = map[string]struct{}{
 	SlackTeamName:     {},
 	SlackAppID:        {},
 	SlackBotUserID:    {},
+	SlackAutoConnect:  {},
 }
 
 // isInternalKey reports whether key is one of internalKeys.

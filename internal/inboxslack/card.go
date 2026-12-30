@@ -25,6 +25,7 @@ const (
 	actOpen      = "ty_open"       // a link to the page; nothing to do
 	actLinkYes   = "ty_link_yes"   // connect this Slack account
 	actLinkNo    = "ty_link_no"    // do not
+	actLinkOff   = "ty_link_off"   // disconnect it
 	actAcceptAll = "ty_accept_all" // in the window: accept every call
 	actRejectAll = "ty_reject_all" // in the window: reject every call
 	actValue     = "v"             // the element of every input
