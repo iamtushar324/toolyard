@@ -183,7 +183,7 @@ func busApproval(req *approval.Request) *callnote.Approval {
 // personVias are the instruments of a decision that a person made in person,
 // as the approval bus knows them for a personal GitHub write.
 var personVias = map[string]bool{
-	actor.ViaDashboard: true, actor.ViaDashboardBatch: true, actor.ViaPasskey: true, actor.ViaPushToken: true,
+	actor.ViaDashboard: true, actor.ViaDashboardBatch: true, actor.ViaPasskey: true, actor.ViaPushToken: true, actor.ViaSlack: true,
 }
 
 // notByAPerson says why the approval behind a call to a protected tool does
@@ -230,7 +230,7 @@ func (g *Gateway) refuseNotByAPerson(ctx context.Context, entry toolEntry, args 
 	ev.Outcome = metrics.OutcomeDenied
 	ev.ErrorClass = "approval"
 	return nothingSent(entry, statusNotByAPerson, fmt.Sprintf("%s is a protected tool: only a person's own decision lets it run, and %s. Nothing was sent. "+
-		"Ask again, and let your owner decide on the dashboard, with a passkey or from their notification.", entry.tool.Name, why))
+		"Ask again, and let your owner decide on the dashboard, with a passkey, from their notification or in Slack.", entry.tool.Name, why))
 }
 
 // The statuses of a call that dispatch refused before it sent anything

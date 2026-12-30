@@ -49,11 +49,13 @@ func TestProtectedToolNeedsAPersonsOwnDecision(t *testing.T) {
 		{"dashboard batch", as(actor.ViaDashboardBatch), ""},
 		{"passkey", as(actor.ViaPasskey), ""},
 		{"notification", as(actor.ViaPushToken), ""},
+		{"slack", as(actor.ViaSlack), ""},
 		{"operator token", as(actor.ViaOperator), "an operator token approved the call"},
 		{"learned rule", as(actor.ViaAutoRule), "a learned auto-approval rule approved the call"},
 		{"chat account", actor.Decider{Via: actor.ViaTelegram, Ref: "7", Name: "Ana"}, "(decided via telegram)"},
 		{"unknown instrument", as("carrier_pigeon"), "(decided via carrier_pigeon)"},
 		{"nobody named", actor.Decider{Via: actor.ViaPushToken}, "(decided via push_token)"},
+		{"a slack account of nobody", actor.Decider{Via: actor.ViaSlack, Ref: "U7", Name: "Ana"}, "(decided via slack)"},
 	}
 	for _, tool := range []string{"rel.start_release", "rel.remove_release"} {
 		for _, path := range []string{"grant", "bus"} {

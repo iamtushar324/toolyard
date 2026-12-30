@@ -44,8 +44,9 @@ What decides a call to a protected tool, in this order:
    so when a person sets it.
 3. **Everything else asks a person**: no rule, or an `allow` on the server.
 
-**Only a person's own decision counts**: on the dashboard, with a passkey, or
-from their own notification. toolyard checks this again when the call runs.
+**Only a person's own decision counts**: on the dashboard, with a passkey,
+from their own notification, or in Slack from the account that is connected to
+them. toolyard checks this again when the call runs.
 An approval that an operator token (a program), a learned auto-approval rule
 or a Telegram chat gave does not open a protected tool: nothing is sent, the
 audit log gets a `call.denied` row (decision `refused`) with the arguments and
@@ -55,6 +56,8 @@ content has the `status` `approval_not_by_a_person` and `executed: false`.
 The approval card shows the real values of such a call open, above the agent's
 own words, and marks every character that is not plain English text. Spaces
 stay as they are, so `"a b"` and `"a  b"` look like the two names that they are.
+In Slack, a call is accepted only in the window that shows all its values; a
+request that does not fit there is decided on the dashboard.
 
 `tools.search`,
 `inbox.check`, `policies.list` and `policies.explain` show the same answer
@@ -129,7 +132,7 @@ It is a compact JWS (RFC 7515) signed with Ed25519. Its header:
 | `session` | The session the call belongs to, or `null`. **This is the caller's own word.** Use it to find the call again, never as proof. |
 | `owner` | The person who owns the agent, read from the user record when the note is made. |
 | `approval` | The decision that let the call run, or `null` when a policy allowed it. |
-| `approval.via` | How the call was approved. It names the real instrument, never "a grant". A person: `dashboard`, `dashboard_batch` (one click for several requests), `passkey`, `push_token` (their notification). Not a person toolyard can name: `operator` (an operator token, so a program), `auto_rule` (a learned rule), `telegram` (a chat account). The note of a protected tool never has one of the last three, because toolyard refuses the call; the note of a tool with only `toolyard/callNote` can. |
+| `approval.via` | How the call was approved. It names the real instrument, never "a grant". A person: `dashboard`, `dashboard_batch` (one click for several requests), `passkey`, `push_token` (their notification), `slack` (a button of the Inbox's Slack app, pressed from the account that is connected to them). Not a person toolyard can name: `operator` (an operator token, so a program), `auto_rule` (a learned rule), `telegram` (a chat account). The note of a protected tool never has one of the last three, because toolyard refuses the call; the note of a tool with only `toolyard/callNote` can. |
 | `approval.exact` | `true` only when the approval pinned every argument of this call to one value and named no other. A range, a prefix, a list of choices or a free value makes it `false`. A call held by the approval bus is always `false`. |
 | `approval.decided_at` | Unix milliseconds. |
 | `approval.decider` | The person who decided. Its fields are empty when no person did. |

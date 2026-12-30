@@ -261,6 +261,10 @@ func TestSlackDecisionLeavesTheAuditRowOfThePage(t *testing.T) {
 	if got := row(later.ID); got["by"] != uid || got["via"] != actor.ViaSlack || got["decision"] != "snooze" {
 		t.Fatalf("the row of a snooze: %v", got)
 	}
+	// It says who asked, too, and nothing about calls.
+	if ev := f.decideRow(t, later.ID); ev.OwnerUserID != uid || ev.AgentName == "" || len(ev.Arguments) != 0 {
+		t.Fatalf("the row of a snooze: %+v", ev)
+	}
 	var owner, summary string
 	if err := f.db.QueryRow(`SELECT COALESCE(owner_user_id,''), COALESCE(result_summary,'') FROM audit_events WHERE event_type = 'inbox.slack.connect'`).Scan(&owner, &summary); err != nil || owner != uid || summary != "ada (U1)" {
 		t.Fatalf("connect: %q %q %v", owner, summary, err)

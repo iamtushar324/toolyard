@@ -207,7 +207,7 @@ with `client_session_claimed` when it is only the caller's word):
 |---|---|---|
 | `call.denied` | the call's arguments | what stopped it: the policy, by its id; an access rule of the agent; or, with decision `refused`, an approval that does not open a [protected tool](call-notes.md#protected-tools) |
 | `call.coached` | the call's arguments | the call needs permission; nothing was created |
-| `inbox.decide` | `calls`: for each call of the request its `call_id`, `tool`, `params`, `verdict` (`allowed` or `rejected`), its `grant_id`, and `requested_params` when the owner narrowed it | `approval_id` is the inbox request; `decided_by_*` and `decided_via` say who and how, on every route (dashboard, passkey, batch, notification, operator token) |
+| `inbox.decide` | `calls`: for each call of the request its `call_id`, `tool`, `params`, `verdict` (`allowed` or `rejected`), its `grant_id`, and `requested_params` when the owner narrowed it | `approval_id` is the inbox request; `decided_by_*` and `decided_via` say who and how, on every route (dashboard, passkey, batch, notification, Slack, operator token) |
 | `approval.decide` | the held call's arguments | `approval_id` is the held call; the same `decided_by_*` fields |
 | `call.allowed` | (none) | `approval_id` is the grant; the summary names the inbox request, the call in it, and how the owner decided |
 | `call.dispatch` | the arguments as sent | the dispatch id |

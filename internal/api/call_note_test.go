@@ -214,6 +214,18 @@ func TestInboxDecideRowsNameEachCall(t *testing.T) {
 		check(t, r, "five", actor.ViaOperator, "allowed", "rejected")
 	})
 
+	t.Run("slack", func(t *testing.T) {
+		r := f.twoCalls(t, "Replace marker six", "six", inbox.UrgencySoon)
+		by := actor.Decider{UserID: uid, Email: "tess@example.com", Name: "Tess", Via: actor.ViaSlack, Ref: "U1"}
+		decided, err := f.svc.Decide(ctx, r.ID, inbox.Decision{Action: "submit", RequestRevision: r.Revision, SubmissionID: "slack-1", Decider: by,
+			Verdicts: map[string]inbox.CallVerdict{"write": {Verdict: inbox.VerdictAccepted}, "remove": {Verdict: inbox.VerdictRejected}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.srv.AuditSlackDecision(ctx, decided, by, "submit", "")
+		check(t, r, "six", actor.ViaSlack, "allowed", "rejected")
+	})
+
 	// Last: a registered passkey is asked for from here on.
 	t.Run("passkey", func(t *testing.T) {
 		auth := passkeytest.New("https://example.com")

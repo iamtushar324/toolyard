@@ -412,9 +412,17 @@ type decidedCall struct {
 // only trace of a rejected call, so it is written all the same; a write that
 // fails is logged and counted.
 func (s *Server) auditInboxDecision(ctx context.Context, req *inbox.Request, action, reason string) {
+	s.auditInboxDecisionBy(ctx, req, req.Decider(), action, reason)
+}
+
+// auditInboxDecisionBy is auditInboxDecision for a route that names the
+// decider itself: a snoozed request stays open, so it names nobody.
+func (s *Server) auditInboxDecisionBy(ctx context.Context, req *inbox.Request, by actor.Decider, action, reason string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := s.audit.Write(ctx, s.inboxDecideEvent(ctx, req, action, reason)); err != nil {
+	ev := s.inboxDecideEvent(ctx, req, action, reason)
+	ev.SetDecider(by)
+	if err := s.audit.Write(ctx, ev); err != nil {
 		opsmetrics.IncAuditWriteFailure("decision")
 		logx.For("api").Error("inbox decision audit write failed", "request_id", req.ID, "err", err.Error())
 	}
