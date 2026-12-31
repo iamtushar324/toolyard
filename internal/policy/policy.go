@@ -272,6 +272,73 @@ func (e *Engine) ExplicitDeny(tool, upstream string) (Decision, bool) {
 	return Decision{}, false
 }
 
+// Protection is the mark an upstream sets on its own tool to keep it from
+// running without the right decision (EvalProtected). It can only make a
+// tool stricter than its policies.
+type Protection string
+
+const (
+	ProtectNone Protection = ""
+	// ProtectAsk: a person decides each call, unless a policy on this very
+	// tool allows it. A server-wide allow or a default never opens it.
+	ProtectAsk Protection = "ask"
+	// ProtectHuman: a person decides each call, whatever a policy says.
+	ProtectHuman Protection = "human"
+)
+
+// ParseProtection reads a protection mark. A value it does not know is
+// ProtectHuman, the strictest: the upstream asked for protection.
+func ParseProtection(s string) Protection {
+	if Protection(s) == ProtectAsk {
+		return ProtectAsk
+	}
+	return ProtectHuman
+}
+
+// RuleProtected is the RuleID of the ask a protection mark decided.
+const RuleProtected = "protected-tool"
+
+// EvalProtected is the decision for a call to a protected tool, in this
+// order:
+//  1. an explicit deny wins, on the tool or on its server (for an ordinary
+//     tool, a tool rule beats its server's deny; here it does not);
+//  2. an explicit ask on the tool decides, and with ProtectAsk an explicit
+//     allow on the tool does too;
+//  3. everything else asks, and a person must answer (RequireHuman).
+//
+// The caller's intent and the tool's name change nothing. While the stored
+// policies have not loaded (see Ready) every call is denied, as in Eval.
+func (e *Engine) EvalProtected(p Protection, tool, upstream string) Decision {
+	e.mu.RLock()
+	tp, okT := e.byTool[tool]
+	up, okU := e.byUp[upstream]
+	loadErr := e.loadErr
+	e.mu.RUnlock()
+	if loadErr != nil {
+		return unavailableDecision()
+	}
+	var own Decision
+	if okT {
+		own, okT = decisionFromPolicy(tp)
+	}
+	if okT && own.Action == ActionDeny {
+		return own
+	}
+	if okU {
+		if d, ok := decisionFromPolicy(up); ok && d.Action == ActionDeny {
+			return d
+		}
+	}
+	if okT && (own.Action == ActionApprove || (own.Action == ActionAllow && p == ProtectAsk)) {
+		return own
+	}
+	why := "the tool's server protects it: a person decides each call, whatever a policy allows"
+	if p == ProtectAsk {
+		why = "the tool's server protects it: a person decides each call, unless a policy on this very tool allows it"
+	}
+	return Decision{Action: ActionApprove, Reason: why, RuleID: RuleProtected, RequireHuman: true}
+}
+
 func unavailableDecision() Decision {
 	return Decision{
 		Action: ActionDeny,

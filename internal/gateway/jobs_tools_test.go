@@ -644,23 +644,23 @@ func TestQueuedJobRechecksPolicyWhenItStarts(t *testing.T) {
 	ctx := context.Background()
 	f.rules.set("alpha", jobs.AsyncSetting{Mode: jobs.AsyncAlways})
 	c := jobCall{entry: f.gw.tools["alpha.get_echo"], args: map[string]any{}, agentID: "ag_1", reason: jobsTestReason}
-	if r := f.gw.recheckJob(ctx, c); r != "" {
+	if _, r := f.gw.recheckJob(ctx, c); r != "" {
 		t.Fatalf("recheck of an allowed call = %q", r)
 	}
 	if _, err := f.gw.policy.Set(ctx, policy.ScopeTool, "alpha.get_echo", "deny", "", false); err != nil {
 		t.Fatal(err)
 	}
-	if r := f.gw.recheckJob(ctx, c); !strings.Contains(r, "denied by policy") {
+	if _, r := f.gw.recheckJob(ctx, c); !strings.Contains(r, "denied by policy") {
 		t.Fatalf("recheck after a deny = %q", r)
 	}
 	if _, err := f.gw.policy.Set(ctx, policy.ScopeTool, "alpha.get_echo", "ask", "", false); err != nil {
 		t.Fatal(err)
 	}
-	if r := f.gw.recheckJob(ctx, c); !strings.Contains(r, "needs approval") {
+	if _, r := f.gw.recheckJob(ctx, c); !strings.Contains(r, "needs approval") {
 		t.Fatalf("recheck after an ask = %q", r)
 	}
 	c.grant = true
-	if r := f.gw.recheckJob(ctx, c); r != "" {
+	if _, r := f.gw.recheckJob(ctx, c); r != "" {
 		t.Fatalf("a granted call refused after an ask: %q", r)
 	}
 }

@@ -14,6 +14,7 @@ import (
 // Flag labels. The dashboard and the protocol use these exact strings.
 const (
 	FlagMismatch     = "Doesn't match the request"
+	FlagLookalike    = "Look-alike letters"
 	FlagIrreversible = "Can't be undone"
 	FlagDeletes      = "Deletes data"
 	FlagMoney        = "Spends money"
@@ -61,7 +62,9 @@ func hasWord(ws []string, list []string) bool {
 
 // RuleFlags computes the rule flags for one tool request.
 func RuleFlags(t ToolRequest) []Flag {
-	var out []Flag
+	// The look-alike flag is first, because the card shows the reason of the
+	// first red flag, and this one tells what a person cannot see for themselves.
+	out := lookalikeFlag(t.Params)
 	add := func(level, label, why string) {
 		for _, f := range out {
 			if f.Label == label {

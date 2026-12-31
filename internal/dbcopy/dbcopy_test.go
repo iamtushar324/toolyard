@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/tusharbhardwaj/toolyard/internal/blobstore"
+	"github.com/tusharbhardwaj/toolyard/internal/callnote"
 	"github.com/tusharbhardwaj/toolyard/internal/identity"
 	"github.com/tusharbhardwaj/toolyard/internal/jobs"
 	"github.com/tusharbhardwaj/toolyard/internal/keyguard"
@@ -134,6 +135,10 @@ func seedSource(t *testing.T) *source {
 	for _, purpose := range []string{"grant_sign", "approval_sign", "vapid"} {
 		exec(`INSERT INTO server_keys(id, purpose, private_key, public_key, created_at) VALUES(?, ?, ?, ?, ?)`,
 			"key_"+purpose, purpose, randomBytes(t, 64), randomBytes(t, 32), now)
+	}
+	// The call note key, sealed by its own package.
+	if _, err := callnote.New(ctx, db, sc); err != nil {
+		t.Fatal(err)
 	}
 	exec(`INSERT INTO federation_instance(id) VALUES('tyi_test')`)
 	for _, id := range []int64{1, 2, 7, 9} { // an identity column with a gap
@@ -289,7 +294,7 @@ func TestCopyThenVerify(t *testing.T) {
 	}
 	for col, want := range map[string]int{
 		"user_identity_keys.key_sealed": 1, "oauth_tokens.access_token_enc": 1, "oauth_tokens.refresh_token_enc": 1,
-		"secrets.value_enc": 2, "system_settings.value": 3,
+		"secrets.value_enc": 2, "system_settings.value": 3, "server_keys.private_key": 1,
 	} {
 		if values[col] != want {
 			t.Fatalf("%s: %d sealed values opened, want %d (%v)", col, values[col], want, values)
@@ -299,7 +304,7 @@ func TestCopyThenVerify(t *testing.T) {
 	for _, n := range vrep.NamedRows {
 		named[n.Name] = n
 	}
-	for _, n := range []string{"server_keys grant_sign", "server_keys approval_sign", "server_keys vapid", "federation_instance",
+	for _, n := range []string{"server_keys grant_sign", "server_keys approval_sign", "server_keys vapid", "server_keys call-note-v1", "federation_instance",
 		"key_canaries identity.key", "key_canaries oauth.key", "key_canaries secrets.key", "key_canaries session.key"} {
 		r, ok := named[n]
 		if !ok || !r.SourcePresent || !r.TargetPresent || !r.Match {

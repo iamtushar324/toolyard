@@ -198,7 +198,7 @@ func withoutForwardedKey(ctx context.Context) context.Context {
 
 // newUpstream connects to one upstream MCP server using the configured transport.
 func newUpstream(ctx context.Context, cfg UpstreamConfig) (*upstream, error) {
-	ctx = withoutForwardedKey(ctx)
+	ctx = withoutCallNote(withoutForwardedKey(ctx))
 	var c *client.Client
 	switch cfg.Transport {
 	case "stdio":
@@ -230,11 +230,9 @@ func newUpstream(ctx context.Context, cfg UpstreamConfig) (*upstream, error) {
 		if cfg.URL == "" {
 			return nil, errors.New("http upstream requires url")
 		}
-		var opts []transport.StreamableHTTPCOption
-		if cfg.HeaderFunc != nil {
-			opts = append(opts, transport.WithHTTPHeaderFunc(transport.HTTPHeaderFunc(cfg.HeaderFunc)))
-		}
-		hc, err := client.NewStreamableHttpClient(cfg.URL, opts...)
+		// Always set: it keeps the call note header toolyard's own.
+		hc, err := client.NewStreamableHttpClient(cfg.URL,
+			transport.WithHTTPHeaderFunc(transport.HTTPHeaderFunc(callNoteHeaders(cfg.HeaderFunc))))
 		if err != nil {
 			return nil, fmt.Errorf("http upstream %s: %w", cfg.Name, err)
 		}
@@ -324,7 +322,7 @@ func (u *upstream) listTools(ctx context.Context) ([]mcp.Tool, error) {
 		return nil, errors.New("upstream is suspended and has no cached tools")
 	}
 
-	res, err := c.ListTools(withoutForwardedKey(ctx), mcp.ListToolsRequest{})
+	res, err := c.ListTools(withoutCallNote(withoutForwardedKey(ctx)), mcp.ListToolsRequest{})
 	if err != nil {
 		return nil, err
 	}
@@ -415,7 +413,13 @@ func (u *upstream) callTool(ctx context.Context, name string, args map[string]an
 	meta, forget := upstreamProgressMeta(ctx)
 	defer forget()
 	req.Params.Meta = meta
-	res, err := c.CallTool(ctx, req)
+	// The connection is up: the call note, if the tool asks for one, is made
+	// now, and made again for the retry below.
+	noted, err := freshCallNote(ctx)
+	if err != nil {
+		return nil, err
+	}
+	res, err := c.CallTool(noted, req)
 	if err == nil {
 		return res, nil
 	}
@@ -444,7 +448,10 @@ func (u *upstream) callTool(ctx context.Context, name string, args map[string]an
 	}
 	// Same ctx as the first attempt: the forwarded identity key (if any)
 	// rides on this retry exactly as it did on the rejected request.
-	return c.CallTool(ctx, req)
+	if noted, err = freshCallNote(ctx); err != nil {
+		return nil, err
+	}
+	return c.CallTool(noted, req)
 }
 
 // liveClient returns the connected client, re-dialing first when the

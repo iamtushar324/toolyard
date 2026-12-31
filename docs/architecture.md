@@ -58,7 +58,8 @@ migration is mechanical. Tables (see `internal/store/migrations/0001_init.sql`):
 - `audit_events`        append-only event stream
 - `memory_entries`      KV store backing the memory MCP
 - `push_subscriptions`  browser PushSubscription rows
-- `server_keys`         VAPID + Ed25519 approval-signing keys
+- `server_keys`         VAPID + Ed25519 approval-signing keys, and the
+                        call note key (sealed with `secrets.key`)
 - `inbox_slack_links`, `inbox_slack_messages`, `inbox_slack_optouts`  who is
   connected with Slack, which Slack message shows which Inbox item, and whom
   toolyard does not connect by itself
@@ -75,6 +76,9 @@ migration is mechanical. Tables (see `internal/store/migrations/0001_init.sql`):
   POSTs to `/v1/approvals/decide-by-token` with the signed token, which the
   server verifies independent of any session cookie.
 - VAPID keys: auto-generated on first run, stored in `server_keys`.
+- An upstream can ask for a signed note of who is behind each call of a tool,
+  and can protect a tool from every rule but one on the tool itself
+  ([call-notes.md](guidelines/call-notes.md)).
 - Slack (off by default): one outgoing Socket Mode connection, so nothing new
   listens. Slack's servers name the account that pressed a button; toolyard
   accepts it only for the one active person that account is connected to, and

@@ -143,6 +143,11 @@ type toolEntry struct {
 	// tool that enforces its own, longer deadline (executeToolCode). The
 	// calls it makes in turn are still capped through their own dispatch.
 	noCallTimeout bool
+	// callNote and protect are the marks the tool's server put on it
+	// (callnote.go): each call carries a signed note of who makes it, and
+	// only a person, or a policy on this very tool, lets it run.
+	callNote bool
+	protect  policy.Protection
 }
 
 // Gateway stitches the MCP server, policy, approval bus, memory, and upstream
@@ -169,6 +174,7 @@ type Gateway struct {
 	upstreamCallTimeout time.Duration
 	access              access.Resolver
 	identity            IdentityResolver
+	callNotes           CallNoter
 	upstreamProtocol    string
 	// toolCaps holds the admins' daily caps on successful tool calls
 	// (tool_caps.go); nil: no caps. Guarded by mu.
@@ -323,6 +329,10 @@ type Options struct {
 	// upstreams whose UpstreamConfig sets IdentityHeader. nil refuses every
 	// call to such an upstream.
 	Identity IdentityResolver
+	// CallNotes, when set, makes the signed note that a tool marked
+	// "toolyard/callNote" asks for (callnote.go). nil refuses every call to
+	// such a tool.
+	CallNotes CallNoter
 	// Owners, when set, resolves a caller to its dashboard user for
 	// per_user upstreams (peruser.go). Without it the user the ingress put
 	// on the raiser is used.
@@ -409,6 +419,7 @@ func New(opts Options) *Gateway {
 		upstreamCallTimeout: opts.UpstreamCallTimeout,
 		access:              opts.Access,
 		identity:            opts.Identity,
+		callNotes:           opts.CallNotes,
 		toolCaps:            opts.ToolCaps,
 		owners:              opts.Owners,
 		publicURL:           opts.PublicURL,
@@ -579,8 +590,9 @@ func (g *Gateway) accessRequestHook(ctx context.Context, _ any, message any) err
 	var req struct {
 		Method string `json:"method"`
 		Params struct {
-			Name string          `json:"name"`
-			Meta json.RawMessage `json:"_meta"`
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+			Meta      json.RawMessage `json:"_meta"`
 		} `json:"params"`
 	}
 	if err := json.Unmarshal(raw, &req); err != nil || req.Method != string(mcp.MethodToolsCall) {
@@ -619,7 +631,7 @@ func (g *Gateway) accessRequestHook(ctx context.Context, _ any, message any) err
 		if g.surface != nil {
 			ev.SurfaceMode = g.surface.SurfaceMode(ctx)
 		}
-		g.denyUngranted(ctx, entry, agentID, "", &ev)
+		g.denyUngranted(ctx, entry, exactArgsOf(req.Params.Arguments), agentID, "", &ev)
 		ev.TotalLatencyMs = int(time.Since(started).Milliseconds())
 		if entry.personalGitHub {
 			ev.ReasonText = ""
@@ -637,24 +649,19 @@ func (g *Gateway) accessRequestHook(ctx context.Context, _ any, message any) err
 
 // denyUngranted answers a call to a tool outside the caller's scope. The
 // agent sees an unknown-tool result; the audit log and metrics record the
-// real reason so an admin can grant the server if that was the intent.
+// real reason so an admin can grant the server if that was the intent, and
+// the arguments, so the row says what the call was aimed at.
 //
 // A tool the owner may use but the agent's own scope refuses is answered
 // plainly instead (agentLimitedMessage), with its own audit reason.
-func (g *Gateway) denyUngranted(ctx context.Context, entry toolEntry, agentID, approvalID string, ev *metrics.Event) *mcp.CallToolResult {
+func (g *Gateway) denyUngranted(ctx context.Context, entry toolEntry, args map[string]any, agentID, approvalID string, ev *metrics.Event) *mcp.CallToolResult {
 	limited := g.agentLimited(ctx, agentID, entry)
 	reason := accessDeniedReason
 	if limited {
 		reason = agentLimitedReason
 	}
-	_ = g.audit.Write(ctx, audit.Event{
-		EventType:    audit.EventCallDenied,
-		AgentID:      agentID,
-		UpstreamName: entry.upstream,
-		ToolName:     entry.tool.Name,
-		Decision:     "deny",
-		Reason:       reason,
-		ApprovalID:   approvalID,
+	g.auditRefusedCall(ctx, entry, restoreOwnCallbackRef(entry, args, withoutCallFields(args, entry.reasonField)), audit.Event{
+		EventType: audit.EventCallDenied, AgentID: agentID, Decision: "deny", Reason: reason, ApprovalID: approvalID,
 	})
 	ev.Outcome = metrics.OutcomeDenied
 	ev.ErrorClass = "access"
@@ -787,6 +794,19 @@ func auditWriteFailed(stage, dispatchID string, entry toolEntry, err error) {
 	logx.For("gateway").Error("dispatch audit write failed",
 		"stage", stage, "dispatch_id", dispatchID,
 		"tool", entry.tool.Name, "upstream", entry.upstream, "err", err.Error())
+}
+
+// auditKept writes a row that a caller who goes away must not erase: on a
+// context of its own, with a time limit. A write that fails is logged and
+// counted under stage, and its error returned.
+func (g *Gateway) auditKept(ctx context.Context, stage string, entry toolEntry, e audit.Event) error {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	err := g.audit.Write(wctx, e)
+	if err != nil {
+		auditWriteFailed(stage, "", entry, err)
+	}
+	return err
 }
 
 // InFlight returns the number of tool calls currently being routed. Used
@@ -936,6 +956,7 @@ func (g *Gateway) registerUpstreamTools(name string, tools []mcp.Tool, ref *upst
 			originalName: original,
 			reasonField:  field,
 		}
+		entry.callNote, entry.protect = callNoteMarks(t)
 		if ref != nil {
 			entry.handle = func(name string) directHandler {
 				return func(ctx context.Context, args map[string]any) (*mcp.CallToolResult, error) {
@@ -1465,6 +1486,9 @@ func (g *Gateway) CallInternal(ctx context.Context, viaTool, targetName string, 
 	if g.surface != nil {
 		ev.SurfaceMode = g.surface.SurfaceMode(ctx)
 	}
+	if entry.protect != policy.ProtectNone {
+		return g.refuseProtectedInternal(ctx, entry, args, agentID, viaTool), nil
+	}
 	// We log the dispatch as already-allowed so the dashboard's audit feed
 	// shows the call. We deliberately omit the arguments blob because the
 	// ingest path treats whatever the agent posted as opaque — the redactor
@@ -1604,7 +1628,7 @@ func (g *Gateway) routeEntry(ctx context.Context, entry toolEntry, via string, a
 	// tool's server can't resume, redeem a grant for, or even be told about
 	// a tool there. The result matches an unknown tool.
 	if !g.allowsEntry(ctx, agentID, entry) {
-		return g.denyUngranted(ctx, entry, agentID, "", &ev), nil
+		return g.denyUngranted(ctx, entry, args, agentID, "", &ev), nil
 	}
 
 	// A drain refuses a new call before anything is used up: no grant is
@@ -1713,16 +1737,9 @@ func (g *Gateway) routeEntry(ctx context.Context, entry toolEntry, via string, a
 			return g.dispatch(ctx, e, cleanArgs, agentID, reason, "", ev)
 		})
 	case policy.ActionDeny:
-		denied := audit.Event{
-			EventType:    audit.EventCallDenied,
-			AgentID:      agentID,
-			UpstreamName: entry.upstream,
-			ToolName:     entry.tool.Name,
-			Decision:     string(decision.Action),
-			Reason:       reason,
-		}
+		denied := audit.Event{EventType: audit.EventCallDenied, AgentID: agentID, Decision: string(decision.Action), Reason: reason}
 		denied.SetDecider(policyDecider)
-		_ = g.audit.Write(ctx, denied)
+		g.auditRefusedCall(ctx, entry, cleanArgs, denied)
 		ev.Outcome = metrics.OutcomeDenied
 		ev.ErrorClass = "policy"
 		return mcp.NewToolResultError("denied by policy: " + decision.Reason), nil
@@ -1779,7 +1796,12 @@ func (g *Gateway) decide(entry toolEntry, agentID, intent, reason string, args m
 // req.UpstreamName and req.ToolName are filled in from t: the wrapped
 // catalog name, which matches tool_policies targets and the
 // IsReadOnlyName/IsWrite computation used everywhere else.
+//
+// A tool its server protects is decided by EvalProtected alone.
 func baseDecision(engine *policy.Engine, t policyTarget, req policy.Request) policy.Decision {
+	if t.protect != policy.ProtectNone {
+		return engine.EvalProtected(t.protect, t.name, t.upstream)
+	}
 	req.UpstreamName = t.upstream
 	req.ToolName = t.name
 	if t.denyOverridesForced {
@@ -1915,7 +1937,7 @@ func (g *Gateway) holdAndWait(ctx context.Context, entry toolEntry, args map[str
 			Reason:       reason,
 		}
 		allowed.SetDecider(decider)
-		_ = g.audit.Write(ctx, allowed)
+		g.auditApproved(ctx, entry, busApproval(req), allowed)
 		ev.ApprovalLatencyMs = int(time.Since(holdStart).Milliseconds())
 		if req.AutoDecidedBy != "" {
 			ev.ApprovalOutcome = metrics.ApprovalAuto
@@ -1933,7 +1955,7 @@ func (g *Gateway) holdAndWait(ctx context.Context, entry toolEntry, args map[str
 			// client's disconnect does not cancel (as Execute does);
 			// otherwise the row stays allowed with result_executed_at IS
 			// NULL until recovery records it outcome_unknown.
-			res, derr := g.dispatch(ctx, entry, args, agentID, reason, req.ID, ev)
+			res, derr := g.dispatch(withCallApproval(ctx, busApproval(req)), entry, args, agentID, reason, req.ID, ev)
 			persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
 			defer cancel()
 			g.persistApprovalResult(persistCtx, req.ID, res, derr, ev.ErrorClass == "upstream" || ev.ErrorClass == "audit_outcome_unknown")
@@ -1947,17 +1969,9 @@ func (g *Gateway) holdAndWait(ctx context.Context, entry toolEntry, args map[str
 		// deferred `_approval_id` re-call uses.
 		return g.resumeDeferred(ctx, entry, req.ID, ev)
 	case approval.StatusDenied:
-		denied := audit.Event{
-			EventType:    audit.EventCallDenied,
-			AgentID:      agentID,
-			UpstreamName: entry.upstream,
-			ToolName:     entry.tool.Name,
-			Decision:     "deny",
-			ApprovalID:   req.ID,
-			Reason:       reason,
-		}
+		denied := audit.Event{EventType: audit.EventCallDenied, AgentID: agentID, Decision: "deny", ApprovalID: req.ID, Reason: reason}
 		denied.SetDecider(decider)
-		_ = g.audit.Write(ctx, denied)
+		g.auditRefusedCall(ctx, entry, args, denied)
 		ev.ApprovalOutcome = metrics.ApprovalDenied
 		ev.ApprovalLatencyMs = int(time.Since(holdStart).Milliseconds())
 		ev.Outcome = metrics.OutcomeDenied
@@ -2173,6 +2187,15 @@ func budgetExceededResponse(agentID string, current, max int) *mcp.CallToolResul
 func (g *Gateway) dispatch(ctx context.Context, entry toolEntry, args map[string]any,
 	agentID, reason, approvalID string, ev *metrics.Event) (*mcp.CallToolResult, error) {
 
+	// The approval, if any, is for this call only (callnote.go).
+	appr, ctx := takeCallApproval(ctx)
+	// Every execution path comes through here, so this is where an approval
+	// that no person made stops short of a protected tool.
+	if approvalID != "" {
+		if why := notByAPerson(entry, appr); why != "" {
+			return g.refuseNotByAPerson(ctx, entry, args, agentID, reason, approvalID, why, ev), nil
+		}
+	}
 	// u is the live upstream behind this entry; nil for built-ins, the
 	// fixture and anything else that isn't in the pool. pu is set instead
 	// when the entry's upstream is per_user: the connection is the
@@ -2248,13 +2271,13 @@ func (g *Gateway) dispatch(ctx context.Context, entry toolEntry, args map[string
 	if cfg != nil && cfg.IdentityHeader != "" {
 		if g.access != nil && g.scopeFor(ctx, agentID).Guest {
 			if !GuestSafe(entry.tool) {
-				return g.refuseGuestNotOpen(ctx, entry, agentID, reason, approvalID, ev), nil
+				return g.refuseGuestNotOpen(ctx, entry, args, agentID, reason, approvalID, ev), nil
 			}
 			callCtx = withoutForwardedKey(callCtx)
 		} else {
 			key, err := g.forwardKey(ctx, agentID)
 			if err != nil {
-				return g.refuseWithoutIdentity(ctx, entry, agentID, reason, approvalID, err, ev), nil
+				return g.refuseWithoutIdentity(ctx, entry, args, agentID, reason, approvalID, err, ev), nil
 			}
 			callCtx = WithForwardedKey(callCtx, key)
 		}
@@ -2279,6 +2302,23 @@ func (g *Gateway) dispatch(ctx context.Context, entry toolEntry, args map[string
 	callCtx = withCallReason(callCtx, reason)
 	// Each dispatch has a durable intent before the handler can change anything.
 	dispatchID := "dispatch_" + uuid.NewString()
+	// The call note (callnote.go) names this dispatch and these arguments,
+	// and it expires within a minute. So the upstream makes it right before
+	// it sends the call, once its connection is up, and again for a retry
+	// (freshCallNote); it rides on that attempt's context to the transport's
+	// header function and is written nowhere. One is made here too, and
+	// thrown away: a call that can have no note is refused before its intent
+	// is on record. Every execution path comes through here, so a tool that
+	// asks for a note is never called without one.
+	if entry.callNote {
+		mk := func(ctx context.Context) (string, error) {
+			return g.makeCallNote(ctx, entry, cfg, args, agentID, dispatchID, approvalID != "", appr)
+		}
+		if _, err := mk(ctx); err != nil {
+			return g.refuseWithoutNote(ctx, entry, args, agentID, reason, approvalID, err, ev), nil
+		}
+		callCtx = withCallNoteMaker(callCtx, mk)
+	}
 	auditArgs, _ := json.Marshal(args)
 	intent := audit.Event{ID: dispatchID + ".started", EventType: "call.dispatch", AgentID: agentID, UpstreamName: entry.upstream, ToolName: entry.tool.Name, Reason: reason, ApprovalID: approvalID, Arguments: auditArgs, Raiser: actor.Raiser{OwnerUserID: asUser}}
 	if err := g.audit.Write(ctx, intent); err != nil {
@@ -2304,9 +2344,16 @@ func (g *Gateway) dispatch(ctx context.Context, entry toolEntry, args map[string
 	outcome.ID = dispatchID + ".completed"
 	outcome.Arguments = nil
 	outcome.EventType = audit.EventCallSucceeded
+	var noNote *noNoteError
 	if err != nil {
 		outcome.EventType = audit.EventCallFailed
 		outcome.ResultSummary = auditText(err.Error(), summaryMaxBytes)
+		if errors.As(err, &noNote) {
+			// Not a failed call: it was never sent. Its row says what it
+			// was aimed at, as every refusal does.
+			outcome.Decision = "refused"
+			outcome.Arguments = auditArgs
+		}
 	} else {
 		outcome.ResultSummary = summariseResult(res)
 		if res.IsError {
@@ -2330,6 +2377,15 @@ func (g *Gateway) dispatch(ctx context.Context, entry toolEntry, args map[string
 		if auditErr != nil {
 			auditWriteFailed("outcome_retry", dispatchID, entry, auditErr)
 		}
+	}
+	if noNote != nil {
+		// The call was never sent, so its outcome is known, also when its
+		// row could not be saved: the answer only warns of that.
+		warning := ""
+		if auditErr != nil {
+			warning = auditMissingWarning(dispatchID)
+		}
+		return withDispatchID(noNoteResult(entry, agentID, noNote.cause, warning, ev), dispatchID), nil
 	}
 	auditMissing := false
 	if auditErr != nil {
@@ -2373,8 +2429,7 @@ func (g *Gateway) dispatch(ctx context.Context, entry toolEntry, args map[string
 		// Only the metadata carries the warning: the content and the
 		// structured content stay exactly as the upstream sent them, so
 		// code mode decodes the same value (it surfaces the warning itself).
-		res.Meta.AdditionalFields[AuditMissingMarker] = true
-		res.Meta.AdditionalFields[WarningMarker] = "Warning: the audit record for dispatch " + dispatchID + " was not saved. The result is complete."
+		markAuditMissing(res, auditMissingWarning(dispatchID)+" The result is complete.")
 	}
 	return res, nil
 }
@@ -2382,13 +2437,28 @@ func (g *Gateway) dispatch(ctx context.Context, entry toolEntry, args map[string
 // DispatchIDMarker is the result metadata key that names the dispatch a
 // result came from, so a caller (code mode's try_call) can look the call
 // up with audit.mine dispatch_id=… . AuditMissingMarker (value true) says
-// the completion audit row of a read-only call was not saved, and
-// WarningMarker carries the text that says so.
+// the completion audit row of a read-only call, or of a call that was not
+// sent, was not saved, and WarningMarker carries the text that says so.
 const (
 	DispatchIDMarker   = codemode.DispatchIDMarker
 	AuditMissingMarker = codemode.AuditMissingMarker
 	WarningMarker      = codemode.WarningMarker
 )
+
+// auditMissingWarning says that the completion row of a dispatch is missing.
+func auditMissingWarning(dispatchID string) string {
+	return "Warning: the audit record for dispatch " + dispatchID + " was not saved."
+}
+
+// markAuditMissing puts warning into the metadata of res, which must be the
+// caller's own: a new result or one of withDispatchID.
+func markAuditMissing(res *mcp.CallToolResult, warning string) {
+	if res.Meta == nil {
+		res.Meta = &mcp.Meta{AdditionalFields: map[string]any{}}
+	}
+	res.Meta.AdditionalFields[AuditMissingMarker] = true
+	res.Meta.AdditionalFields[WarningMarker] = warning
+}
 
 // withDispatchID is res with the dispatch id in its metadata. It copies
 // the result and its metadata map, so a handler that returns a shared
@@ -2447,7 +2517,7 @@ func (g *Gateway) forwardKey(ctx context.Context, callerID string) (string, erro
 // upstream is never contacted, the audit row and the metric say why, and
 // the agent gets a message it can act on. Key material never appears in
 // any of them.
-func (g *Gateway) refuseWithoutIdentity(ctx context.Context, entry toolEntry, agentID, reason, approvalID string,
+func (g *Gateway) refuseWithoutIdentity(ctx context.Context, entry toolEntry, args map[string]any, agentID, reason, approvalID string,
 	cause error, ev *metrics.Event) *mcp.CallToolResult {
 	var msg string
 	if errors.Is(cause, ErrNoIdentityKey) {
@@ -2457,13 +2527,8 @@ func (g *Gateway) refuseWithoutIdentity(ctx context.Context, entry toolEntry, ag
 		msg = fmt.Sprintf("%s needs your identity key and toolyard could not resolve it; the call was not made.", entry.upstream)
 		log.Printf("identity-forward: tool=%s upstream=%s agent=%s refused: %v", entry.tool.Name, entry.upstream, agentID, cause)
 	}
-	_ = g.audit.Write(ctx, audit.Event{
-		EventType:     audit.EventCallFailed,
-		AgentID:       agentID,
-		UpstreamName:  entry.upstream,
-		ToolName:      entry.tool.Name,
-		Reason:        reason,
-		ApprovalID:    approvalID,
+	g.auditRefusedCall(ctx, entry, args, audit.Event{
+		EventType: audit.EventCallFailed, AgentID: agentID, Reason: reason, ApprovalID: approvalID,
 		ResultSummary: "identity: " + cause.Error(),
 	})
 	ev.Outcome = metrics.OutcomeError
@@ -2844,7 +2909,7 @@ func (g *Gateway) Execute(ctx context.Context, req *approval.Request) {
 		}
 		stampRaiser(ev, raiser)
 		approvalMetrics(ev, req)
-		g.denyUngranted(execCtx, entry, req.AgentID, req.ID, ev)
+		g.denyUngranted(execCtx, entry, req.Arguments, req.AgentID, req.ID, ev)
 		ev.TotalLatencyMs = int(time.Since(started).Milliseconds())
 		if g.metrics != nil {
 			g.metrics.Record(*ev)
@@ -2872,7 +2937,20 @@ func (g *Gateway) Execute(ctx context.Context, req *approval.Request) {
 	}
 	stampRaiser(ev, raiser)
 	approvalMetrics(ev, req)
-	res, dispatchErr := g.dispatch(execCtx, entry, req.Arguments, req.AgentID, req.Reason, req.ID, ev)
+	// A protected tool's rules hold until the moment it runs.
+	if d, no := g.deniedNow(entry, req); no {
+		why := "denied by policy before the call ran: " + d.Reason
+		denied := audit.Event{EventType: audit.EventCallDenied, AgentID: req.AgentID, Decision: "deny", ApprovalID: req.ID, Reason: req.Reason, ResultSummary: why}
+		denied.SetDecider(actor.Decider{Via: actor.ViaPolicy, Ref: d.RuleID})
+		g.auditRefusedCall(execCtx, entry, req.Arguments, denied)
+		ev.Outcome, ev.ErrorClass = metrics.OutcomeDenied, "policy"
+		if g.metrics != nil {
+			g.metrics.Record(*ev)
+		}
+		g.persistApprovalResult(ctx, req.ID, mcp.NewToolResultError("nothing ran: "+why), nil)
+		return
+	}
+	res, dispatchErr := g.dispatch(withCallApproval(execCtx, busApproval(req)), entry, req.Arguments, req.AgentID, req.Reason, req.ID, ev)
 	ev.TotalLatencyMs = int(time.Since(started).Milliseconds())
 	if g.metrics != nil {
 		g.metrics.Record(*ev)

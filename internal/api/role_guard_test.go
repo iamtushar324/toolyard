@@ -26,6 +26,7 @@ func registeredRoutePaths(t *testing.T) []string {
 	consts := map[string]string{
 		"MemoryWebhookIngestPath": MemoryWebhookIngestPath,
 		"MemoryWebhookJobsPrefix": MemoryWebhookJobsPrefix,
+		"callNoteKeyPath":         callNoteKeyPath,
 	}
 	files, err := filepath.Glob("*.go")
 	if err != nil {
@@ -106,7 +107,7 @@ func memberAllowlist() map[string]bool {
 	allowed := map[string]bool{}
 	for _, mp := range []string{
 		"GET /v1/health",
-		"GET /v1/auth/me", "GET /v1/auth/config",
+		"GET /v1/auth/me", "GET /v1/auth/config", "GET /v1/call-note/key",
 		"POST /v1/auth/logout", "POST /v1/auth/login", "POST /v1/auth/clerk/session",
 		"POST /v1/connect/t3",
 		"GET /v1/inbox", "GET /v1/inbox/x", "GET /v1/inbox/sessions", "GET /v1/inbox/grants", "GET /v1/inbox/info",

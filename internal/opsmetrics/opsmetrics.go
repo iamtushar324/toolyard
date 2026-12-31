@@ -229,7 +229,7 @@ func newRegistry(state *ops.State, start time.Time, now func() time.Time, gorout
 	for _, o := range []string{"ok", "error", "denied", "approval", "refused_draining"} {
 		r.toolCalls.with(o)
 	}
-	for _, s := range []string{"intent", "outcome", "approval"} {
+	for _, s := range []string{"intent", "outcome", "refusal", "approval", "decision"} {
 		r.auditFailures.with(s)
 	}
 	for _, l := range []string{"debug", "info", "warn", "error"} {
@@ -255,7 +255,7 @@ func SetBuildInfo(version string) { std.version.Store(version) }
 func SetDBPinger(ping func(context.Context) error) { std.pinger.Store(pingerBox{fn: ping}) }
 
 // IncAuditWriteFailure counts an audit record that could not be written.
-// stage is "intent", "outcome" or "approval".
+// stage is "intent", "outcome", "refusal", "approval" or "decision".
 func IncAuditWriteFailure(stage string) { std.auditFailures.with(stage).inc() }
 
 // IncGoroutinePanic counts a panic recovered in a background loop or

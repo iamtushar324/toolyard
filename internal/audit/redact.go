@@ -1,7 +1,9 @@
 package audit
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"regexp"
 )
 
@@ -76,16 +78,22 @@ func RedactString(s string) string {
 }
 
 // RedactJSONBytes walks a json.RawMessage, redacting all string-valued
-// leaves. Numbers / bools / nulls pass through. Returns the original bytes
+// leaves. Numbers / bools / nulls pass through; a number keeps its digits, so
+// two ids above 2^53 stay two ids. Returns the original bytes
 // unchanged if parsing fails (we never want to drop audit data because of a
 // redactor bug).
 func RedactJSONBytes(in json.RawMessage) json.RawMessage {
 	if len(in) == 0 {
 		return in
 	}
+	dec := json.NewDecoder(bytes.NewReader(in))
+	dec.UseNumber()
 	var v any
-	if err := json.Unmarshal(in, &v); err != nil {
+	if err := dec.Decode(&v); err != nil {
 		return in
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return in // more than one value: not JSON we can walk
 	}
 	v = redactAny(v)
 	out, err := json.Marshal(v)

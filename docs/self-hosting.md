@@ -818,7 +818,9 @@ the database and serves only that copy. How sync, review and limits work:
 - **Upgrade: API changes to watch.** An Inbox decision sent with an
   operator token is now recorded with `decided_via: operator` (it was
   `dashboard`) in the item and its audit row; scripts that
-  filter on `decided_via` should accept it. `GET /v1/settings` gains the
+  filter on `decided_via` should accept it. The same goes for the
+  `/v1/approvals` routes that decide a held call (they recorded
+  `dashboard`, `dashboard_batch` or `push_token`). `GET /v1/settings` gains the
   skills keys `skills_trusted_github_owners` (default `""`) and
   `skills_change_allow_build_files` (default `false`); both need an
   operator token's owner scope to change. `GET /v1/auth/config` lists
@@ -1213,6 +1215,15 @@ server's shared credentials only. A guest's call to any other tool of that serve
 open to guests"), and a member without a key is refused as before. The
 invite's servers and tools still apply first. toolyard reads the marker
 from the server's tool list (it follows a catalog refresh).
+
+**Call notes and protected tools.** An upstream can ask, with two more
+`_meta` keys on a tool, for a signed note of who is behind each call
+(`toolyard/callNote`), and that a person decides each call
+(`toolyard/protect`: `"ask"` or `"human"`). There is nothing to switch on.
+`GET /v1/call-note/key` answers the public key for the server that checks the
+notes; it needs no session and holds no secret. A caller whose owner never
+signed in with Clerk cannot call such a tool. See
+[guidelines/call-notes.md](guidelines/call-notes.md).
 
 ### Daily caps on tool calls
 
@@ -1802,7 +1813,7 @@ session key:
 | --- | --- |
 | `identity.key` | per-person identity keys |
 | `oauth.key` | upstream OAuth client secrets and tokens |
-| `secrets.key` | the secrets broker, callback and connection credentials, the Telegram bot token, the two tokens of the Inbox's Slack app |
+| `secrets.key` | the secrets broker, callback and connection credentials, the Telegram bot token, the two tokens of the Inbox's Slack app, the call note signing key |
 | `session.key` | dashboard session cookies (signing only; nothing stored) |
 
 Each file holds the base64 encoding of 32 random bytes. Surrounding
@@ -1998,7 +2009,7 @@ probes; every other path is a 404. The main listener never serves
 | `toolyard_goroutines` | gauge | goroutines that exist now |
 | `toolyard_tool_calls_total{outcome}` | counter | `ok`, `error`, `denied`, `approval`, `refused_draining` |
 | `toolyard_inflight_executions` | gauge | tool executions running now |
-| `toolyard_audit_write_failures_total{stage}` | counter | audit records not written: `intent`, `outcome`, `approval` |
+| `toolyard_audit_write_failures_total{stage}` | counter | audit records not written: `intent`, `outcome`, `refusal` (a call that did not run), `approval`, `decision` (an Inbox decision) |
 | `toolyard_executions_outcome_unknown_total{path,cause}` | counter | executions that may have run but have no recorded result (`path` is `inbox` or `legacy`) |
 | `toolyard_goroutine_panics_total{loop}` | counter | panics recovered in background loops and goroutines; `loop="codemode-nested-call"` counts a tool that panicked during a code-mode script |
 | `toolyard_loop_last_success_timestamp_seconds{loop}` | gauge | last successful pass of each background loop |

@@ -82,7 +82,8 @@ func TestRedeemNamesIssuer(t *testing.T) {
 	ctx := context.Background()
 	r := submitDeploy(t, e, "ag_1")
 	alice := actor.Decider{UserID: "u_alice", Email: "alice@example.com", Name: "Alice", Via: actor.ViaDashboard}
-	if _, err := e.decide(ctx, r.ID, Decision{Action: "approve", Allow: []bool{true, true, false}, Decider: alice}); err != nil {
+	decided, err := e.decide(ctx, r.ID, Decision{Action: "approve", Allow: []bool{true, true, false}, Decider: alice})
+	if err != nil {
 		t.Fatal(err)
 	}
 	views, err := e.svc.Status(ctx, "ag_1", []string{r.ID})
@@ -97,6 +98,19 @@ func TestRedeemNamesIssuer(t *testing.T) {
 	if g.Decider() != want {
 		t.Fatalf("grant decider = %+v, want %+v", g.Decider(), want)
 	}
+	// How and when they decided: the grant itself is only what carries it.
+	if g.IssuedVia != actor.ViaDashboard || g.IssuedAt == 0 || g.IssuedAt != decided.DecidedAt {
+		t.Fatalf("issued via %q at %d, want dashboard at %d", g.IssuedVia, g.IssuedAt, decided.DecidedAt)
+	}
+	// Also when the caller goes away right after the use is on record.
+	gone, cancel := context.WithCancel(ctx)
+	cancel()
+	late := *g
+	late.IssuedByEmail, late.IssuedByName, late.IssuedVia, late.IssuedAt = "", "", "", 0
+	e.svc.noteGrantUse(gone, &late, map[string]any{"env": "prod", "migration": "0042"})
+	if late.Decider() != want || late.IssuedVia != actor.ViaDashboard || late.IssuedAt != decided.DecidedAt {
+		t.Fatalf("after the caller left: decider %+v, via %q at %d", late.Decider(), late.IssuedVia, late.IssuedAt)
+	}
 
 	if _, err := e.svc.db.ExecContext(ctx, `UPDATE inbox_grants SET issued_by = ? WHERE id = ?`, "u_other", views[0].Tools[1].GrantID); err != nil {
 		t.Fatal(err)
@@ -107,6 +121,9 @@ func TestRedeemNamesIssuer(t *testing.T) {
 	}
 	if d := g.Decider(); d.UserID != "u_other" || d.Email != "" || d.Name != "" {
 		t.Fatalf("mismatched issuer decider = %+v, want u_other with no email or name", d)
+	}
+	if g.IssuedVia != "" || g.IssuedAt != 0 {
+		t.Fatalf("mismatched issuer: decided via %q at %d, want nothing", g.IssuedVia, g.IssuedAt)
 	}
 }
 

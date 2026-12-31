@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/tusharbhardwaj/toolyard/internal/actor"
 	"github.com/tusharbhardwaj/toolyard/internal/audit"
@@ -176,17 +175,11 @@ func (s *Server) mySlackAction(w http.ResponseWriter, r *http.Request) {
 }
 
 // AuditSlackDecision writes the inbox.decide row of what by decided in
-// Slack: the same row as a decision on the page. The decision is saved
-// already, so the row is written even when the caller stops waiting.
+// Slack: the same row as a decision on the page.
 func (s *Server) AuditSlackDecision(ctx context.Context, req *inbox.Request, by actor.Decider, action, note string) {
-	if s.audit == nil {
-		return
+	if s.audit != nil {
+		s.auditInboxDecisionBy(ctx, req, by, action, note)
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	ev := audit.Event{EventType: "inbox.decide", AgentID: req.AgentID, Decision: action, Reason: note, ApprovalID: req.ID}
-	ev.SetDecider(by)
-	_ = s.audit.Write(ctx, ev)
 }
 
 // AuditSlackLink records that a person connected or disconnected their Slack

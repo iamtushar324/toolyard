@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/tusharbhardwaj/toolyard/internal/blobstore"
+	"github.com/tusharbhardwaj/toolyard/internal/callnote"
 	"github.com/tusharbhardwaj/toolyard/internal/keyguard"
 	"github.com/tusharbhardwaj/toolyard/internal/sealbox"
 	"github.com/tusharbhardwaj/toolyard/internal/store"
@@ -27,9 +28,9 @@ import (
 //     its key from keys on both sides, and the two sides must hold the same
 //     multiset of (identifying columns, plaintext hash) pairs. A value that
 //     does not open, on either side, is a failure.
-//   - The signing keys (server_keys grant_sign, approval_sign, vapid), the
-//     federation instance id and the key canaries, by name; each canary
-//     whose key is in keys must open on the target.
+//   - The signing keys (server_keys grant_sign, approval_sign, vapid,
+//     call-note-v1), the federation instance id and the key canaries, by
+//     name; each canary whose key is in keys must open on the target.
 //   - Every source blob, read back from the target blob store, must hash
 //     to its name.
 //
@@ -305,8 +306,9 @@ func namedRows() []namedRow {
 	}
 	var out []namedRow
 	// grant_sign signs Inbox grants, approval_sign approval tokens, vapid
-	// every push subscription: a changed key breaks what they signed.
-	for _, purpose := range []string{"grant_sign", "approval_sign", "vapid"} {
+	// every push subscription, call-note-v1 the call notes that upstreams
+	// check: a changed key breaks what they signed.
+	for _, purpose := range []string{"grant_sign", "approval_sign", "vapid", callnote.KeyPurpose} {
 		out = append(out, namedRow{
 			name:  "server_keys " + purpose,
 			query: `SELECT id, purpose, private_key, public_key, created_at FROM server_keys WHERE purpose = ?`,

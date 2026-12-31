@@ -69,6 +69,18 @@ func (g *Gateway) exactArguments(ctx context.Context, name string, fallback map[
 	return fallback
 }
 
+// exactArgsOf decodes a call's raw arguments and keeps their numbers as
+// they were written. Anything but an object is no arguments.
+func exactArgsOf(raw json.RawMessage) map[string]any {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var args map[string]any
+	if err := dec.Decode(&args); err != nil {
+		return nil
+	}
+	return args
+}
+
 func numericArgument(v any) (float64, bool) {
 	switch n := v.(type) {
 	case float64:

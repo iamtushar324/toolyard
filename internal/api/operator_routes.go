@@ -488,6 +488,7 @@ var operatorCatalog = []operatorCatalogEntry{
 	{"/v1/auth/logout", "POST", "end the browser session"},
 	{"/v1/auth/me", "GET", "the authenticated user"},
 	{"/v1/auth/config", "GET", "login methods"},
+	{callNoteKeyPath, "GET", "public key that verifies call notes (no session needed)"},
 	{"/v1/auth/clerk/session", "POST", "Clerk login (browser only)"},
 	{"/v1/connect/t3", "POST", "bkt3 server: Clerk session token -> the person's agent token (never via operator token)"},
 	{"/v1/connect/link/{id}", "GET POST", "one-time connect link an agent gave the person: GET shows the confirm page, its POST redeems the ticket and starts their sign-in to a server (browser only; never via operator token)"},

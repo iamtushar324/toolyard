@@ -421,6 +421,11 @@ lowered, and returns a warning with `path: "urgency"`.
   ("Doesn't match the request") only appear when your owner has the judge
   model switched on. Where a flag is
   fair, add evidence for it. Where it's caused by a mistake, fix the mistake.
+- **"Look-alike letters" is almost always a mistake.** A name or a value in
+  the call has a word that mixes Latin letters with similar ones of another
+  alphabet, or a character that nobody can see. The flag's `why` writes it
+  out. Take the value from its source again. If it is right as it is, say so
+  in your message.
 - **Don't reword a request to make a flag go away.** Dry runs are logged, and
   your owner sees how many you ran.
 

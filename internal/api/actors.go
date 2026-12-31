@@ -65,13 +65,19 @@ func (s *Server) requireUserFull(r *http.Request) (*identity.User, error) {
 // dashboardDecider is the signed-in user deciding through the dashboard.
 // via says which route (dashboard, dashboard_batch, push_token with a
 // session); Ref is their dashboard session id, the instrument that
-// identified them.
+// identified them. A request with an operator token is a program with that
+// person's key: whatever the route, it decides as itself (Via operator,
+// Ref the token), never as the person in the dashboard.
 func (s *Server) dashboardDecider(r *http.Request, u *identity.User, via string) actor.Decider {
+	if isOperatorRequest(r) {
+		via = actor.ViaOperator
+	}
 	return actor.Decider{UserID: u.ID, Email: u.Email, Name: u.Label(), Via: via, Ref: s.currentSessionID(r)}
 }
 
 // batchDecider is dashboardDecider for one "Allow all / Deny all" click:
-// Via dashboard_batch and one batch id as Ref on every row it decides.
+// Via dashboard_batch (operator for an operator token) and one batch id as
+// Ref on every row it decides.
 func (s *Server) batchDecider(r *http.Request, u *identity.User) actor.Decider {
 	d := s.dashboardDecider(r, u, actor.ViaDashboardBatch)
 	d.Ref = "batch_" + uuid.NewString()

@@ -855,8 +855,11 @@ func (b *Bus) decidedInline(ctx context.Context, existing *Request, d actor.Deci
 	return req
 }
 
-// DispatchCommitted releases a legacy decision committed by Inbox.
+// DispatchCommitted releases a legacy decision committed by Inbox. The
+// decision is made, so the caller's cancelled request stops neither its
+// audit row (approval.decide) nor the call.
 func (b *Bus) DispatchCommitted(ctx context.Context, id string) {
+	ctx = context.WithoutCancel(ctx)
 	req, err := b.Get(ctx, id)
 	if err != nil {
 		return

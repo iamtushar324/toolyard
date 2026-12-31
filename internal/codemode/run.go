@@ -81,7 +81,8 @@ const OutcomeUnknownMarker = "toolyard.outcome_unknown"
 const DispatchIDMarker = "toolyard.dispatch_id"
 
 // AuditMissingMarker (value true) says the gateway could not save the
-// completion audit row of a read-only call; its result is complete.
+// completion audit row of a read-only call, whose result is complete, or
+// of a call that it did not send.
 // WarningMarker is the text the gateway gives with it.
 const (
 	AuditMissingMarker = "toolyard.audit_missing"

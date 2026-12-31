@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tusharbhardwaj/toolyard/internal/callnote"
 	"github.com/tusharbhardwaj/toolyard/internal/identity"
 	"github.com/tusharbhardwaj/toolyard/internal/oauth"
 	"github.com/tusharbhardwaj/toolyard/internal/sealbox"
@@ -139,6 +140,14 @@ func sealSkillsDefaultToken(t *testing.T, e *env, key []byte) {
 	}
 }
 
+// sealCallNoteKey stores the call note signing key through its own package.
+func sealCallNoteKey(t *testing.T, e *env, key []byte) {
+	t.Helper()
+	if _, err := callnote.New(context.Background(), e.db, cipherFor(t, key)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A key without a canary is adopted only when it opens the data sealed
 // with it; a wrong key on disk is refused before anything is written.
 func TestAdoptionRequiresTheKeyToOpenExistingData(t *testing.T) {
@@ -160,6 +169,7 @@ func TestAdoptionRequiresTheKeyToOpenExistingData(t *testing.T) {
 			sealSkillSource(t, e, key, "webhook_secret_sealed", "skillhub-webhook|")
 		}},
 		{"skills default GitHub token", SecretsKey, sealSkillsDefaultToken},
+		{"call note key", SecretsKey, sealCallNoteKey},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -290,6 +300,7 @@ func TestSealedProbeFormatsMatchTheirPackages(t *testing.T) {
 		"../identitykeys/identitykeys.go":    {`s.cipher.Seal([]byte(token), []byte(userID))`, `s.cipher.Open(sealed, []byte(userID))`},
 		"../skillhub/sync.go":                {`[]byte("skillhub-token|" + id)`, `[]byte("skillhub-webhook|" + id)`},
 		"../skillhub/github_access.go":       {`[]byte("skillhub-default-token")`, `settings.SkillsGitHubToken`},
+		"../callnote/callnote.go":            {`KeyPurpose = "call-note-v1"`, `cipher.Seal(privKey.Seed(), []byte(KeyPurpose))`},
 	}
 	for path, wants := range sources {
 		b, err := os.ReadFile(filepath.FromSlash(path))
@@ -312,7 +323,7 @@ func TestSealedProbeFormatsMatchTheirPackages(t *testing.T) {
 		"toolyard.secrets.v1|A|value", "callback|A", "federation|A|B", "local|A|B", "host|A|B|C",
 		"toolyard.chat.v1|telegram|bot_token",
 		"toolyard.inbox.slack.v1|bot_token", "toolyard.inbox.slack.v1|app_token",
-		"skillhub-token|A", "skillhub-webhook|A", "skillhub-default-token",
+		"skillhub-token|A", "skillhub-webhook|A", "skillhub-default-token", "call-note-v1",
 		string(oauth.AAD("A", "access")), string(oauth.UserAAD("A", "B", "refresh")),
 	} {
 		if !built[want] {

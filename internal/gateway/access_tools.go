@@ -13,6 +13,11 @@ package gateway
 // intent, no arguments), and rejects the change if any tool would go from
 // ask to allow or deny. Only a person on the dashboard can relax an ask.
 // Policies are global, so only an admin's agent may change them at all.
+//
+// A tool its own server protects (callnote.go) is stricter still: an agent
+// may only move it towards deny, never back, and may not write an allow for
+// it even where a deny on the server hides the effect. A tool that is not in
+// the catalog right now may be such a tool, so an agent lifts no deny there.
 
 import (
 	"context"
@@ -194,12 +199,13 @@ func (g *Gateway) accessTools() []toolEntry {
 			obj([]string{"server"}, map[string]any{"server": map[string]any{"type": "string", "description": "Server name, as servers.list shows it."}}),
 			g.handleServersReconnect()),
 		accessEntry("audit.mine", auditUpstream,
-			"Your own recent calls and how toolyard decided them (tool, event, outcome, decision, reason, time, dispatch_id). Pass dispatch_id to see one dispatch: its start and, when it was saved, its outcome. Only your rows, never another agent's; no arguments or result bodies. Read-only.",
+			"Your own recent calls and how toolyard decided them (tool, event, outcome, decision, reason, time, dispatch_id, client session). Pass dispatch_id to see one dispatch: its start and, when it was saved, its outcome. Pass include_arguments to see what each call was aimed at and what your owner decided, call by call. Only your rows, never another agent's; no result bodies. Read-only.",
 			obj(nil, map[string]any{
-				"dispatch_id":   map[string]any{"type": "string", "description": "Only the rows of this dispatch (exact id, e.g. from an outcome_unknown answer or try_call's dispatch_id)."},
-				"limit":         map[string]any{"type": "integer", "minimum": 1, "maximum": auditMineMaxLimit, "description": "Default 50, max 200."},
-				"since":         map[string]any{"type": "string", "description": "Only rows at or after this RFC 3339 time (or unix milliseconds as a string)."},
-				"since_minutes": map[string]any{"type": "integer", "description": "Only rows from the last N minutes."},
+				"include_arguments": map[string]any{"type": "boolean", "description": "Add each row's arguments, with secrets redacted: what the call was made with, or, on an inbox.decide row, each call of the request with its params and verdict. Default false."},
+				"dispatch_id":       map[string]any{"type": "string", "description": "Only the rows of this dispatch (exact id, e.g. from an outcome_unknown answer or try_call's dispatch_id)."},
+				"limit":             map[string]any{"type": "integer", "minimum": 1, "maximum": auditMineMaxLimit, "description": "Default 50, max 200."},
+				"since":             map[string]any{"type": "string", "description": "Only rows at or after this RFC 3339 time (or unix milliseconds as a string)."},
+				"since_minutes":     map[string]any{"type": "integer", "description": "Only rows from the last N minutes."},
 			}),
 			g.handleAuditMine()),
 		accessEntry("access.whoami", accessUpstream,
@@ -220,13 +226,50 @@ type policyTarget struct {
 	upstream            string
 	forced              *policy.Action
 	escalate            func(args map[string]any) (string, bool)
+	// protect is the mark of the tool's own server (callnote.go).
+	protect policy.Protection
+	// absent: no tool of this name (or, for a probe, of this server) is in
+	// the catalog, so nobody knows whether its server protects it.
+	absent bool
 }
 
 func targetOf(e toolEntry) policyTarget {
 	return policyTarget{
 		name: e.tool.Name, upstream: e.upstream, forced: e.forcedAction, requireHuman: e.requireHuman,
-		denyOverridesForced: e.denyOverridesForced, escalate: e.escalate,
+		denyOverridesForced: e.denyOverridesForced, escalate: e.escalate, protect: e.protect,
 	}
+}
+
+// strictness orders the access words: allow, ask, deny.
+func strictness(word string) int {
+	switch word {
+	case AccessAllow:
+		return 0
+	case AccessDeny:
+		return 2
+	}
+	return 1
+}
+
+// ownRule is the word of the explicit policy on the tool itself; a tool
+// without one counts as ask, a protected tool's default.
+func ownRule(engine *policy.Engine, tool string) string {
+	if p, ok := engine.Get(policy.ScopeTool, tool); ok {
+		return p.Action
+	}
+	return AccessAsk
+}
+
+// liftsDeny reports a change that takes away, or loosens, the deny stored for
+// the (scope, target) that t stands for: the tool itself, or its server.
+func liftsDeny(cur, next *policy.Engine, scope string, t policyTarget) bool {
+	target := t.name
+	if scope == policy.ScopeUpstream {
+		target = t.upstream
+	}
+	was, had := cur.Get(scope, target)
+	is, has := next.Get(scope, target)
+	return had && was.Action == AccessDeny && !(has && is.Action == AccessDeny)
 }
 
 // accessWord maps an action to the word policies.* report.
@@ -339,7 +382,7 @@ func (g *Gateway) policyTargets(scope, target string) []policyTarget {
 		if i := strings.IndexByte(target, '.'); i > 0 {
 			up = target[:i]
 		}
-		return []policyTarget{{name: target, upstream: up}}
+		return []policyTarget{{name: target, upstream: up, absent: true}}
 	}
 	var out []policyTarget
 	seen := map[string]bool{}
@@ -351,7 +394,7 @@ func (g *Gateway) policyTargets(scope, target string) []policyTarget {
 	}
 	for _, p := range upstreamProbes {
 		if name := target + "." + p; !seen[name] {
-			out = append(out, policyTarget{name: name, upstream: target})
+			out = append(out, policyTarget{name: name, upstream: target, absent: len(seen) == 0})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
@@ -394,17 +437,42 @@ func (e *errPolicyChangeRejected) Error() string { return e.msg }
 //   - A tool-scope allow only lifts a deny. On a tool that already runs
 //     it would change nothing today and pin the tool open against a
 //     later server-wide ask.
+//   - A tool its server protects only gets stricter: allow, ask, deny is
+//     the one direction, for its access and for the policy on it.
+//   - A deny on a tool, or a server, that is not in the catalog stays: its
+//     server may protect it, and toolyard cannot tell before it is back.
+//     That holds for the access and for the stored rule itself, also where
+//     another deny covers the tool today and hides that this one goes.
 func policyChangeGuard(verb, scope, want string, targets []policyTarget) (
 	guard func(before, after *policy.Engine) error, changes *[]policyDelta, before map[string]string) {
 	changes = &[]policyDelta{}
 	before = map[string]string{}
 	guard = func(cur, next *policy.Engine) error {
-		var leaving, opened []string
+		var leaving, opened, loosened []string
 		*changes = (*changes)[:0]
 		for _, t := range targets {
 			b, _ := effectiveAccess(cur, t)
 			a, _ := effectiveAccess(next, t)
 			before[t.name] = b.String()
+			if t.protect != policy.ProtectNone {
+				if a != b {
+					*changes = append(*changes, policyDelta{Tool: t.name, Before: b.Word, After: a.Word, RequireHumanBefore: b.Human, RequireHumanAfter: a.Human})
+				}
+				switch own, wanted := ownRule(cur, t.name), ownRule(next, t.name); {
+				case strictness(a.Word) < strictness(b.Word):
+					loosened = append(loosened, fmt.Sprintf("%s (%s → %s)", t.name, b.Word, a.Word))
+				case scope == policy.ScopeTool && (want == AccessAllow || strictness(wanted) < strictness(own)):
+					loosened = append(loosened, fmt.Sprintf("%s (its own policy: %s → %s)", t.name, own, wanted))
+				}
+				continue
+			}
+			if t.absent && (b.Word == AccessDeny && a.Word != AccessDeny || liftsDeny(cur, next, scope, t)) {
+				return &errPolicyChangeRejected{
+					reason: "not_in_catalog",
+					msg: fmt.Sprintf("%s rejected: %s is denied and not in the catalog right now, so toolyard cannot tell whether its server protects it. "+
+						"Reconnect the server first (servers.reconnect), or ask a person to change it on the dashboard.", verb, t.name),
+				}
+			}
 			if scope == policy.ScopeTool && want == AccessAllow && b.Word == AccessAllow {
 				return &errPolicyChangeRejected{
 					reason: "allow_only_lifts_deny",
@@ -424,6 +492,15 @@ func policyChangeGuard(verb, scope, want string, targets []policyTarget) (
 			}
 			if policy.IsDestructiveName(t.name) && a.Word == AccessAllow && b.Word != AccessAllow {
 				opened = append(opened, fmt.Sprintf("%s (%s → allow)", t.name, b))
+			}
+		}
+		if len(loosened) > 0 {
+			return &errPolicyChangeRejected{
+				reason:  "protected_only_stricter",
+				changes: append([]policyDelta(nil), *changes...),
+				msg: fmt.Sprintf("%s rejected: it would loosen %d protected tool(s): %s. "+
+					"Their server protects them, so agents may only make them stricter (allow → ask → deny); a person can change them on the dashboard.",
+					verb, len(loosened), strings.Join(loosened, ", ")),
 			}
 		}
 		if len(leaving) > 0 {
@@ -457,12 +534,16 @@ type effectiveRow struct {
 	Access string `json:"access"`
 	// RequireHuman: an explicit ask decided it, so a person must decide
 	// each call (learned auto-approval rules do not apply).
-	RequireHuman bool   `json:"require_human,omitempty"`
-	RuleID       string `json:"rule_id"`
-	Rule         string `json:"rule"`
+	RequireHuman bool `json:"require_human,omitempty"`
+	// Protect is "ask" or "human" on a tool its own server protects.
+	Protect policy.Protection `json:"protect,omitempty"`
+	RuleID  string            `json:"rule_id"`
+	Rule    string            `json:"rule"`
 }
 
 const policyChangeHint = "An admin's agent can put a tool into ask, move it between allow and deny, or lift a deny on one tool with policies.set; only a person on the dashboard can take a tool out of ask, allow a whole server, or open a destructive-looking tool."
+
+const protectedChangeHint = "Its server protects this tool: an admin's agent can only make it stricter (allow → ask → deny) with policies.set, and learned auto-approval rules never decide it."
 
 func (g *Gateway) handlePoliciesList() directHandler {
 	return func(ctx context.Context, args map[string]any) (*mcp.CallToolResult, error) {
@@ -491,7 +572,7 @@ func (g *Gateway) handlePoliciesList() directHandler {
 			}
 			t := targetOf(e)
 			st, d := effectiveAccess(g.policy, t)
-			rows = append(rows, effectiveRow{Tool: e.tool.Name, Server: group, Access: st.Word, RequireHuman: st.Human, RuleID: d.RuleID, Rule: explainRuleFor(t, d)})
+			rows = append(rows, effectiveRow{Tool: e.tool.Name, Server: group, Access: st.Word, RequireHuman: st.Human, Protect: e.protect, RuleID: d.RuleID, Rule: explainRuleFor(t, d)})
 		}
 		sort.Slice(rows, func(i, j int) bool { return rows[i].Tool < rows[j].Tool })
 
@@ -563,14 +644,18 @@ func (g *Gateway) handlePoliciesExplain() directHandler {
 		switch {
 		case st.Word == AccessAllow && e.escalate != nil:
 			b.WriteString(" Some calls still need approval because of their arguments; the tool's description says which.")
-		case st.Word == AccessAllow && e.forcedAction == nil:
+		case st.Word == AccessAllow && e.forcedAction == nil && e.protect == policy.ProtectNone:
 			b.WriteString(" A call that declares _intent_category write, destructive, external_communication, financial or privileged_admin still needs approval.")
 		case st.Word == AccessAsk && st.Human:
 			b.WriteString(" In inbox mode, ask your owner with inbox.request; in execute mode the call is queued and runs only when a person allows it (learned auto-approval rules do not apply).")
 		case st.Word == AccessAsk:
 			b.WriteString(" In inbox mode, ask your owner with inbox.request; in execute mode the call is queued and runs when a person, or a learned auto-approval rule, allows it.")
 		}
-		b.WriteString(" " + policyChangeHint)
+		if e.protect == policy.ProtectNone {
+			b.WriteString(" " + policyChangeHint)
+		} else {
+			b.WriteString(" " + protectedChangeHint)
+		}
 		out := map[string]any{
 			"tool":          tool,
 			"server":        access.GroupOf(e.upstream, e.tool.Name),
@@ -579,6 +664,9 @@ func (g *Gateway) handlePoliciesExplain() directHandler {
 			"rule_id":       d.RuleID,
 			"rule":          rule,
 			"explanation":   b.String(),
+		}
+		if e.protect != policy.ProtectNone {
+			out["protect"] = e.protect
 		}
 		if p, ok := g.policy.Get(policy.ScopeTool, tool); ok {
 			out["tool_policy"] = p
@@ -946,6 +1034,8 @@ func (g *Gateway) handleServersReconnect() directHandler {
 const (
 	auditMineDefaultLimit = 50
 	auditMineMaxLimit     = 200
+	// auditMineArgsMax caps the arguments of one audit.mine row.
+	auditMineArgsMax = 8 << 10
 )
 
 type auditMineRow struct {
@@ -963,6 +1053,15 @@ type auditMineRow struct {
 	ApprovalID string `json:"approval_id,omitempty"`
 	DecidedVia string `json:"decided_via,omitempty"`
 	DecidedBy  string `json:"decided_by,omitempty"`
+	// ClientSessionID is the session that the caller's client named.
+	ClientSessionID string `json:"client_session_id,omitempty"`
+	// Detail is toolyard's own word on a call that ran under a grant (which
+	// inbox request, and how the owner decided) or that toolyard refused.
+	Detail string `json:"detail,omitempty"`
+	// Arguments are the row's arguments, redacted, with include_arguments.
+	// Longer ones than auditMineArgsMax are left out and only counted.
+	Arguments      json.RawMessage `json:"arguments,omitempty"`
+	ArgumentsBytes int             `json:"arguments_omitted_bytes,omitempty"`
 }
 
 // parseSince reads `since` (RFC 3339, or unix milliseconds) and
@@ -1013,6 +1112,7 @@ func (g *Gateway) handleAuditMine() directHandler {
 		}
 		dispatchID, _ := args["dispatch_id"].(string)
 		dispatchID = strings.TrimSpace(dispatchID)
+		withArgs, _ := args["include_arguments"].(bool)
 		// The filter is the caller's own id: no argument can widen it.
 		evs, err := g.audit.Query(ctx, audit.Filter{AgentID: agentID, Since: since, DispatchID: dispatchID, Limit: limit})
 		if err != nil {
@@ -1034,7 +1134,7 @@ func (g *Gateway) handleAuditMine() directHandler {
 				TS: time.UnixMilli(e.TS).UTC().Format(time.RFC3339Nano), Tool: e.ToolName, Server: e.UpstreamName,
 				Event: e.EventType, Decision: e.Decision, Reason: e.Reason, Via: e.Via, ApprovalID: e.ApprovalID,
 				DecidedVia: e.DecidedVia, DecidedBy: e.DecidedByEmail,
-				DispatchID: audit.DispatchIDOf(e.ID),
+				DispatchID: audit.DispatchIDOf(e.ID), ClientSessionID: e.ClientSessionID,
 			}
 			if r.DispatchID != "" {
 				switch e.EventType {
@@ -1048,6 +1148,14 @@ func (g *Gateway) handleAuditMine() directHandler {
 			}
 			if r.DecidedBy == "" {
 				r.DecidedBy = e.DecidedByName
+			}
+			if e.Decision == "grant" || e.Decision == "refused" {
+				r.Detail = e.ResultSummary
+			}
+			if withArgs && len(e.Arguments) > auditMineArgsMax {
+				r.ArgumentsBytes = len(e.Arguments)
+			} else if withArgs {
+				r.Arguments = e.Arguments
 			}
 			rows = append(rows, r)
 		}

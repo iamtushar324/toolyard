@@ -143,6 +143,7 @@ type Server struct {
 	guide           *inbox.Guide
 	notes           *notes.Service
 	voice           *voice.Service
+	callNotes       CallNoteKey
 	secrets         *secrets.Service
 	chatTelegram    ChatTelegram
 	inboxSlack      InboxSlack
@@ -249,6 +250,9 @@ type Options struct {
 	Guide     *inbox.Guide
 	// Passkeys confirm high-risk approvals (/v1/passkeys/*). Optional.
 	Passkeys *passkey.Service
+	// CallNotes answers GET /v1/call-note/key: *callnote.Service. Optional;
+	// nil, or a service without a key, answers 404.
+	CallNotes CallNoteKey
 	// IdentityKeys, when set, enables the per-person identity key routes
 	// (issue, reveal once, rotate, revoke, registry status). Optional.
 	IdentityKeys *identitykeys.Service
@@ -335,6 +339,7 @@ func New(ctx context.Context, opts Options) *Server {
 		access:          opts.Access,
 		ownerEmail:      strings.TrimSpace(opts.OwnerEmail),
 		clerkOwnerOnly:  opts.ClerkOwnerOnly,
+		callNotes:       opts.CallNotes,
 		codeRuns:        opts.CodeRuns,
 		jobs:            opts.Jobs,
 		skillsAdmin:     opts.SkillsAdmin,
@@ -418,6 +423,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/auth/logout", s.authLogout)
 	mux.HandleFunc("/v1/auth/me", s.authMe)
 	mux.HandleFunc("/v1/auth/config", s.authConfig)
+	mux.HandleFunc(callNoteKeyPath, s.callNoteKey)
 	mux.HandleFunc("/v1/auth/clerk/session", s.authClerkSession)
 	mux.HandleFunc("/v1/connect/t3", s.connectT3)
 	s.connectLinkRoutes(mux)

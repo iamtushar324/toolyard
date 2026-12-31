@@ -8,6 +8,7 @@ package auditlink
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/tusharbhardwaj/toolyard/internal/actor"
 	"github.com/tusharbhardwaj/toolyard/internal/approval"
@@ -83,6 +84,10 @@ func EventFor(req *approval.Request, eventType string) (ev audit.Event, ok bool)
 	case "approval.decide":
 		ev.EventType = audit.EventApprovalDecide
 		ev.Decision = req.Status
+		// What was decided: a denied call leaves no call.dispatch row.
+		if req.Arguments != nil {
+			ev.Arguments, _ = json.Marshal(req.Arguments)
+		}
 		ev.SetDecider(req.Decider())
 	case "approval.expire":
 		ev.EventType = audit.EventApprovalExpire
