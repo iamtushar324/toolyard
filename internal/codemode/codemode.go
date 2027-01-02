@@ -107,6 +107,12 @@ type Tool struct {
 	// gateway's injected fields (_reason and friends) already removed.
 	Properties map[string]any
 	Required   []string
+	// Closed is the schema's additionalProperties: false: a parameter it
+	// does not name is refused.
+	Closed bool
+	// Note and ServerNote are what the toolyard admin wrote for agents
+	// about this tool and its server ("" for none).
+	Note, ServerNote string
 	// Defs is the input schema's root $defs, so a property's local $ref
 	// ("#/$defs/X") resolves; nil when the schema has none.
 	Defs map[string]any

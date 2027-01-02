@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"strings"
 
+	"go.starlark.net/resolve"
 	"go.starlark.net/starlark"
-	"go.starlark.net/starlarkstruct"
 	"go.starlark.net/syntax"
 )
 
@@ -47,6 +47,10 @@ func (c callRequest) label() string {
 
 // sink is the parent as the script sees it.
 type sink interface {
+	// plan hands over the calls written out in the script, before any of
+	// them is made, and the language it runs in. It returns why the script
+	// must not start, "" to go on.
+	plan(calls []plannedCall, lang string) string
 	// start asks the parent to make one tool call. It returns the call's
 	// id and the channel its one answer arrives on; a non-empty Error in
 	// the answer is the call's failure.
@@ -82,23 +86,30 @@ type scriptResult struct {
 // limits. stopNote names the deadline reported when ctx ends the run.
 func runScript(ctx context.Context, start startMsg, s sink, stopNote string) scriptResult {
 	predeclared := starlark.StringDict{}
+	servers := map[string]bool{}
 	// targets maps each tool builtin to the call it makes, for try_call
 	// and parallel.
 	targets := map[*starlark.Builtin]callRequest{}
 	for _, srv := range start.Servers {
-		members := starlark.StringDict{}
+		v := &serverValue{ident: srv.Ident, members: starlark.StringDict{}, loose: starlark.StringDict{}}
 		for _, m := range srv.Members {
 			b := toolBuiltin(ctx, srv.Ident, m, s)
 			targets[b] = callRequest{server: srv.Ident, member: m}
-			members[m] = b
+			v.members[m] = b
+		}
+		for _, m := range srv.Loose {
+			b := toolBuiltin(ctx, srv.Ident, m, s)
+			targets[b] = callRequest{server: srv.Ident, member: m}
+			v.loose[m] = b
 		}
 		for ident, msg := range srv.Refused {
-			if _, taken := members[ident]; taken {
+			if _, taken := v.members[ident]; taken {
 				continue
 			}
-			members[ident] = refusingBuiltin(ident, msg)
+			v.members[ident] = refusingBuiltin(ident, msg)
 		}
-		predeclared[srv.Ident] = starlarkstruct.FromStringDict(starlark.String(srv.Ident), members)
+		predeclared[srv.Ident] = v
+		servers[srv.Ident] = true
 	}
 	maxParallel := start.MaxParallel
 	if maxParallel <= 0 || maxParallel > maxParallelCalls {
@@ -106,9 +117,10 @@ func runScript(ctx context.Context, start startMsg, s sink, stopNote string) scr
 	}
 	// A server of the same name keeps its binding: the helpers are new,
 	// the server keys are what existing scripts use.
-	for name, b := range map[string]*starlark.Builtin{
+	for name, b := range map[string]starlark.Value{
 		"try_call": tryCallBuiltin(ctx, s, targets),
 		"parallel": parallelBuiltin(ctx, s, targets, maxParallel),
+		"json":     jsonModule,
 	} {
 		if _, taken := predeclared[name]; !taken {
 			predeclared[name] = b
@@ -139,14 +151,22 @@ func runScript(ctx context.Context, start startMsg, s sink, stopNote string) scr
 		}
 	}()
 
-	opts := &syntax.FileOptions{
-		TopLevelControl: true,
-		While:           true,
-		Set:             true,
-		GlobalReassign:  true,
-		Recursion:       true,
+	file, prog, err := starlark.SourceProgramOptions(starlarkOptions, scriptName, start.Code, predeclared.Has)
+	if file != nil {
+		// Parsed: check the calls it spells out before the first one runs.
+		// With a name undefined the script cannot start either way, and the
+		// plan only adds the other mistakes to the report.
+		calls := starlarkPlan(file, servers)
+		if len(calls) > 0 || start.Language == LanguageAuto {
+			if refusal := s.plan(calls, LanguageStarlark); refusal != "" && err == nil {
+				return scriptResult{errKind: "runtime", errMsg: refusal}
+			}
+		}
 	}
-	globals, err := starlark.ExecFileOptions(opts, thread, scriptName, start.Code, predeclared)
+	var globals starlark.StringDict
+	if err == nil {
+		globals, err = prog.Init(thread, predeclared)
+	}
 	if err != nil {
 		kind, msg := classifyError(err)
 		// fail("m" * (9 << 20)) must not become a message no pipe carries.
@@ -194,6 +214,10 @@ func resultTooBig(n int) scriptResult {
 // so the agent sees the line.
 func classifyError(err error) (kind, msg string) {
 	msg = err.Error()
+	var undefined resolve.ErrorList
+	if errors.As(err, &undefined) {
+		return "runtime", resolveErrors(undefined)
+	}
 	var evalErr *starlark.EvalError
 	if errors.As(err, &evalErr) {
 		msg = evalErr.Backtrace()

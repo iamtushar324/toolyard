@@ -36,9 +36,10 @@ type ExecOptions struct {
 	// (Bifrost clients never do); nested calls carry it, or one derived
 	// from the script.
 	Reason string
-	// Language is LanguageStarlark (also "") or LanguageJavaScript.
+	// Language is LanguageStarlark (also ""), LanguageJavaScript or
+	// LanguageAuto.
 	Language string
-	// Echo is EchoFull (also ""), EchoPreview or EchoNone.
+	// Echo is EchoFull (also ""), EchoPreview, EchoNone or EchoAuto.
 	Echo string
 }
 
@@ -91,13 +92,17 @@ func (r *Runtime) ExecuteToolCode(ctx context.Context, code, reason string) (tex
 // is cut first (fitLogs), so the error or the returned value stays whole.
 // The other modes also add the call ledger to its Environment block.
 func (r *Runtime) Execute(ctx context.Context, code string, opts ExecOptions) ExecResult {
-	lang, err := ParseLanguage(opts.Language)
-	if err != nil {
-		return ExecResult{Text: err.Error(), Failed: true}
+	lang, echo := opts.Language, opts.Echo
+	var err error
+	if lang != LanguageAuto {
+		if lang, err = ParseLanguage(lang); err != nil {
+			return ExecResult{Text: err.Error(), Failed: true}
+		}
 	}
-	echo, err := ParseEcho(opts.Echo)
-	if err != nil {
-		return ExecResult{Text: err.Error(), Failed: true}
+	if echo != EchoAuto {
+		if echo, err = ParseEcho(echo); err != nil {
+			return ExecResult{Text: err.Error(), Failed: true}
+		}
 	}
 	code = strings.TrimSpace(code)
 	if code == "" {
@@ -199,7 +204,7 @@ func (r *Runtime) execute(ctx context.Context, code string, o execOptions) execu
 		Language: lang, MaxParallel: maxParallelCalls, MemoryMiB: r.worker.MemoryMiB}
 	var res scriptResult
 	switch {
-	case r.inProcess && lang == LanguageJavaScript:
+	case r.inProcess && (lang == LanguageJavaScript || lang == LanguageAuto && detectLanguage(code, start.Servers) == LanguageJavaScript):
 		res = runJS(runCtx, start, s, stopNote)
 	case r.inProcess:
 		res = runScript(runCtx, start, s, stopNote)
@@ -221,6 +226,12 @@ func (r *Runtime) execute(ctx context.Context, code string, o execOptions) execu
 		if s.sentCount() == 0 {
 			res.errMsg = msgInterruptedNothingRan
 		}
+	}
+	if s.lang != LanguageAuto {
+		lang = s.lang
+	} else {
+		// The worker ended before it named the language.
+		lang = LanguageStarlark
 	}
 	return execution{cat: cat, s: s, res: res, lang: lang, echo: echo}
 }
@@ -273,8 +284,19 @@ type session struct {
 	// of the output; echoCut is set once they reached it.
 	echoBytes int
 	echoCut   bool
+	// short holds, under EchoAuto, the preview of each full echo line by its
+	// index in logs: render shows it when the script has output of its own.
+	short map[int]string
+	// printed is set by the script's first print.
+	printed bool
 	// reqIDs numbers in-process calls (a worker numbers its own).
 	reqIDs int
+	// planned is set once the script's plan was checked, problems what it
+	// showed (checkplan.go). helped are the tools whose parameters an error
+	// of this run already gave.
+	planned  bool
+	problems []planProblem
+	helped   map[string]bool
 
 	// prints are the print() lines alone, for RunResult.Logs.
 	prints     []string
@@ -422,12 +444,11 @@ func (s *session) admit(req callRequest) (*preparedCall, *parentMsg) {
 		if srv = s.cat.byIdent(req.server); srv == nil {
 			return fail(ErrorScriptError, fmt.Sprintf("tool call failed: unknown server %q", req.server))
 		}
-		var ok bool
-		if b, ok = srv.byIdent[req.member]; !ok {
+		if b = srv.find(req.member); b == nil {
 			if names, amb := srv.ambiguous[canonicalName(req.member)]; amb {
 				return fail(ErrorScriptError, ambiguityError(srv.ident, req.member, names).Error())
 			}
-			return fail(ErrorScriptError, fmt.Sprintf("tool call failed: %s has no tool %q", srv.ident, req.member))
+			return fail(ErrorScriptError, "tool call failed: "+s.cat.unknownTool(srv, req.member))
 		}
 	}
 	t := b.tool
@@ -525,9 +546,13 @@ func (s *session) perform(pc *preparedCall) (reply parentMsg) {
 		}
 		if w := auditWarningOf(res); w != "" && !handled {
 			reply.Warning = w
-			// print, not echoLine: echo preview and none keep it, and a
-			// structured run's Logs carry it too.
-			s.print(fmt.Sprintf("[TOOL] %s warning: %s", label, w))
+			// log, not echoLine: echo preview and none keep it, and a
+			// structured run's Logs carry it too. It is not the script's own
+			// output.
+			s.log(fmt.Sprintf("[TOOL] %s warning: %s", label, w))
+			if s.record {
+				s.keepPrint(fmt.Sprintf("[TOOL] %s warning: %s", label, w))
+			}
 		}
 	}()
 	if s.hooks != nil {
@@ -593,6 +618,9 @@ func (s *session) perform(pc *preparedCall) (reply parentMsg) {
 
 	if err != nil {
 		msg := fmt.Sprintf("tool call failed for %s: %v", label, err)
+		if failStatus == StatusFailed {
+			msg += s.argumentHelp(t, label, err.Error())
+		}
 		s.echoLine(fmt.Sprintf("[TOOL] %s error: %v", label, err), true)
 		s.complete(st, req, pcall, out, res, err, msg, handled)
 		ledgerStatus = failStatus
@@ -605,6 +633,9 @@ func (s *session) perform(pc *preparedCall) (reply parentMsg) {
 		text = cut(text, maxErrorBytes, "… [error text truncated at 64 KiB]")
 		s.echoLine(fmt.Sprintf("[TOOL] %s error result: %s", label, text), true)
 		msg := fmt.Sprintf("tool call failed for %s: %s", label, text)
+		if failStatus == StatusFailed {
+			msg += s.argumentHelp(t, label, text)
+		}
 		if s.record && out.status == StatusSucceeded {
 			// A failed result the classifier did not place.
 			out = callOutcome{status: StatusFailed, runStatus: StatusFailed, kind: ErrorToolError}
@@ -812,6 +843,9 @@ func (s *session) afterCall(pc PendingCall, out CallOutcome) {
 
 // print makes a session the in-process script's print sink.
 func (s *session) print(text string) {
+	s.mu.Lock()
+	s.printed = true
+	s.mu.Unlock()
 	s.log(text)
 	if s.record {
 		s.keepPrint(text)
@@ -863,24 +897,46 @@ func (s *session) echoResponse(label, quoted, text string) {
 	switch s.echo {
 	case EchoNone:
 	case EchoPreview:
-		// Cut first, so a 6 MiB answer is not split into words for 500
-		// bytes of preview.
-		head := text
-		if len(head) > 4*echoPreviewBytes {
-			head = cut(head, 4*echoPreviewBytes, "")
-		}
-		preview := strings.Join(strings.Fields(head), " ")
-		more := ""
-		if len(preview) > echoPreviewBytes {
-			cut := echoPreviewBytes
-			for cut > 0 && !utf8.RuneStart(preview[cut]) {
-				cut--
-			}
-			preview, more = preview[:cut], "…"
-		}
-		s.echoLine(fmt.Sprintf("[TOOL] %s preview (%d bytes): %s%s", label, len(text), preview, more), false)
+		s.echoLine(previewLine(label, text), false)
 	default:
-		s.echoLine(fmt.Sprintf("[TOOL] %s raw response: %s", label, quoted), false)
+		line := fmt.Sprintf("[TOOL] %s raw response: %s", label, quoted)
+		if s.echo == EchoAuto && s.lang == LanguageJavaScript && len(line) > 2*echoPreviewBytes {
+			s.echoBoth(line, previewLine(label, text))
+			return
+		}
+		s.echoLine(line, false)
+	}
+}
+
+// previewLine is an answer's echo line under echo "preview".
+func previewLine(label, text string) string {
+	// Cut first, so a 6 MiB answer is not split into words for 500 bytes of
+	// preview.
+	head := text
+	if len(head) > 4*echoPreviewBytes {
+		head = cut(head, 4*echoPreviewBytes, "")
+	}
+	preview := strings.Join(strings.Fields(head), " ")
+	return fmt.Sprintf("[TOOL] %s preview (%d bytes): %s", label, len(text), cut(preview, echoPreviewBytes, "…"))
+}
+
+// echoBoth records a full echo line and its preview; render picks one. Past
+// the echo share of the output only the preview is kept.
+func (s *session) echoBoth(full, preview string) {
+	s.mu.Lock()
+	room := s.echoBytes+len(full) <= s.echoBudget() && s.logBytes+len(full) <= s.r.limits.MaxOutputBytes && !s.truncated
+	if room {
+		if s.short == nil {
+			s.short = map[int]string{}
+		}
+		s.short[len(s.logs)] = preview
+		s.echoBytes += len(full) + 1
+		s.logBytes += len(full) + 1
+		s.logs = append(s.logs, full)
+	}
+	s.mu.Unlock()
+	if !room {
+		s.echoLine(preview, false)
 	}
 }
 
@@ -911,10 +967,18 @@ func (s *session) echoLine(line string, failure bool) {
 	s.log(line)
 }
 
-func (s *session) snapshotLogs() []string {
+// snapshotLogs is the print log; with brief set, each answer that has a
+// preview shows that.
+func (s *session) snapshotLogs(brief bool) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]string(nil), s.logs...)
+	out := append([]string(nil), s.logs...)
+	if brief {
+		for i, p := range s.short {
+			out[i] = p
+		}
+	}
+	return out
 }
 
 // addLedger records one call's line in the ledger.
@@ -981,35 +1045,54 @@ func resultText(res *mcp.CallToolResult, toolName string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// render is the response text for each outcome: Bifrost's for a Starlark
-// run with echo full, the same shape with the call ledger in the
-// Environment block and JavaScript's hints and note otherwise. The print
-// output gives way first when the text would pass the output limit, so the
-// error or the returned value stays whole.
+// render is the response text for each outcome, in Bifrost's shape and
+// wording, which agents and a few programs read: the print output, the
+// returned value after "Return value: ", and an Environment block. That
+// block says only what the reader can use: after a success, the calls made
+// (not under Starlark's echo full, where each has its [TOOL] line); after a
+// failure, the whole ledger and the servers there are. The print output
+// gives way first when the text would pass the output limit, so the error
+// or the returned value stays whole.
 func (r *Runtime) render(ex execution, code string) (string, bool) {
 	serverKeys := ex.cat.idents()
-	logs := ex.s.snapshotLogs()
 	res := ex.res
 	js := ex.lang == LanguageJavaScript
-	keys := strings.Join(serverKeys, ", ")
-	env := "Environment:\n  Available server keys: " + keys
-	if js || ex.echo != EchoFull {
-		env += ledgerText(ex.s.ledgerSnapshot())
-	}
+	ex.s.mu.Lock()
+	own := res.hasResult || ex.s.printed
+	problems := ex.s.problems
+	ex.s.mu.Unlock()
+	logs := ex.s.snapshotLogs(ex.echo == EchoAuto && own)
+	ledger := ex.s.ledgerSnapshot()
+	withLedger := js || (ex.echo != EchoFull && ex.echo != EchoAuto)
 	max := r.limits.MaxOutputBytes
 	var text string
 	failed := false
 	switch {
+	case res.errKind != "" && strings.Contains(res.errMsg, foundBefore):
+		failed = true
+		text = fmt.Sprintf("Execution %s error:\n\n%s\n\nHints:\nCorrect every line above, then run the script again. There is nothing to undo.", res.errKind, res.errMsg)
 	case res.errKind != "":
 		failed = true
+		msg := res.errMsg
 		var hints []string
 		if js {
-			hints = jsErrorHints(res.errMsg, serverKeys)
+			hints = jsErrorHints(msg)
 		} else {
-			hints = errorHints(res.errKind, res.errMsg, usesExceptions(code), serverKeys)
+			hints = errorHints(res.errKind, msg, usesExceptions(code))
+			if m := undefinedName(msg); m != "" {
+				if real := ex.cat.meant(m); real != "" {
+					hints = append([]string{fmt.Sprintf("Call %s as %s(...).", m, real)}, hints...)
+				}
+			}
 		}
-		head := fmt.Sprintf("Execution %s error:\n\n%s\n\nHints:\n%s", res.errKind, res.errMsg, strings.Join(hints, "\n"))
-		tail := "\n\n" + env
+		if len(problems) > 0 && !strings.HasPrefix(msg, "script stopped") {
+			msg += "\n\nAlso seen in the script:\n" + problemText(problems)
+		}
+		head := fmt.Sprintf("Execution %s error:\n\n%s\n\nHints:\n%s", res.errKind, msg, strings.Join(hints, "\n"))
+		tail := "\n\nEnvironment:\n  Available server keys: " + strings.Join(serverKeys, ", ")
+		if withLedger {
+			tail += ledgerText(ledger)
+		}
 		logText := ""
 		if len(logs) > 0 {
 			logText = fitLogs("\n\nPrint Output:\n", logs, "\n", max-len(head)-len(tail))
@@ -1032,22 +1115,17 @@ func (r *Runtime) render(ex execution, code string) (string, bool) {
 		}
 		text = fmt.Sprintf("Execution completed but produced no data:\n\n"+
 			"The code executed without errors but returned no output %s.\n\n"+
-			"Hints:\n%s\n\n%s", what, strings.Join(hints, "\n"), env)
+			"Hints:\n%s", what, strings.Join(hints, "\n"))
+		if withLedger {
+			text += ledgerSummary(ledger)
+		}
 	default:
 		body := "Execution completed successfully."
 		if res.hasResult {
-			var pretty bytes.Buffer
-			if err := json.Indent(&pretty, res.result, "", "  "); err == nil {
-				body += "\nReturn value: " + pretty.String()
-			} else {
-				body += "\nReturn value: " + string(res.result)
-			}
+			body += "\nReturn value: " + compactJSON(res.result)
 		}
-		body += "\n\n" + env
-		if js {
-			body += "\nNote: This is a JavaScript (QuickJS) environment; the script is the body of an async function. Use MCP tools for external interactions."
-		} else {
-			body += "\nNote: This is a Starlark (Python subset) environment. Use MCP tools for external interactions."
+		if withLedger {
+			body += ledgerSummary(ledger)
 		}
 		text = body
 		if len(logs) > 0 {
@@ -1099,8 +1177,36 @@ func ledgerText(entries []LedgerEntry) string {
 	return b.String()
 }
 
+// ledgerSummary is the Environment block of a run that succeeded: one line
+// that counts the calls, or the whole ledger when one of them did not
+// succeed (the script caught it, and the reader should know).
+func ledgerSummary(entries []LedgerEntry) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	counts := map[string]int{}
+	var names []string
+	total := int64(0)
+	for _, e := range entries {
+		if e.Status != StatusSucceeded {
+			return "\n\nEnvironment:" + ledgerText(entries)
+		}
+		if counts[e.Tool] == 0 {
+			names = append(names, e.Tool)
+		}
+		counts[e.Tool]++
+		total += e.MS
+	}
+	for i, n := range names {
+		if c := counts[n]; c > 1 {
+			names[i] = fmt.Sprintf("%s ×%d", n, c)
+		}
+	}
+	return fmt.Sprintf("\n\nEnvironment:\n  Tool calls: %d, all succeeded (%d ms): %s", len(entries), total, strings.Join(names, ", "))
+}
+
 // jsErrorHints are the debugging hints for a failed JavaScript script.
-func jsErrorHints(msg string, keys []string) []string {
+func jsErrorHints(msg string) []string {
 	var hints []string
 	switch {
 	case strings.Contains(msg, "SyntaxError"):
@@ -1126,9 +1232,6 @@ func jsErrorHints(msg string, keys []string) []string {
 	}
 	if len(hints) == 0 {
 		hints = append(hints, "Check the error message above for details.")
-	}
-	if len(keys) > 0 {
-		hints = append(hints, "Available server keys: "+strings.Join(keys, ", "))
 	}
 	return append(hints, "Call tools with: const r = await tools.Server.tool({ param: value })")
 }
@@ -1177,6 +1280,16 @@ var undefinedRE = []*regexp.Regexp{
 	regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)[^A-Za-z0-9_]+(?:undefined|not defined)`),
 }
 
+// undefinedName is the first name an error calls undefined, "" for none.
+func undefinedName(msg string) string {
+	for _, re := range undefinedRE {
+		if m := re.FindStringSubmatch(msg); len(m) > 1 {
+			return m[1]
+		}
+	}
+	return ""
+}
+
 var exceptionLineRE = regexp.MustCompile(`(?m)^\s*(?:try\s*:|except\b|finally\s*:|raise\b)`)
 
 // usesExceptions reports a script written with Python exception handling,
@@ -1188,11 +1301,8 @@ func usesExceptions(code string) bool { return exceptionLineRE.MatchString(code)
 // wording is what agents already know how to act on. Triggers differ where
 // starlark-go's real messages do: parse errors carry no "syntax error", so
 // the kind decides, and a dict miss reads `not in dict`.
-func errorHints(kind, msg string, exceptions bool, keys []string) []string {
-	serverKeys := ""
-	if len(keys) > 0 {
-		serverKeys = "Available server keys: " + strings.Join(keys, ", ")
-	}
+// The server keys are in the Environment block of every failure, once.
+func errorHints(kind, msg string, exceptions bool) []string {
 	var hints []string
 	switch {
 	case exceptions && kind == "syntax":
@@ -1203,20 +1313,11 @@ func errorHints(kind, msg string, exceptions bool, keys []string) []string {
 			"  if result == None or (type(result) == \"dict\" and \"error\" in result):",
 			"    print(\"Error:\", result)")
 	case strings.Contains(msg, "undefined") || strings.Contains(msg, "not defined"):
-		var name string
-		for _, re := range undefinedRE {
-			if m := re.FindStringSubmatch(msg); len(m) > 1 {
-				name = m[1]
-				break
-			}
-		}
-		if name != "" {
+		if name := undefinedName(msg); name != "" {
 			hints = append(hints,
 				fmt.Sprintf("Variable '%s' is not defined.", name),
-				"Note: Each executeToolCode call runs in a fresh scope — no variables persist between calls.")
-			if serverKeys != "" {
-				hints = append(hints, serverKeys, "Access tools using: server_name.tool_name(param=\"value\")")
-			}
+				"Note: Each executeToolCode call runs in a fresh scope — no variables persist between calls.",
+				"Access tools using: server_name.tool_name(param=\"value\")")
 		}
 	case strings.Contains(msg, "not within a function"):
 		hints = append(hints,
@@ -1239,17 +1340,11 @@ func errorHints(kind, msg string, exceptions bool, keys []string) []string {
 			"You're trying to access an attribute that doesn't exist.",
 			"Use dict access syntax: result[\"key\"] instead of result.key",
 			"Use print(result) to see the actual structure.")
-		if serverKeys != "" {
-			hints = append(hints, serverKeys)
-		}
 	case strings.Contains(msg, "not callable"):
 		hints = append(hints,
 			"You're trying to call something that is not a function.",
-			"Ensure you're using the correct tool name.")
-		if serverKeys != "" {
-			hints = append(hints, serverKeys)
-		}
-		hints = append(hints, "Use readToolFile to see available tools for a server.")
+			"Ensure you're using the correct tool name.",
+			"Use readToolFile to see available tools for a server.")
 	case strings.Contains(msg, "key") && (strings.Contains(msg, "not found") || strings.Contains(msg, "not in dict")):
 		hints = append(hints,
 			"Dictionary key not found.",
@@ -1257,11 +1352,7 @@ func errorHints(kind, msg string, exceptions bool, keys []string) []string {
 			"Use .get(\"key\", default) for safe access.")
 	}
 	if len(hints) == 0 {
-		hints = append(hints, "Check the error message above for details.")
-		if serverKeys != "" {
-			hints = append(hints, serverKeys)
-		}
-		hints = append(hints,
+		hints = append(hints, "Check the error message above for details.",
 			"Use: result = server_name.tool_name(param=\"value\")",
 			"Access dict values with brackets: result[\"key\"]")
 	}

@@ -13,6 +13,10 @@ import (
 const (
 	LanguageStarlark   = "starlark"
 	LanguageJavaScript = "javascript"
+	// LanguageAuto reads the language off the code (detectLanguage):
+	// Starlark unless the code is no Starlark and reads as JavaScript. Only
+	// Execute takes it, for a caller that named no language.
+	LanguageAuto = "auto"
 )
 
 // ParseLanguage reads a language name: "" or "starlark" (also "python"),
@@ -34,6 +38,10 @@ const (
 	EchoFull    = "full"
 	EchoPreview = "preview"
 	EchoNone    = "none"
+	// EchoAuto is what Execute uses for a caller that named no echo mode:
+	// full, except that a JavaScript run with output of its own (a returned
+	// value or a console.log line) shows each answer as preview does.
+	EchoAuto = "auto"
 )
 
 // ParseEcho reads an echo mode; "" is full.

@@ -215,6 +215,8 @@ func (r *Runtime) runWorker(ctx context.Context, s *session, start startMsg, sto
 			switch m.Type {
 			case msgPrint:
 				s.print(m.Text)
+			case msgPlan:
+				err = reply(m.ID, parentMsg{Error: s.plan(m.Plan, m.Language)})
 			case msgCall:
 				req := callRequest{id: m.ID, server: m.Server, member: m.Member, name: m.Name, args: m.Args, try: m.Try}
 				pc, refusal := s.admit(req)

@@ -94,6 +94,8 @@ type jsBoot struct {
 // jsMsg is a line the prelude writes.
 type jsMsg struct {
 	T string `json:"t"`
+	// timer: ID is answered after MS milliseconds
+	MS int64 `json:"ms"`
 	// call
 	ID  int             `json:"id"`
 	S   string          `json:"s"`
@@ -177,6 +179,11 @@ func sleepUntil(ctx context.Context) func(ns int64) {
 func runJS(ctx context.Context, start startMsg, s sink, stopNote string) scriptResult {
 	internal := func(msg string) scriptResult {
 		return scriptResult{errKind: "runtime", cause: ErrorInternal, errMsg: msg}
+	}
+	if calls := jsPlan(start.Code); len(calls) > 0 || start.Language == LanguageAuto {
+		if refusal := s.plan(calls, LanguageJavaScript); refusal != "" {
+			return scriptResult{errKind: "runtime", errMsg: refusal}
+		}
 	}
 	if err := checkQuickJS(); err != nil {
 		return internal(err.Error())
@@ -269,6 +276,8 @@ func (h *jsHost) handle(line []byte) {
 		h.s.print(m.Text)
 	case "call":
 		h.call(m)
+	case "timer":
+		h.timer(m)
 	case "done", "error":
 		h.mu.Lock()
 		h.final = &m
@@ -277,6 +286,23 @@ func (h *jsHost) handle(line []byte) {
 			h.cancel()
 		}
 	}
+}
+
+// timer answers the prelude once the timer it started has run out, or not
+// at all when the script ends first.
+func (h *jsHost) timer(m jsMsg) {
+	ms := max(m.MS, 0)
+	// The run's clock ends the wait long before a day.
+	wait := time.Duration(min(ms, 24*60*60*1000)) * time.Millisecond
+	go func(jsID int) {
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			h.reply(jsID, parentMsg{})
+		case <-h.ctx.Done():
+		}
+	}(m.ID)
 }
 
 // call hands one call to the sink and answers the prelude when it
@@ -435,7 +461,7 @@ func (h *jsHost) outcome(ctx context.Context, runErr error, stderr, stopNote str
 	case runErr != nil:
 		return scriptResult{errKind: "runtime", errMsg: "the JavaScript engine stopped: " + firstLine(runErr.Error())}
 	}
-	return scriptResult{errKind: "runtime", errMsg: "the script ended without finishing: its top-level promise never settled, because it awaited a promise nothing resolves (tool calls always settle; code mode has no global setTimeout)"}
+	return scriptResult{errKind: "runtime", errMsg: "the script ended without finishing: its top-level promise never settled, because it awaited a promise nothing resolves (tool calls and timers always settle)"}
 }
 
 // jsStdin is the prelude's stdin: the boot line, then the answers.
