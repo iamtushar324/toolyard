@@ -27,6 +27,7 @@ import (
 	"github.com/tusharbhardwaj/toolyard/internal/cluster"
 	"github.com/tusharbhardwaj/toolyard/internal/codemode"
 	"github.com/tusharbhardwaj/toolyard/internal/goroutines"
+	"github.com/tusharbhardwaj/toolyard/internal/guidance"
 	"github.com/tusharbhardwaj/toolyard/internal/inbox"
 	"github.com/tusharbhardwaj/toolyard/internal/jobs"
 	"github.com/tusharbhardwaj/toolyard/internal/logx"
@@ -264,6 +265,9 @@ type Gateway struct {
 	// serverDescs is the admin's description of each upstream, by name
 	// (SetServerDescription, server_descriptions.go).
 	serverDescs map[string]string
+	// serverGuidance is the admin's notes for agents on each upstream, by
+	// name (SetServerGuidance, server_guidance.go).
+	serverGuidance map[string]guidance.Set
 
 	// catalogMu serialises the steps that install or drop a shared
 	// upstream's whole catalog: AddUpstream's register, RemoveUpstream and
@@ -2794,8 +2798,8 @@ func AgentIDFromContext(ctx context.Context) string {
 
 // buildInstructions is the MCP initialize instructions: a short
 // first-contact contract, the six-tool flow (find with tools.search, run one
-// call with tools.execute from the result's input_schema or several in
-// executeToolCode, read with getToolDocs only when the schema is unclear,
+// call with tools.execute from the result's params or several in
+// executeToolCode, read with getToolDocs only when the params are unclear,
 // ask with inbox.request and read the decision with inbox.status) and the
 // Inbox contract. They are server-wide, so every sentence also holds for an
 // agent switched to the full tool list. With safe tool names (safe) they
@@ -2812,17 +2816,16 @@ func buildInstructions(bus *approval.Bus, inLineWait time.Duration, safe bool) s
 		"(4) One " + n("inbox.request") + " per round. " +
 		"(5) In scripts use try_call (Starlark) or tools.tryCall (JavaScript): a restricted call returns permission_required instead of stopping. ")
 	b.WriteString("TOOLS: by default you see six tools: " + n(MetaSearchTool) + ", " + n(MetaExecuteTool) + ", getToolDocs, executeToolCode, " + n("inbox.request") + " and " + n("inbox.status") + ". They reach every other tool you may use, and the flow is the same on the full tool list. ")
-	resultFields := "the tool's name, its code-mode name (code)"
+	resultFields := "the tool's name, its code-mode name (code, when it is not the same)"
 	if safe {
 		b.WriteString("NAMES: tools/list shows each tool's name with every character other than letters, digits, _ and - replaced by _ (" +
 			n(MetaSearchTool) + " is " + MetaSearchTool + ", " + n("inbox.request") + " is inbox.request); the dotted names work as well. " +
 			"Code-mode names (server.tool, toolyard.<group>_<name>) do not change. ")
-		resultFields = "the tool's name, the name to call it by over MCP (mcp_name), its code-mode name (code)"
 	}
-	b.WriteString("FIND: call " + n(MetaSearchTool) + " with a few words about the task. Each result gives " + resultFields + ", its input_schema and whether it runs now, needs approval or is blocked (run: now, needs_approval or blocked). " +
-		"RUN ONE CALL: call " + n(MetaExecuteTool) + " with tool (the result's name) and arguments that match its input_schema. " +
-		"SEVERAL CALLS, LOOPS OR RESULT FILTERING: use executeToolCode: Starlark `result = server.tool(param=\"value\")`, or JavaScript with language \"javascript\": `return await tools.server.tool({ param: \"value\" })`. " +
-		"READ: call getToolDocs (server and tool: the two halves of a result's code) only when the schema is unclear. " +
+	b.WriteString("FIND: call " + n(MetaSearchTool) + " with a few words about the task. Each result gives " + resultFields + ", its parameters (params, on one line), the admin's note on it and whether it runs now, needs approval or is blocked (run: now, needs_approval or blocked). " +
+		"RUN ONE CALL: call " + n(MetaExecuteTool) + " with tool (the result's name) and arguments that match its params. " +
+		"SEVERAL CALLS, LOOPS OR RESULT FILTERING: use executeToolCode: JavaScript `return await tools.server.tool({ param: \"value\" })`, or Starlark `result = server.tool(param=\"value\")`. " +
+		"READ: call getToolDocs (server and tool: the two halves of a result's code) only when the params are unclear. " +
 		"toolyard's own tools are the server toolyard, called as toolyard.<group>_<name>: the tools named below that you do not see (" +
 		n("inbox.guide") + ", " + n("inbox.upload") + ", " + n("inbox.wait") + ", " + n("tools.poll_approval") + ", " + n("session.start") +
 		") run that way, e.g. toolyard.inbox_guide(topic=\"requests\"). " +

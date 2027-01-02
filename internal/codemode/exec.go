@@ -1075,14 +1075,19 @@ func (r *Runtime) render(ex execution, code string) (string, bool) {
 		failed = true
 		msg := res.errMsg
 		var hints []string
+		missing, call := undefinedName(msg), "%s as %s(...)."
 		if js {
 			hints = jsErrorHints(msg)
+			missing, call = "", "%s as await tools.%s({...})."
+			if m := jsUndefinedRE.FindStringSubmatch(msg); m != nil {
+				missing = m[1]
+			}
 		} else {
 			hints = errorHints(res.errKind, msg, usesExceptions(code))
-			if m := undefinedName(msg); m != "" {
-				if real := ex.cat.meant(m); real != "" {
-					hints = append([]string{fmt.Sprintf("Call %s as %s(...).", m, real)}, hints...)
-				}
+		}
+		if missing != "" {
+			if real := ex.cat.meant(missing); real != "" {
+				hints = append([]string{"Call " + fmt.Sprintf(call, missing, real)}, hints...)
 			}
 		}
 		if len(problems) > 0 && !strings.HasPrefix(msg, "script stopped") {
@@ -1279,6 +1284,9 @@ var undefinedRE = []*regexp.Regexp{
 	regexp.MustCompile(`undefined:\s*([A-Za-z_][A-Za-z0-9_]*)`),
 	regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)[^A-Za-z0-9_]+(?:undefined|not defined)`),
 }
+
+// jsUndefinedRE is QuickJS's error for a name nothing defines.
+var jsUndefinedRE = regexp.MustCompile(`'?([A-Za-z_$][\w$]*)'? is not defined`)
 
 // undefinedName is the first name an error calls undefined, "" for none.
 func undefinedName(msg string) string {

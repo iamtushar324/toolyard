@@ -1,0 +1,14 @@
+-- 0083: what the admin tells agents about a server and its tools (XFN-61).
+--
+-- A note on the server, notes on single tools, and whether agents use this
+-- server first when others have the same tools (internal/guidance).
+-- tools.search, servers.list, getToolDocs and the errors of failed calls
+-- show it. It grants and forbids nothing.
+--
+-- upstream_servers gains:
+--   guidance_json  {note, preferred, tools: {tool: note}}; NULL for none.
+--
+-- Same column as migrations/sqlite/0083_upstream_guidance.sql.
+-- Rollback: an older binary ignores the column. Drop it by hand after the
+-- rollback if wanted.
+ALTER TABLE upstream_servers ADD COLUMN IF NOT EXISTS guidance_json TEXT;

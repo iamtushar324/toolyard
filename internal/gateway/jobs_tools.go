@@ -1381,7 +1381,7 @@ func (g *Gateway) handleJobsStart() directHandler {
 		}
 		// Code mode cannot nest, however a script reaches it (routeEntry
 		// refuses it at any depth too; this answers early).
-		if r, ok := actor.RaiserFrom(ctx); ok && (r.Via == codemode.Via || isWithinCodeMode(ctx)) && isCodeModeTool(resolved) {
+		if r, ok := actor.RaiserFrom(ctx); ok && (r.Via == codemode.Via || isWithinCodeMode(ctx)) && resolved == CodeModeExecuteToolCode {
 			return mcp.NewToolResultErrorf("%s cannot be called from code mode: call the tools you need directly in the script", target), nil
 		}
 		ref := strings.TrimSpace(stringArg(args, "callback_ref"))

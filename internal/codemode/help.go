@@ -19,16 +19,17 @@ const (
 )
 
 // paramType is a tool's parameters as one line of TypeScript: required ones
-// first, each group by name, nested objects written out. It is far shorter
-// than the JSON Schema (UpdateIssue: 14 KB of schema) and says the same
-// about the shape. Past max bytes the nested parts go first, then the types.
+// first, each group by name, nested objects written out, and what each
+// parameter means as a comment. It is far shorter than the JSON Schema and
+// says the same about the shape. Past max bytes the comments go first (the
+// required parameters' last), then the nested parts, then the types.
 func paramType(t Tool, max int) string {
 	schema := map[string]any{"type": "object", "properties": t.Properties, "required": toAnySlice(t.Required)}
 	if len(t.Properties) == 0 {
 		return "no parameters"
 	}
-	for _, depth := range []int{4, 2, 1, 0} {
-		if s := flatType(schema, t.Defs, depth, 0); len(s) <= max {
+	for _, v := range []struct{ open, docs int }{{4, docsAll}, {4, docsRequired}, {4, docsNone}, {2, docsNone}, {1, docsNone}, {0, docsNone}} {
+		if s := flatObject(schema, t.Defs, v.open, 0, v.docs); len(s) <= max {
 			return s
 		}
 	}
@@ -124,7 +125,7 @@ func flatType(v any, defs map[string]any, open, level int) string {
 				parts = appendDistinct(parts, "unknown[]")
 			}
 		case "object":
-			parts = appendDistinct(parts, flatObject(p, defs, open, level))
+			parts = appendDistinct(parts, flatObject(p, defs, open, level, docsNone))
 		default:
 			parts = appendDistinct(parts, "unknown")
 		}
@@ -132,8 +133,28 @@ func flatType(v any, defs map[string]any, open, level int) string {
 	return tsUnion(parts)
 }
 
-// flatObject is flatType for an object schema.
-func flatObject(p, defs map[string]any, open, level int) string {
+// Which fields of an object flatObject explains.
+const (
+	docsNone = iota
+	docsRequired
+	docsAll
+)
+
+// maxParamDoc caps one parameter's comment.
+const maxParamDoc = 90
+
+// paramDoc is a parameter's description as a comment, "" for none.
+func paramDoc(prop any, defs map[string]any) string {
+	d := strings.Join(strings.Fields(schemaDescription(prop, defs)), " ")
+	if d = strings.ReplaceAll(d, "*/", "* /"); d == "" {
+		return ""
+	}
+	return " /* " + cut(d, maxParamDoc, "…") + " */"
+}
+
+// flatObject is flatType for an object schema; docs says which fields carry
+// a comment.
+func flatObject(p, defs map[string]any, open, level, docs int) string {
 	props, _ := p["properties"].(map[string]any)
 	if len(props) == 0 || (open <= 0 && level > 0) {
 		return "object"
@@ -156,6 +177,9 @@ func flatObject(p, defs map[string]any, open, level int) string {
 			mark = ""
 		}
 		parts[i] = tsKey(name) + mark + ": " + flatType(props[name], defs, open-1, level+1)
+		if docs == docsAll || docs == docsRequired && required[name] {
+			parts[i] += paramDoc(props[name], defs)
+		}
 	}
 	return "{ " + strings.Join(parts, "; ") + " }"
 }

@@ -155,9 +155,11 @@ func (s *Service) applyRemote(ctx context.Context, m upstreamMsg) {
 		s.takeDownLocked(m.Name)
 		return
 	}
-	// The description is not part of the connection: it changes here even
+	// The description and the guidance are not part of the connection: they
+	// change here even
 	// when nothing needs reconnecting.
 	s.gw.SetServerDescription(m.Name, srv.Description)
+	s.gw.SetServerGuidance(m.Name, srv.Guidance)
 	if m.Op != opReconnect && s.applied[m.Name] == configFingerprint(*srv) {
 		return
 	}
@@ -186,6 +188,7 @@ func (s *Service) resync(ctx context.Context) {
 		}
 		stored[srv.Name] = true
 		s.gw.SetServerDescription(srv.Name, srv.Description)
+		s.gw.SetServerGuidance(srv.Name, srv.Guidance)
 		cur, have := s.applied[srv.Name]
 		switch want := srv.Enabled && !s.stdioRefused(srv); {
 		case !want && have:

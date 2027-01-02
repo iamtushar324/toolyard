@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -29,8 +30,8 @@ const (
 
 	// codeModeGroup is the access group the code-mode tools live in. A
 	// script reaches the group's other tools (toolyard.tools_search,
-	// toolyard.tools_execute, the approval pollers) but never the four
-	// code-mode tools themselves, which would only recurse.
+	// toolyard.tools_execute, toolyard.getToolDocs, the approval pollers)
+	// but never executeToolCode, which would only recurse.
 	codeModeGroup = "tools"
 )
 
@@ -138,6 +139,14 @@ func (g *Gateway) CodeModeContext(ctx context.Context, agentID, sessionID string
 	return withDrainAdmitted(ctx), true
 }
 
+// handoverText says what a long run answers, where SetCallHandover is on.
+func (g *Gateway) handoverText() string {
+	if g.handoverAfter <= 0 || g.jobs == nil {
+		return ""
+	}
+	return fmt.Sprintf("A run that is still going after %s answers with a job_id, and its result is kept: wait for it with jobs.wait, do not run the script again. ", g.handoverAfter)
+}
+
 // codeModeTools returns the four code-mode entries.
 func (g *Gateway) codeModeTools() []toolEntry {
 	rt := g.codeModeRuntime()
@@ -191,9 +200,10 @@ func (g *Gateway) codeModeTools() []toolEntry {
 	docs := mcp.Tool{
 		Name: CodeModeGetToolDocs,
 		Description: "Get detailed documentation for a specific tool: full parameter descriptions, types and a usage example. " +
-			"Use it only when the input_schema in a " + n(MetaSearchTool) + " result is unclear, before you call the tool with " + n(MetaExecuteTool) + " or in executeToolCode. " +
+			"Use it only when the params in a " + n(MetaSearchTool) + " result are unclear (a parameter shown as object, or none shown), before you call the tool with " + n(MetaExecuteTool) + " or in executeToolCode. " +
 			"A " + n(MetaSearchTool) + " result's code is server.tool: pass the part before the dot as server and the part after it as tool (toolyard's own tools are server \"toolyard\", e.g. tool \"memory_get\"). " +
 			"The tool does not have to be in your tool list: every tool you may use is documented here and callable from executeToolCode. " +
+			"A script can read it too: toolyard.getToolDocs(server=\"...\", tool=\"...\"). " +
 			"Requires both the server name and the tool name.",
 		InputSchema: optional(map[string]any{
 			"server": map[string]any{"type": "string", "description": "The server name: the part of a " + n(MetaSearchTool) + " result's code before the dot (e.g. 'Linear', or 'toolyard' for toolyard's own tools)."},
@@ -202,42 +212,45 @@ func (g *Gateway) codeModeTools() []toolEntry {
 	}
 	exec := mcp.Tool{
 		Name: CodeModeExecuteToolCode,
-		Description: "Executes Python code in a sandboxed Starlark interpreter with tool access: the way to run any tool you may use, listed or not. Servers are global objects: result = serverName.toolName(param=\"value\"). " +
-			"FLOW: find the tool with " + n(MetaSearchTool) + " (each result's code is the name to call, server.tool, its input_schema gives the parameters, and its run status says whether it runs now, needs approval or is blocked) -> read getToolDocs (or its stub with readToolFile) only when the schema is unclear -> call it here; never guess callable names. Use this tool for several calls, loops or result filtering; for one call " + n(MetaExecuteTool) + " is shorter. " +
-			"STARLARK DIFFERENCES FROM PYTHON: no try/except/finally/raise (a failed tool call aborts the script; use try_call(server.tool, param=value) to get {ok, status, result | error} instead); no classes; no imports, network or filesystem; no `is`; no f-strings (use % formatting); " +
-			"each call runs in a FRESH ISOLATED SCOPE with no state carried between calls. " +
-			"SYNTAX: synchronous calls, keyword arguments (server.tool(param=\"value\")), dict access with brackets (result[\"key\"]), print() for logging, assign the value to return to `result`. " +
-			"parallel([(server.tool, {\"param\": 1}), (\"server.other\", {})], limit=4) makes several calls at once and returns their try_call results in order. " +
-			"JAVASCRIPT: pass language=\"javascript\" to run JavaScript (QuickJS, ES2023) instead; the code is the body of an async function: " +
+		Description: "Runs a short script that calls tools: the way to run any tool you may use, listed or not. Use it for several calls, loops or result filtering; for one call " + n(MetaExecuteTool) + " is shorter. Write JavaScript, or Starlark (a Python dialect). " +
+			"FLOW: find the tool with " + n(MetaSearchTool) + " (each result's code, or its name when it has no code, is the name to call, server.tool; params are its parameters, and run says whether it runs now, needs approval or is blocked) -> read getToolDocs only when the params are unclear -> call it here; never guess callable names. " +
+			"JAVASCRIPT (QuickJS, ES2023; language=\"javascript\"): the code is the body of an async function: " +
 			"const hits = await tools.search(\"create a linear issue\", { limit: 3 }); " +
 			"const issue = await tools.Linear.get_issue({ id: \"TEC-1\" }); " +
 			"const r = await tools.tryCall(\"Linear.save_issue\", { title: \"x\" }); // {ok, status, result | error}, never throws; " +
-			"const all = await tools.parallel([() => tools.A.x({}), () => tools.B.y({})], { limit: 4 }); " +
-			"console.log(...) prints; return { summary } returns. Results are the tool's structuredContent when it sends one, else its JSON text parsed, else the text. Read the .d.ts stubs (listToolFiles with language=\"javascript\") first. " +
+			"const all = await tools.parallel([() => tools.A.x({}), () => tools.B.y({})], { limit: 4 }); // rejects on the first failure: use tools.tryCall inside to keep the others; " +
+			"await tools.sleep(ms) waits; console.log(...) prints; return { summary } returns. No imports, network or filesystem. " +
+			"STARLARK (language=\"starlark\"): servers are global objects and calls are synchronous: result = server.tool(param=\"value\"); assign the value to return to `result`, print() logs, json.decode and json.encode (also json.loads, json.dumps) work. " +
+			"Unlike Python: no try/except/finally/raise (a failed tool call aborts the script; use try_call(server.tool, param=value) to get {ok, status, result | error} instead); no classes; no imports; no `is`; no f-strings (use % formatting). " +
+			"parallel([(server.tool, {\"param\": 1}), (\"server.other\", {})], limit=4) makes several calls at once and returns their try_call results in order. " +
+			"BOTH: a result is the tool's JSON, parsed (in JavaScript its structuredContent when it sends one), else its text; in Starlark read a field with brackets (result[\"key\"]). " +
+			"Each run has a FRESH ISOLATED SCOPE with no state carried between runs. " +
+			"toolyard reads the whole script before its first call: a tool that does not exist, a missing required parameter or a value of the wrong kind stops it with every mistake and the correct parameters, and nothing has run. " +
+			g.handoverText() +
 			"PERMISSION: each tool call your code makes goes through toolyard's access, policy and approval rules. A restricted call without a grant runs nothing and aborts a Starlark script (and rejects in JavaScript) with status permission_required; " +
 			"call such tools with tools.tryCall (JavaScript) or try_call (Starlark), which return {ok: false, status: \"permission_required\"} instead, so the script goes on. " +
 			"Collect every permission_required call of the script, ask for all of them (and every question you have) ONCE with " + n("inbox.request") + ", outside the script, and read the decision with " + n("inbox.status") + ". " +
 			"Then run the script again with each accepted call's grant token as one more argument, with exactly the approved parameters: Starlark server.tool(param=\"value\", _grant=\"<token>\") or try_call(server.tool, param=\"value\", _grant=\"<token>\"), " +
 			"JavaScript await tools.server.tool({ param: \"value\", _grant: \"<token>\" }). A call held for a legacy approval comes back deferred with an approval_id: poll it with toolyard.tools_poll_approval(approval_id=\"...\"). " +
-			"echo=\"preview\" or \"none\" keeps tool answers out of the text (only the first 500 bytes, or nothing) and lists the calls instead; the default \"full\" echoes each answer as a [TOOL] line. " +
+			"Return only the fields you need. echo sets how much of each tool answer the output repeats as a [TOOL] line: \"none\", \"preview\" (the first 500 bytes) or \"full\"; without it, Starlark repeats the whole answer, and a JavaScript run that returns or prints something shows previews. " +
 			"Your code runs in an isolated process with no credentials and no network; it can only call tools. " +
 			rt.LimitsText(),
 		InputSchema: optional(map[string]any{
 			"code": map[string]any{
 				"type": "string",
-				"description": "Python (Starlark) code to execute, or JavaScript with language=\"javascript\". Starlark tool calls are synchronous: result = server.tool(param=\"value\"). " +
-					"Use print() for logging. Assign to 'result' to return a value. In JavaScript await tools.Server.tool({param: value}), console.log() and return. " +
+				"description": "The script. JavaScript: await tools.Server.tool({param: value}), console.log() and return. " +
+					"Starlark: result = server.tool(param=\"value\"), print() for logging, and assign to 'result' to return a value. " +
 					"Before rerunning code that already made tool calls, inspect prior output and avoid replaying stateful operations.",
 			},
 			"language": map[string]any{
 				"type":        "string",
 				"enum":        []string{codemode.LanguageStarlark, codemode.LanguageJavaScript},
-				"description": "starlark (default) or javascript.",
+				"description": "javascript or starlark. Without it, toolyard tells from the code.",
 			},
 			"echo": map[string]any{
 				"type":        "string",
 				"enum":        []string{codemode.EchoFull, codemode.EchoPreview, codemode.EchoNone},
-				"description": "How much of each tool answer the output repeats as a [TOOL] line: full (default), preview (the first 500 bytes) or none. The call ledger (tool, status, ms) is in the output with preview and none.",
+				"description": "How much of each tool answer the output repeats as a [TOOL] line: full (the default for Starlark), preview (the first 500 bytes; the default for a JavaScript run with output of its own) or none.",
 			},
 		}, "code"),
 	}
@@ -313,8 +326,17 @@ func (g *Gateway) handleExecuteToolCode() directHandler {
 		if strings.TrimSpace(code) == "" {
 			return mcp.NewToolResultError("code parameter is required and must be a non-empty string"), nil
 		}
+		// A caller that names no language gets the one its code is written
+		// in: Starlark unless the code is no Starlark and reads as
+		// JavaScript, so a script that forgets language still runs.
 		lang, _ := args["language"].(string)
+		if strings.TrimSpace(lang) == "" {
+			lang = codemode.LanguageAuto
+		}
 		echo, _ := args["echo"].(string)
+		if strings.TrimSpace(echo) == "" {
+			echo = codemode.EchoAuto
+		}
 		runID := audit.RunIDFrom(ctx)
 		if runID == "" {
 			runID = codemode.NewRunID()
@@ -400,12 +422,26 @@ func isCodeModeTool(name string) bool {
 	return false
 }
 
-// Tools lists what the ctx caller may use, as code mode sees it: upstream
-// tools under their server key (the upstream name), every internal tool
-// under toolyardServer as <group>_<name>, and the gateway's injected
-// schema fields removed so stubs show the tool's own parameters. The
-// code-mode tools themselves are the one thing a script cannot reach:
-// they would only recurse.
+// codeModeName is where a script finds a tool: its server and its name
+// there (toolyard, tools_search). Upstream tools hang off their server's
+// key; every internal tool off toolyardServer, as <group>_<name>, and the
+// code-mode tools by the one name they have (toolyard.getToolDocs).
+func codeModeName(e toolEntry) (server, name string) {
+	if isCodeModeTool(e.tool.Name) {
+		return toolyardServer, e.tool.Name
+	}
+	group := access.GroupOf(e.upstream, e.tool.Name)
+	server, name = group, strings.TrimPrefix(e.tool.Name, group+".")
+	if internalEntry(e) {
+		server, name = toolyardServer, group+"_"+name
+	}
+	return server, name
+}
+
+// Tools lists what the ctx caller may use, as code mode sees it
+// (codeModeName), with the gateway's injected schema fields removed so
+// stubs show the tool's own parameters. executeToolCode is the one thing a
+// script cannot reach: it would only recurse.
 func (c codeModeCaller) Tools(ctx context.Context) []codemode.Tool {
 	g := c.g
 	scope := g.scopeFor(ctx, agentIDFromContext(ctx))
@@ -413,15 +449,13 @@ func (c codeModeCaller) Tools(ctx context.Context) []codemode.Tool {
 	defer g.mu.RUnlock()
 	out := make([]codemode.Tool, 0, len(g.tools))
 	for _, e := range g.tools {
-		if isCodeModeTool(e.tool.Name) || !scope.AllowsTool(e.upstream, e.tool.Name) {
+		if e.tool.Name == CodeModeExecuteToolCode || !scope.AllowsTool(e.upstream, e.tool.Name) {
 			continue
 		}
-		group := access.GroupOf(e.upstream, e.tool.Name)
-		server, name := group, strings.TrimPrefix(e.tool.Name, group+".")
-		if internalEntry(e) {
-			server, name = toolyardServer, group+"_"+name
-		}
+		server, name := codeModeName(e)
 		props, required := codeModeSchema(e)
+		note, guide := g.guidanceFor(e)
+		closed, known := e.tool.InputSchema.AdditionalProperties.(bool)
 		out = append(out, codemode.Tool{
 			Server:       server,
 			Name:         name,
@@ -432,6 +466,9 @@ func (c codeModeCaller) Tools(ctx context.Context) []codemode.Tool {
 			Defs:         e.tool.InputSchema.Defs,
 			OutputSchema: outputSchemaOf(e.tool),
 			ReasonField:  e.reasonField,
+			Closed:       known && !closed,
+			Note:         note,
+			ServerNote:   guide.Note,
 		})
 	}
 	return out
@@ -476,11 +513,11 @@ func withinCodeMode(ctx context.Context) context.Context { return codemode.Withi
 // isWithinCodeMode reports a context withinCodeMode marked.
 func isWithinCodeMode(ctx context.Context) bool { return codemode.IsWithinScript(ctx) }
 
-// refuseNestedCodeMode answers a code-mode tool called from inside a
+// refuseNestedCodeMode answers executeToolCode called from inside a
 // script, at any depth, with a refusal (nil otherwise): a nested script
 // would only recurse, one worker slot per level.
 func refuseNestedCodeMode(ctx context.Context, entry toolEntry) *mcp.CallToolResult {
-	if !isWithinCodeMode(ctx) || !isCodeModeTool(entry.tool.Name) {
+	if !isWithinCodeMode(ctx) || entry.tool.Name != CodeModeExecuteToolCode {
 		return nil
 	}
 	return mcp.NewToolResultErrorf("%s cannot be called from code mode: call the tools you need directly in the script", entry.tool.Name)

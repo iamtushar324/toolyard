@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/tusharbhardwaj/toolyard/internal/gateway"
+	"github.com/tusharbhardwaj/toolyard/internal/guidance"
 	"github.com/tusharbhardwaj/toolyard/internal/jobs"
 	"github.com/tusharbhardwaj/toolyard/internal/secrets"
 	"github.com/tusharbhardwaj/toolyard/internal/store"
@@ -91,6 +92,9 @@ type Server struct {
 	// Async is the server's async-tool setting (async.go), set with
 	// SetAsync and filled by List and Get. nil when it has none.
 	Async *jobs.AsyncSetting `json:"async,omitempty"`
+	// Guidance is what the admin tells agents about the server and its
+	// tools (guidance.go), set with SetGuidance. nil when there is none.
+	Guidance *guidance.Set `json:"guidance,omitempty"`
 }
 
 // MaxDescription is the longest Server.Description, in runes.
@@ -594,7 +598,7 @@ func (s *Service) list(ctx context.Context) ([]Server, error) {
             COALESCE(url,''), COALESCE(env_json,''), COALESCE(headers_json,''),
             COALESCE(identity_json,''), COALESCE(auth_mode,'shared'), enabled,
             COALESCE(last_status,''), COALESCE(last_error,''), tool_count,
-            created_at, updated_at, COALESCE(description,'')
+            created_at, updated_at, COALESCE(description,''), COALESCE(guidance_json,'')
          FROM upstream_servers ORDER BY name`)
 	if err != nil {
 		return nil, err
@@ -603,15 +607,16 @@ func (s *Service) list(ctx context.Context) ([]Server, error) {
 	var out []Server
 	for rows.Next() {
 		var srv Server
-		var argsRaw, envRaw, headersRaw, identityRaw string
+		var argsRaw, envRaw, headersRaw, identityRaw, guidanceRaw string
 		var enabled int
 		if err := rows.Scan(&srv.Name, &srv.Transport, &srv.Command, &argsRaw,
 			&srv.URL, &envRaw, &headersRaw, &identityRaw, &srv.AuthMode, &enabled, &srv.LastStatus, &srv.LastError,
-			&srv.ToolCount, &srv.CreatedAt, &srv.UpdatedAt, &srv.Description); err != nil {
+			&srv.ToolCount, &srv.CreatedAt, &srv.UpdatedAt, &srv.Description, &guidanceRaw); err != nil {
 			return nil, err
 		}
 		srv.Enabled = enabled != 0
 		decodeServerJSON(&srv, argsRaw, envRaw, headersRaw, identityRaw)
+		srv.Guidance = decodeGuidance(guidanceRaw)
 		out = append(out, srv)
 	}
 	return out, rows.Err()
@@ -641,6 +646,7 @@ func (s *Service) Get(ctx context.Context, name string) (*Server, error) {
 // edit + retry); the call returns the connection error for the API layer.
 func (s *Service) Add(ctx context.Context, srv Server) (*Server, error) {
 	srv.Description = strings.TrimSpace(srv.Description)
+	srv.Guidance = nil // SetGuidance
 	if err := validate(srv); err != nil {
 		return nil, err
 	}
@@ -821,6 +827,7 @@ func (s *Service) connect(ctx context.Context, srv Server) error {
 func (s *Service) connectWith(ctx context.Context, srv Server, record bool) error {
 	s.applied[srv.Name] = configFingerprint(srv)
 	s.gw.SetServerDescription(srv.Name, srv.Description)
+	s.gw.SetServerGuidance(srv.Name, srv.Guidance)
 	err := s.gw.AddUpstream(ctx, s.toCfg(srv))
 	if errors.Is(err, gateway.ErrWaitingForSignIn) {
 		if record {
@@ -845,14 +852,14 @@ func (s *Service) get(ctx context.Context, name string) (*Server, error) {
             COALESCE(url,''), COALESCE(env_json,''), COALESCE(headers_json,''),
             COALESCE(identity_json,''), COALESCE(auth_mode,'shared'), enabled,
             COALESCE(last_status,''), COALESCE(last_error,''), tool_count,
-            created_at, updated_at, COALESCE(description,'')
+            created_at, updated_at, COALESCE(description,''), COALESCE(guidance_json,'')
          FROM upstream_servers WHERE name = ?`, name)
 	var srv Server
-	var argsRaw, envRaw, headersRaw, identityRaw string
+	var argsRaw, envRaw, headersRaw, identityRaw, guidanceRaw string
 	var enabled int
 	if err := row.Scan(&srv.Name, &srv.Transport, &srv.Command, &argsRaw,
 		&srv.URL, &envRaw, &headersRaw, &identityRaw, &srv.AuthMode, &enabled, &srv.LastStatus, &srv.LastError,
-		&srv.ToolCount, &srv.CreatedAt, &srv.UpdatedAt, &srv.Description); err != nil {
+		&srv.ToolCount, &srv.CreatedAt, &srv.UpdatedAt, &srv.Description, &guidanceRaw); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -860,6 +867,7 @@ func (s *Service) get(ctx context.Context, name string) (*Server, error) {
 	}
 	srv.Enabled = enabled != 0
 	decodeServerJSON(&srv, argsRaw, envRaw, headersRaw, identityRaw)
+	srv.Guidance = decodeGuidance(guidanceRaw)
 	return &srv, nil
 }
 
