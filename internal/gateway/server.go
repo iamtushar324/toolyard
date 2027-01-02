@@ -1868,7 +1868,7 @@ func (g *Gateway) handlerFor(toolName string) server.ToolHandlerFunc {
 			), nil
 		}
 		args := g.exactArguments(ctx, toolName, argsAsMap(request.Params.Arguments))
-		return g.routeEntry(ctx, entry, viaDirect, args)
+		return g.routeEntry(withMCPCall(ctx), entry, viaDirect, args)
 	}
 }
 

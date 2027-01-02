@@ -338,6 +338,7 @@ func runServe(argv []string) error {
 	envDenylistFlag := fs.String("upstream-env-denylist", "LD_PRELOAD,LD_LIBRARY_PATH,DYLD_INSERT_LIBRARIES,DYLD_LIBRARY_PATH,PATH", "comma-separated env var keys forbidden in upstream stdio configs")
 	upstreamCallTimeout := fs.Duration("upstream-call-timeout", 120*time.Second, "per-tool-call deadline applied to every dispatch (built-in, fixture, and external upstreams). 0 disables the cap. Without it, a hung upstream pins a goroutine indefinitely and queues every other caller behind it.")
 	asyncJobTimeout := fs.Duration("async-job-timeout", jobs.DefaultMaxDuration, "time limit of one async job (a call to a tool marked async, jobs.start, POST /v1/jobs, an MCP task); it replaces -upstream-call-timeout for that call")
+	handoverAfter := fs.Duration("handover-after", gateway.DefaultCallHandover, "answer an agent's own MCP tool call that still runs after this long with a job id, and keep its result (docs/guidelines/async-tools.md); set it below the time the agents' clients wait for a tool call (60s is common). 0 turns it off")
 	// TEC-1626 drain
 	drainDelay := fs.Duration("drain-delay", defaultDrainDelay, "on SIGTERM/SIGINT, how long readiness reports 503 (and new tool calls get a retryable refusal) before streams and waits close, so the load balancer stops sending traffic first")
 	drainTimeout := fs.Duration("drain-timeout", defaultDrainTimeout, "deadline, from the start of the drain (delay included), for open HTTP requests and in-flight executions to finish. Work still running then is cancelled and recorded outcome_unknown. Keep the unit's TimeoutStopSec above this plus ~10s.")
@@ -835,6 +836,7 @@ func runServe(argv []string) error {
 	// The kernel probe for the code-mode sandbox runs now, off the
 	// request path.
 	gw.SetCodeModeSandbox(sandboxMode)
+	gw.SetCallHandover(*handoverAfter)
 	gw.SetCodeModeConcurrency(*codemodeMaxConcurrent, *codemodeMaxPerAgent, *codemodeQueueWait)
 	gw.SetCluster(clusterSvc)
 	goroutines.Go(goCodemodeProbe, func() { codemode.ProbeSandbox() })

@@ -9,7 +9,7 @@ import (
 // The check before the first call. A script that names a tool wrongly used
 // to run every call before the mistake and then stop, so an agent repaired
 // one mistake per run, sometimes after a write. Now the worker reads the
-// calls written out in the script (plan_starlark.go, plan_js.go) and sends
+// calls written out in the script (plan_starlark.go, plan_javascript.go) and sends
 // them as one plan; the parent, which alone knows the schemas, checks them
 // against the caller's catalog and answers with every mistake at once, each
 // with the shape the tool takes. Nothing has run by then.
