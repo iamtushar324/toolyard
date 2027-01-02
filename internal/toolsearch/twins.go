@@ -11,8 +11,8 @@ import (
 // them an agent should use is no question of ranking: the admin marks a
 // server preferred (internal/guidance), and its twin comes first.
 
-// shortName is a tool's name without its server.
-func shortName(t Tool) string { return strings.TrimPrefix(t.Name, t.Server+".") }
+// twinName is a tool's name without its server.
+func twinName(t Tool) string { return strings.TrimPrefix(t.Name, t.Server+".") }
 
 // schemaText is a tool's input schema as one comparable text; ok is false
 // for one that cannot be written.
@@ -33,13 +33,13 @@ func WithTwins(hits []Hit, catalog []Tool) []Hit {
 	for _, h := range hits {
 		have[h.Tool.Name] = true
 		if schema, ok := schemaText(h.Tool); ok {
-			name := shortName(h.Tool)
+			name := twinName(h.Tool)
 			byName[name] = append(byName[name], found{schema, h.Score})
 		}
 	}
 	out := hits[:len(hits):len(hits)]
 	for _, t := range catalog {
-		same := byName[shortName(t)]
+		same := byName[twinName(t)]
 		if have[t.Name] || len(same) == 0 {
 			continue
 		}
@@ -59,7 +59,7 @@ func WithTwins(hits []Hit, catalog []Tool) []Hit {
 func twinGroups(hits []Hit) [][]int {
 	byName := map[string][]int{}
 	for i, h := range hits {
-		byName[shortName(h.Tool)] = append(byName[shortName(h.Tool)], i)
+		byName[twinName(h.Tool)] = append(byName[twinName(h.Tool)], i)
 	}
 	var out [][]int
 	for _, same := range byName {
