@@ -16,6 +16,8 @@ const (
 	maxHelpBytes = 2 << 10
 	// maxSuggestions caps the tools a wrong name is answered with.
 	maxSuggestions = 5
+	// executeTool is the target of the tool that runs the one it is given.
+	executeTool = "tools.execute"
 )
 
 // paramType is a tool's parameters as one line of TypeScript: required ones
@@ -213,9 +215,18 @@ func IsArgumentError(text string) bool {
 // argumentHelp is the line a failure that blames the arguments ends with:
 // what the tool takes, once per tool and run. A structured run records the
 // server's text for its replay, so its failures stay as they came.
-func (s *session) argumentHelp(t Tool, label, text string) string {
+//
+// A failure of tools.execute is about the tool it ran.
+func (s *session) argumentHelp(t Tool, label, text string, args map[string]any) string {
 	if s.record || !IsArgumentError(text) {
 		return ""
+	}
+	if name, _ := args["tool"].(string); t.Target == executeTool && name != "" {
+		srv, b := s.cat.byTarget(name)
+		if b == nil {
+			return ""
+		}
+		t, label = b.tool, srv.ident+"."+b.tool.Name
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -226,16 +237,13 @@ func (s *session) argumentHelp(t Tool, label, text string) string {
 		return ""
 	}
 	s.helped[t.Target] = true
-	return "\n" + ArgumentHelp(label, t.Properties, t.Required, t.Defs, t.Note)
+	return "\n" + ArgumentHelp(label, t)
 }
 
-// ArgumentHelp says what a tool takes, and the owner's note on it.
-func ArgumentHelp(label string, props map[string]any, required []string, defs map[string]any, note string) string {
-	help := label + " takes " + ParamType(props, required, defs, maxHelpBytes)
-	if note != "" {
-		help += "\nNote from the toolyard admin: " + note
-	}
-	return help
+// ArgumentHelp says what a tool takes, and the admin's notes on its server
+// and on it: every error about a call's arguments ends with this.
+func ArgumentHelp(label string, t Tool) string {
+	return strings.Join(append([]string{label + " takes " + paramType(t, maxHelpBytes)}, noteLines(t.ServerNote, t.Note)...), "\n")
 }
 
 // serverKeysLine names the servers a script may call.

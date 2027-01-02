@@ -60,8 +60,8 @@ guess: without a `language` it runs Starlark.
 
 ## The check before the first call
 
-toolyard reads the whole program before it starts. A call that, as written,
-can only fail stops the program there:
+toolyard reads the whole program before it starts. A call that the program
+surely makes, and that, as written, can only fail, stops the program there:
 
 - a server or a tool that does not exist (the answer names the closest ones);
 - a required parameter that is missing;
@@ -79,17 +79,33 @@ the script has 2 mistakes, found before its first tool call: no tool was called
    Linear.save_issue takes { title: string; team?: string /* Team name or ID */ }
 ```
 
-What the check cannot read for certain it lets run: arguments in a variable,
-a spread, a value from an earlier call. So does a mistake the program handles
-itself (`tools.tryCall`, `try_call`, a `catch`, a test such as
-`if (tools.Linear.x)`), a parameter the tool does not name, which many servers
-ignore, and one in another spelling (`spreadsheet_id` for `spreadsheetId`),
-which some servers take. When such a program then fails, the answer adds what
-the check saw under "Also seen in the script".
+Everything else runs:
+
+- a call the program may not make: in a branch, a loop, a function, after an
+  `if (…) return`, or one that it does not wait for (a list written in the
+  program is the exception: Starlark's first round over it, and each function
+  in `tools.parallel([...])`, surely run);
+- what the check cannot read for certain: arguments in a variable, a spread, a
+  value from an earlier call;
+- a mistake the program handles itself: `tools.tryCall`, `try_call`, a
+  `catch`, a test such as `if (tools.Linear.x)`;
+- a parameter the tool does not name, which many servers ignore, and one in
+  another spelling (`spreadsheet_id` for `spreadsheetId`), which some take.
+
+When such a program then fails, the answer adds what the check saw under "Also
+seen in the script".
 
 A call that fails because of its arguments also comes back with the
 parameters the tool takes, and with the administrator's
-[note](access-tools.md#notes-for-agents-on-servers-and-tools) on it, if any.
+[notes](access-tools.md#notes-for-agents-on-servers-and-tools) on the tool and
+its server, if any.
+
+## The answer's text
+
+The print output comes first, then the returned value as JSON after
+`Return value: `, then a blank line and an `Environment:` block with the calls
+made. The block is always there after a success, so a program may read the
+value between the two.
 
 A tool answers to the usual spellings of its name: `ListIssues` is also
 `list_issues`, `listIssues` and `listissues`, unless two tools of the server

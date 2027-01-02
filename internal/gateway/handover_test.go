@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -59,12 +60,12 @@ func TestCallHandoverKeepsTheResult(t *testing.T) {
 		{MetaExecuteTool, "slow done", map[string]any{"tool": "alpha.get_slow", "arguments": map[string]any{}}},
 		{CodeModeExecuteToolCode, `Return value: "slow done"`, map[string]any{"code": "result = alpha.get_slow()"}},
 	}
+	// next are the next_call objects, each to be made as it came.
 	type follow struct {
-		tool string
-		args map[string]any
-		want string
+		Tool      string         `json:"tool"`
+		Arguments map[string]any `json:"arguments"`
 	}
-	var next []follow
+	var next [][]byte
 	for _, c := range calls {
 		ctx, leave := context.WithCancel(overMCP())
 		started := time.Now()
@@ -76,23 +77,29 @@ func TestCallHandoverKeepsTheResult(t *testing.T) {
 		// The client that has its answer may go away: the call goes on.
 		leave()
 		body := structured(t, res)
-		call, _ := body["next_call"].(map[string]any)
-		args, _ := call["arguments"].(map[string]any)
-		if call["tool"] != MetaExecuteTool || args["tool"] != MetaJobsWait {
-			t.Fatalf("%s: next_call = %v", c.tool, body["next_call"])
+		raw, err := json.Marshal(body["next_call"])
+		if err != nil {
+			t.Fatal(err)
 		}
+		next = append(next, raw)
 		for _, text := range []string{textOf(res), body["message"].(string)} {
 			if !strings.Contains(text, "still running after 300ms") || !strings.Contains(text, "Do not call") {
 				t.Errorf("%s: the envelope says %q", c.tool, text)
 			}
 		}
-		next = append(next, follow{MetaExecuteTool, map[string]any{"tool": args["tool"], "arguments": args["arguments"]}, c.want})
 	}
 	f.releaseAll()
-	for i, n := range next {
+	for i, raw := range next {
 		var text string
 		for range 20 {
-			res := f.callOverMCP(t, overMCP(), n.tool, map[string]any{"tool": n.args["tool"], "arguments": n.args["arguments"]})
+			var n follow
+			if err := json.Unmarshal(raw, &n); err != nil || n.Tool != MetaExecuteTool || n.Arguments["tool"] != MetaJobsWait {
+				t.Fatalf("%s: next_call = %s (%v)", calls[i].tool, raw, err)
+			}
+			res, err := f.gw.RouteCall(overMCP(), viaDirect, n.Tool, n.Arguments)
+			if err != nil || res == nil {
+				t.Fatalf("%s: next_call: %v %v", calls[i].tool, res, err)
+			}
 			if text = textOf(res); res.IsError {
 				t.Fatalf("%s: next_call = %s", calls[i].tool, text)
 			}
@@ -100,8 +107,8 @@ func TestCallHandoverKeepsTheResult(t *testing.T) {
 				break
 			}
 		}
-		if !strings.Contains(strings.ReplaceAll(text, `\"`, `"`), n.want) {
-			t.Errorf("%s: next_call gives %s, want %s", calls[i].tool, text, n.want)
+		if !strings.Contains(strings.ReplaceAll(text, `\"`, `"`), calls[i].want) {
+			t.Errorf("%s: next_call gives %s, want %s", calls[i].tool, text, calls[i].want)
 		}
 	}
 }
@@ -194,4 +201,40 @@ func TestCallHandoverWithoutRoomStaysInline(t *testing.T) {
 	if w := f.waitJob(t, id); w["status"] != jobs.StatusSucceeded {
 		t.Fatalf("the first call's job = %v", w)
 	}
+}
+
+// TestCallHandoverAndTheJobTimeLimit: the jobs' time limit is for jobs. A
+// call is not stopped by it while its client waits, not even after a
+// handover there was no room for; once it is a job, it is.
+func TestCallHandoverAndTheJobTimeLimit(t *testing.T) {
+	limit := func(d time.Duration) func(*jobsFixtureConfig) {
+		return func(c *jobsFixtureConfig) {
+			c.jobOpts = func(o *jobs.Options) { o.MaxActive, o.MaxDuration = 1, d }
+		}
+	}
+	t.Run("before the handover", func(t *testing.T) {
+		f := handoverFixture(t, time.Minute, limit(50*time.Millisecond))
+		go func() {
+			time.Sleep(400 * time.Millisecond)
+			f.releaseAll()
+		}()
+		if res := f.callOverMCP(t, overMCP(), "alpha.get_slow", nil); res.IsError || textOf(res) != "slow done" {
+			t.Fatalf("a call longer than the job limit = %s", textOf(res))
+		}
+	})
+	t.Run("as a job, and with no room for one", func(t *testing.T) {
+		f := handoverFixture(t, 100*time.Millisecond, limit(2*time.Second))
+		id := jobIDOf(t, f.callOverMCP(t, overMCP(), "alpha.get_slow", nil))
+		go func() {
+			<-f.slowCancelled // the job, at its limit
+			time.Sleep(time.Second)
+			f.releaseAll()
+		}()
+		if res := f.callOverMCP(t, overMCP(), "alpha.get_slow", nil); res.IsError || metaTrue(res, "toolyard.job") || textOf(res) != "slow done" {
+			t.Fatalf("a call with no room to become a job = %s", textOf(res))
+		}
+		if w := f.waitJob(t, id); w["status"] != jobs.StatusOutcomeUnknown {
+			t.Fatalf("a job past its time limit = %v", w)
+		}
+	})
 }

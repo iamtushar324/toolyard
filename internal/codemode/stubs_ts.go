@@ -307,17 +307,21 @@ declare global {
 	return b.String()
 }
 
-// tsExample is the argument object of the usage line: the first required
-// parameter (alphabetically), or {} when there is none.
+// tsExample is the argument object of the usage line: every required
+// parameter, or {} when there is none.
 func tsExample(props map[string]any, required []string) string {
 	names := append([]string(nil), required...)
 	sort.Strings(names)
+	var fields []string
 	for _, n := range names {
 		if p, ok := props[n]; ok {
-			return fmt.Sprintf("{ %s: %s }", tsKey(n), tsSample(p))
+			fields = append(fields, tsKey(n)+": "+tsSample(p))
 		}
 	}
-	return "{}"
+	if len(fields) == 0 {
+		return "{}"
+	}
+	return "{ " + strings.Join(fields, ", ") + " }"
 }
 
 // tsSample is a placeholder value of a parameter's type.

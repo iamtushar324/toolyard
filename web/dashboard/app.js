@@ -3509,6 +3509,7 @@ function openServerEdit(s) {
     note: (s.guidance && s.guidance.note) || '',
     preferred: !!(s.guidance && s.guidance.preferred),
     toolNotes: toolNotesAsText(s.guidance && s.guidance.tools),
+    savedToolNotes: (s.guidance && s.guidance.tools) || {},
     error: '',
     saving: false,
   };
@@ -3685,25 +3686,36 @@ function asyncFields(m) {
 
 const GUIDANCE_NOTE_MAX = 400;
 
+// toolNoteLine is one note as its line in the box.
+function toolNoteLine(name, note) {
+  return (name + ': ' + String(note).replace(/\s+/g, ' ')).trim();
+}
+
 // toolNotesAsText renders the per-tool notes one per line: "tool: note".
 function toolNotesAsText(tools) {
-  return Object.entries(tools || {})
-    .map(([name, note]) => name + ': ' + String(note).replace(/\s+/g, ' '))
-    .join('\n');
+  return Object.entries(tools || {}).map(([name, note]) => toolNoteLine(name, note)).join('\n');
 }
 
 // parseToolNotes reads the per-tool notes box; { error } when a line is not
-// "tool_name: note". A note may hold a colon, a tool's name may not: split
-// at the first.
-function parseToolNotes(text) {
+// "tool_name: note". before are the saved notes: a line that still shows
+// one keeps it as it was saved, and a line on one of its tools is read by
+// that name, which may itself hold a colon or a space. Any other name ends
+// at the first ": ", or at the first colon.
+function parseToolNotes(text, before = {}) {
+  if (String(text || '') === toolNotesAsText(before)) return { tools: { ...before } };
+  const saved = new Map(Object.entries(before).map(([name, note]) => [toolNoteLine(name, note), [name, note]]));
+  const known = Object.keys(before).sort((a, b) => b.length - a.length);
   const tools = {};
   for (const raw of String(text || '').split('\n')) {
     const line = raw.trim();
     if (!line) continue;
-    const i = line.indexOf(':');
-    const name = i > 0 ? line.slice(0, i).trim() : '';
-    const note = i > 0 ? line.slice(i + 1).trim() : '';
-    if (!name || !note || /\s/.test(name)) return { error: `The tool note "${line}" must look like "tool_name: what agents should know".` };
+    const was = known.find((n) => line.startsWith(n + ': '));
+    const space = line.indexOf(': ');
+    const i = was !== undefined ? was.length : space >= 0 ? space : line.indexOf(':');
+    let name = i > 0 ? line.slice(0, i).trim() : '';
+    let note = i > 0 ? line.slice(i + 1).trim() : '';
+    if (saved.has(line)) [name, note] = saved.get(line);
+    else if (!name || !note || (was === undefined && /\s/.test(name))) return { error: `The tool note "${line}" must look like "tool_name: what agents should know".` };
     if (tools[name] !== undefined) return { error: `${name} has two notes. Put them on one line.` };
     if (note.length > GUIDANCE_NOTE_MAX) return { error: `The note on ${name} must be at most ${GUIDANCE_NOTE_MAX} characters.` };
     tools[name] = note;
@@ -3715,7 +3727,7 @@ function parseToolNotes(text) {
 function serverGuidanceBody(m) {
   const note = m.note.trim();
   if (note.length > GUIDANCE_NOTE_MAX) return { error: `The note for agents must be at most ${GUIDANCE_NOTE_MAX} characters.` };
-  const parsed = parseToolNotes(m.toolNotes);
+  const parsed = parseToolNotes(m.toolNotes, m.savedToolNotes);
   if (parsed.error) return { error: parsed.error };
   const body = {};
   if (note) body.note = note;

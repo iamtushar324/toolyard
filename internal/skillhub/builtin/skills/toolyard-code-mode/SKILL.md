@@ -72,7 +72,8 @@ filtering.
    parameter or passes a value of the wrong kind, toolyard says so before the
    first call ("found before its first tool call"): every mistake at once,
    with its line and the parameters the tool takes. Nothing has run, so
-   correct the script and send it again.
+   correct the script and send it again. A mistake in a branch, a loop or a
+   function stops nothing; if the run then fails, the answer names it too.
 
 5. Read the answer: the text (prints, `Return value: …`), and the result's
    `_meta`: `toolyard.status`, `toolyard.run_id` (`cm_…`, also on every audit

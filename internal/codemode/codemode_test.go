@@ -758,7 +758,7 @@ func TestExecuteMultiCallScript(t *testing.T) {
 		if failed {
 			t.Fatalf("script failed:\n%s", text)
 		}
-		if text != multiCallWant {
+		if !strings.HasPrefix(text, multiCallWant+"\n\nEnvironment:\n  Tool calls: 3, all succeeded (") {
 			t.Fatalf("output:\n%s\nwant:\n%s", text, multiCallWant)
 		}
 		calls := f.seen()
@@ -783,12 +783,12 @@ func TestExecuteReturnValueOnlyAndNoData(t *testing.T) {
 	rt := inProcess(newFake(), Limits{})
 	ctx := context.Background()
 	text, failed := rt.ExecuteToolCode(ctx, `result = [1, 2.5, None, True, "s", {"k": (1, 2)}]`, "")
-	if failed || text != "Execution completed successfully.\nReturn value: [1, 2.5, null, true, \"s\", {\"k\": [1, 2]}]" {
+	if failed || text != "Execution completed successfully.\nReturn value: [1, 2.5, null, true, \"s\", {\"k\": [1, 2]}]\n\nEnvironment:\n  Tool calls: 0" {
 		t.Fatalf("return only (failed=%v):\n%s", failed, text)
 	}
 	text, failed = rt.ExecuteToolCode(ctx, `x = 1`, "")
 	if failed || !strings.HasPrefix(text, "Execution completed but produced no data:\n\nThe code executed without errors but returned no output (no print output and no result variable).\n\nHints:\nAdd print()") ||
-		strings.Contains(text, "Environment:") {
+		!strings.HasSuffix(text, "\n\nEnvironment:\n  Tool calls: 0") {
 		t.Fatalf("no data (failed=%v):\n%s", failed, text)
 	}
 	text, failed = rt.ExecuteToolCode(ctx, `result = "<b>&</b>"`, "")
@@ -798,6 +798,30 @@ func TestExecuteReturnValueOnlyAndNoData(t *testing.T) {
 	if text, failed := rt.ExecuteToolCode(ctx, "   ", ""); !failed || text != "code parameter is required and must be a non-empty string" {
 		t.Fatalf("empty code: failed=%v %q", failed, text)
 	}
+}
+
+// TestReturnValueCanBeReadByPrograms: the returned value is the JSON
+// between "Return value: " and the Environment block, in both languages,
+// with and without calls: programs outside toolyard read it so.
+func TestReturnValueCanBeReadByPrograms(t *testing.T) {
+	bothWays(t, newFake(), Limits{}, func(t *testing.T, rt *Runtime) {
+		for _, c := range []struct{ name, code string }{
+			{"starlark without calls", `result = {"a": "x\n\ny", "b": [1, None]}`},
+			{"starlark with a call", `BkCoreServices.get_client(clientId="vai-us")` + "\n" + `result = {"a": "x\n\ny", "b": [1, None]}`},
+			{"starlark with a print", `print("Return of the value")` + "\n" + `result = {"a": "x\n\ny", "b": [1, None]}`},
+			{"javascript without calls", `return { a: "x\n\ny", b: [1, null] };`},
+			{"javascript with a call", `await tools.BkCoreServices.get_client({ clientId: "vai-us" }); return { a: "x\n\ny", b: [1, null] };`},
+		} {
+			for _, echo := range []string{EchoAuto, EchoFull, EchoPreview, EchoNone} {
+				out := rt.Execute(context.Background(), c.code, ExecOptions{Language: LanguageAuto, Echo: echo})
+				_, after, _ := strings.Cut(out.Text, "Return value: ")
+				value, _, ok := strings.Cut(after, "\n\nEnvironment:")
+				if out.Failed || !ok || canonical(t, json.RawMessage(value)) != `{"a":"x\n\ny","b":[1,null]}` {
+					t.Errorf("%s, echo %q:\n%s", c.name, echo, out.Text)
+				}
+			}
+		}
+	})
 }
 
 func TestExecuteSyntaxError(t *testing.T) {

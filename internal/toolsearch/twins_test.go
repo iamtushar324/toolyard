@@ -45,6 +45,21 @@ func TestPreferTwins(t *testing.T) {
 	}
 }
 
+func TestWithTwins(t *testing.T) {
+	a, x, b := twin("a", "get", false), twin("x", "list", false), twin("b", "get", true)
+	a.Score = 0.7
+	other := twin("c", "get", false)
+	other.Tool.InputSchema = map[string]any{"type": "object"}
+	hits := []Hit{a, x}
+	got := WithTwins(hits, []Tool{a.Tool, other.Tool, b.Tool, twin("d", "read", false).Tool, x.Tool})
+	if want := []string{"a.get", "x.list", "b.get"}; !reflect.DeepEqual(hitNames(got), want) || got[2].Score != 0.7 || len(hits) != 2 {
+		t.Errorf("WithTwins = %+v, want %v", got, want)
+	}
+	if got := WithTwins(nil, []Tool{a.Tool}); len(got) != 0 {
+		t.Errorf("WithTwins of nothing = %+v", got)
+	}
+}
+
 func TestServersSaysEachOnce(t *testing.T) {
 	a, b, c := twin("a", "get", false), twin("b", "get", true), twin("c", "list", false)
 	a.Tool.ServerNote = "personal"

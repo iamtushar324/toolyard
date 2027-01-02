@@ -58,6 +58,10 @@ func (s *Service) SetGuidance(ctx context.Context, name string, set guidance.Set
 	if s.gw != nil {
 		s.gw.SetServerGuidance(name, out)
 	}
-	s.publish(opSync, name, "")
+	op := opSync
+	if isReservedBuiltin(name) {
+		op = opGuidance
+	}
+	s.publish(op, name, "")
 	return out, nil
 }

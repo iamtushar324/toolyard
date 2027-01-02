@@ -18,11 +18,12 @@ import (
 // the parent refuse to start that same script. Access, policy, approval and
 // audit see every real call as before, whatever the plan said.
 //
-// A problem is certain when the call, as written, can only fail and the
-// script does not catch it: those refuse the script. Anything less (a
-// failure the script catches, an unknown parameter, a string where an object
-// belongs, which some servers parse) never stops a script; it is shown only
-// when the run fails. An unknown parameter is never certain, whatever the
+// A problem is certain when every run that goes well makes the call
+// (plan_reach.go), the call, as written, can only fail, and the script does
+// not catch it: those refuse the script. Anything less (a call in a branch,
+// a failure the script catches, an unknown parameter, a string where an
+// object belongs, which some servers parse) never stops a script; it is
+// shown only when the run fails. An unknown parameter is never certain, whatever the
 // schema says: common MCP servers publish "additionalProperties": false and
 // then drop what they do not know.
 
@@ -37,7 +38,7 @@ const (
 	maxShapeElems  = 20
 	// maxProblems caps the mistakes one answer lists.
 	maxProblems = 12
-	// foundBefore is in every refusal plan returns, and in no other error.
+	// foundBefore is in every refusal plan returns.
 	foundBefore = "found before its first tool call"
 )
 
@@ -48,8 +49,9 @@ type plannedCall struct {
 	Member string `json:"member,omitempty"`
 	// Name is a call by name ("Server.tool"), with Server and Member empty.
 	Name string `json:"name,omitempty"`
-	// NameCaught and ArgsCaught say that the script goes on when the tool
-	// does not exist, or when the call fails: try_call, a try block.
+	// NameCaught and ArgsCaught say that a run may go well although the tool
+	// does not exist, or although the call fails: try_call, a try block, a
+	// call the script may never make.
 	NameCaught bool `json:"nameCaught,omitempty"`
 	ArgsCaught bool `json:"argsCaught,omitempty"`
 	// Args is the argument object as written, nil when the script builds it
@@ -131,6 +133,7 @@ func (s *session) plan(calls []plannedCall, lang string) string {
 			n++
 		}
 	}
+	s.refused = true
 	head := "the script has a mistake, " + foundBefore + ": no tool was called"
 	if n > 1 {
 		head = fmt.Sprintf("the script has %d mistakes, %s: no tool was called", n, foundBefore)
@@ -154,7 +157,7 @@ func problemText(problems []planProblem) string {
 		b.WriteString(p.text + "\n")
 		if p.help != "" && !shown[p.help] {
 			shown[p.help] = true
-			b.WriteString("   " + p.help + "\n")
+			b.WriteString("   " + strings.ReplaceAll(p.help, "\n", "\n   ") + "\n")
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
@@ -183,6 +186,10 @@ func (c *catalog) problems(call plannedCall, js bool) []planProblem {
 	if call.Args == nil {
 		return nil
 	}
+	if _, resumes := call.Args.F[approvalIDArg]; resumes {
+		// The call runs with the arguments the human approved.
+		return nil
+	}
 	schema := map[string]any{"type": "object", "properties": b.tool.Properties, "required": toAnySlice(b.tool.Required)}
 	ck := shapeCheck{defs: b.tool.Defs, js: js}
 	ck.object("", *call.Args, schema, 0)
@@ -190,7 +197,7 @@ func (c *catalog) problems(call plannedCall, js bool) []planProblem {
 		return nil
 	}
 	label := srv.ident + "." + b.tool.Name
-	help := label + " takes " + paramType(b.tool, maxHelpBytes)
+	help := ArgumentHelp(label, b.tool)
 	out := make([]planProblem, 0, len(ck.found))
 	for _, f := range ck.found {
 		out = append(out, planProblem{line: call.Line, text: label + ": " + f.text, help: help, certain: f.certain && !call.ArgsCaught})
@@ -368,7 +375,8 @@ func (c *shapeCheck) mismatch(path, got string, kinds map[string]bool, depth int
 
 // sameWords reports whether two names differ only in case and separators.
 func sameWords(a, b string) bool {
-	return strings.EqualFold(strings.NewReplacer("_", "", "-", "").Replace(a), strings.NewReplacer("_", "", "-", "").Replace(b))
+	separators := strings.NewReplacer("_", "", "-", "", ".", "")
+	return strings.EqualFold(separators.Replace(a), separators.Replace(b))
 }
 
 func withArticle(kind string) string {

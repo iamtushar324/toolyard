@@ -69,7 +69,19 @@ func TestPlanRefusesBeforeTheFirstCall(t *testing.T) {
 			[]string{"issues[0] must be an object, and the script passes a number"}},
 		{"javascript object for text", "return await tools.Tracker.ListIssues({ team: { key: \"ABC\" } });",
 			[]string{"send it as JSON text, with JSON.stringify(...)"}},
+		{"starlark over a list", "demo.get()\nfor i in [\"ABC-1\", \"ABC-2\"]:\n  r = Tracker.QueryIssue(id=i)\n  if not r:\n    break\nresult = [demo.nope(a=x) for x in (1, 2)]",
+			[]string{"the script has 2 mistakes", "line 3: Tracker.QueryIssue: the required parameter issues is missing", `line 6: demo has no tool "nope"`}},
+		{"starlark in a condition", "demo.get()\nif Tracker.nope() and demo.get():\n  result = 1",
+			[]string{`line 2: Tracker has no tool "nope"`}},
+		{"javascript in a loop's list", "await tools.demo.get({});\nfor (const i of (await tools.Tracker.nope({})).items) { console.log(i); }",
+			[]string{`line 2: Tracker has no tool "nope"`}},
+		{"javascript after a branch, a loop and a function", "const f = async (i) => { if (!i) return 1; await tools.demo.get({}); };\nfunction g() { return 2 }\nif (f) console.log(1)\nelse console.log(2)\nfor (const x of [1]) console.log(x)\nconst o = { a: 1, run() { return 3; } }\nlet n = f ? 1 : 2, r = await tools.Tracker.nope({})\nreturn [n, r, g(), o]",
+			[]string{`line 7: Tracker has no tool "nope"`}},
+		{"javascript escapes", "await tools.demo.get({});\nreturn await tools.call(\"Tracker.\\x6e\\u006F\\u{70}e\", {});",
+			[]string{`line 2: Tracker has no tool "nope"`}},
 	}
+	// The notes come with the parameters, as in every error about them.
+	cases[2].want = append(cases[2].want, queryIssueTakes+"\n   Note from the toolyard admin (this server): Ids are keys.\n   Note from the toolyard admin (this tool): One call takes many issues.")
 	f := newPlanFake()
 	bothWays(t, f, Limits{}, func(t *testing.T, rt *Runtime) {
 		for _, c := range cases {
@@ -121,6 +133,36 @@ func TestPlanLetsTheRestRun(t *testing.T) {
 		{"javascript a parameter in another spelling", "return await tools.Tracker.QueryIssue({ Issues: [{ id: \"ABC-1\" }] });", 1},
 		{"javascript a variable for a server", "const T = tools.Tracker;\nif (T.nope) await T.nope({});\nreturn await tools.demo.get({});", 1},
 		{"javascript number for text", "return await tools.Tracker.ListIssues({ team: 7 });", 1},
+		// A mistake the run never reaches.
+		{"starlark a branch not taken", "r = demo.get()\nif not r[\"ok\"]:\n  Tracker.nope()\n  Tracker.QueryIssue()\nresult = 1", 1},
+		{"starlark a function not called", "def f(x):\n  return Tracker.nope(x)\ng = lambda: Tracker.QueryIssue()\nresult = demo.get()", 1},
+		{"starlark nothing to loop over", "for x in []:\n  Tracker.nope()\nwhile False:\n  Tracker.nope()\nresult = [demo.get()] + [Tracker.nope() for y in []]", 1},
+		{"starlark a round cut short", "for x in [1, 2]:\n  if x:\n    continue\n  Tracker.nope()\nresult = [demo.get()] + [Tracker.nope() for y in [1] if y > 1]", 1},
+		{"starlark a shortcut", "r = demo.get()\nresult = [r[\"ok\"] or Tracker.nope(), not r[\"ok\"] and Tracker.QueryIssue()]", 1},
+		{"starlark asks with dir", "result = demo.get()\nif \"nope\" in dir(Tracker):\n  result = 2\nx = [n for n in dir(Tracker)]", 1},
+		{"javascript a branch not taken", "const r = await tools.demo.get({});\nif (!r.ok) { await tools.Tracker.nope({}); }\nif (!r.ok) await tools.Tracker.QueryIssue({})\nelse if (!r) await tools.Tracker.nope({});\nreturn 1;", 1},
+		{"javascript after a return", "const r = await tools.demo.get({});\nif (r.ok) return 1;\nreturn await tools.Tracker.nope({});", 1},
+		{"javascript after a return with no semicolon", "const r = await tools.demo.get({})\nif (r.ok)\n  return 1\nawait tools.Tracker.nope({})", 1},
+		{"javascript after a return in a loop", "for (const x of [1, 2]) {\n  const r = await tools.demo.get({})\n  if (r.ok) { return 1 }\n}\nawait tools.Tracker.nope({})", 1},
+		{"javascript a bare return", "await tools.demo.get({})\nreturn\ntools.Tracker.nope({})", 1},
+		{"javascript a function not called", "const f = async () => await tools.Tracker.nope({});\nasync function g(x = tools.Tracker.nope({})) { await tools.Tracker.nope({}); }\nclass C { run() { return tools.Tracker.nope({}); } }\nconst o = { run() { return tools.Tracker.nope({}); }, f: function () { return tools.Tracker.nope({}); } };\nreturn await tools.demo.get({});", 1},
+		{"javascript nothing to loop over", "for (const x of []) await tools.Tracker.nope({});\nfor (let i = 0; i < 0; i += tools.Tracker.nope({})) { await tools.Tracker.nope({}); }\nwhile (false) { await tools.Tracker.nope({}) }\nawait tools.parallel([].map((x) => () => tools.Tracker.nope({ x })));\nreturn await tools.demo.get({});", 1},
+		{"javascript a shortcut", "const r = await tools.demo.get({});\nconst a = r.ok || await tools.Tracker.nope({}), b = r.nope?.(tools.Tracker.nope({})), c = r.ok ? 1 : await tools.Tracker.nope({}), d = r.ok ?? `${await tools.Tracker.nope({})}`;\nconst { e = await tools.Tracker.nope({}) } = { e: 1 };\nreturn [a, b, c, d, e];", 1},
+		{"javascript a case not taken", "switch ((await tools.demo.get({})).ok) {\n  case false: await tools.Tracker.nope({}); break;\n  default: break;\n}\nreturn 1;", 1},
+		{"javascript a call nobody waits for", "const p = tools.Tracker.QueryIssue({});\nconst r = await tools.demo.get({});\nreturn [r, (await p).ok];", 2},
+		// A value written later wins.
+		{"javascript a spread after a literal", "const more = { issues: [{ id: \"ABC-1\" }] };\nreturn await tools.Tracker.QueryIssue({ issues: \"ABC-1\", ...more });", 1},
+		{"javascript a computed key after a literal", "const key = \"issues\";\nreturn await tools.Tracker.QueryIssue({ issues: 7, [key]: [{ id: \"ABC-1\" }] });", 1},
+		{"javascript the same key twice", "return await tools.Tracker.QueryIssue({ issues: 7, issues: [{ id: \"ABC-1\" }] });", 1},
+		// A variable that is not the server.
+		{"javascript a name used twice", "const T = tools.Tracker;\nconst names = [{ nope: () => 1 }].map((T) => T.nope());\nreturn [names, await T.ListIssues({})];", 1},
+		{"javascript an inner constant", "const T = tools.Tracker;\n{ const T = { nope: () => 1 }; T.nope(); }\nreturn await T.ListIssues({});", 1},
+		{"javascript a longer initializer", "const get = tools.demo\n  .get;\nconst n = [tools.demo].length\nconst D = tools.demo\n  ?? null;\nreturn [n, await get({}), Object.keys(D).length > 0];", 1},
+		// An escape is the character it stands for.
+		{"javascript escapes", "return [await tools.call(\"Tracker.\\x4cistIssues\", {}), await tools.call(\"Tracker.\\u{4c}ist\\\nIssues\", {}), \"\\t\\0\\ud83d\\ude00\"];", 2},
+		// The arguments the human approved are the ones that count.
+		{"starlark an approval to resume", "result = [Tracker.QueryIssue(_approval_id=\"ap-1\"), try_call(Tracker.QueryIssue, {\"_approval_id\": \"ap-1\"})[\"ok\"]]", 2},
+		{"javascript an approval to resume", "return await tools.Tracker.QueryIssue({ _approval_id: \"ap-1\" });", 1},
 	}
 	f := newPlanFake()
 	rt := inProcess(f, Limits{})
@@ -149,6 +191,23 @@ func TestPlanExplainsALaterFailure(t *testing.T) {
 	}
 }
 
+// TestAnErrorThatQuotesARefusal: only the check itself can say that no
+// tool was called.
+func TestAnErrorThatQuotesARefusal(t *testing.T) {
+	f := newPlanFake()
+	f.handlers["demo.one"] = func(map[string]any) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultError("the other script has a mistake, " + foundBefore), nil
+	}
+	bothWays(t, f, Limits{}, func(t *testing.T, rt *Runtime) {
+		for _, code := range []string{"demo.get()\ndemo.one()", "await tools.demo.get({});\nawait tools.demo.one({});"} {
+			out := rt.Execute(context.Background(), code, ExecOptions{Language: LanguageAuto, Echo: EchoNone})
+			if !out.Failed || strings.Contains(out.Text, "nothing to undo") || !strings.Contains(out.Text, "Tool calls: 2\n    1. demo.get succeeded") {
+				t.Errorf("%s:\n%s", code, out.Text)
+			}
+		}
+	})
+}
+
 // TestFailureShowsWhatTheToolTakes: a server's answer that blames the
 // arguments comes with the tool's parameters and the admin's note, once in
 // a run; any other failure comes as it is.
@@ -166,11 +225,27 @@ a = try_call(Tracker.QueryIssue, args)
 b = try_call(Tracker.QueryIssue, args)
 result = [a["error"], b["error"]]`
 	out := rt.Execute(context.Background(), code, ExecOptions{Echo: EchoNone})
-	if out.Failed || strings.Count(out.Text, queryIssueTakes) != 1 || strings.Count(out.Text, "Note from the toolyard admin: One call takes many issues.") != 1 {
+	if out.Failed || strings.Count(out.Text, queryIssueTakes) != 1 || strings.Count(out.Text, "Note from the toolyard admin (this server): Ids are keys.\nNote from the toolyard admin (this tool): One call takes many issues.") != 1 {
 		t.Fatalf("argument failures:\n%s", out.Text)
 	}
 	if out := rt.Execute(context.Background(), `result = demo.get()`, ExecOptions{Echo: EchoNone}); !out.Failed || strings.Contains(out.Text, " takes ") {
 		t.Fatalf("another failure:\n%s", out.Text)
+	}
+	// Through tools.execute the failure is about the tool it ran, by any
+	// name it takes; only its own arguments are about itself.
+	f.tools = append(f.tools, Tool{Server: "toolyard", Name: "tools_execute", Target: "tools.execute", ReasonField: "_reason",
+		Properties: map[string]any{"tool": prop("string", ""), "arguments": map[string]any{"type": "object"}}, Required: []string{"tool"}})
+	f.handlers["tools.execute"] = func(map[string]any) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultError("Invalid arguments: issues is required"), nil
+	}
+	for name, want := range map[string]string{
+		"Tracker.QueryIssue": queryIssueTakes, "Tracker_QueryIssue": queryIssueTakes, "Tracker.query_issue": queryIssueTakes,
+		"": "toolyard.tools_execute takes { tool: string; arguments?: object }", "Tracker.Gone": "",
+	} {
+		out := rt.Execute(context.Background(), `result = toolyard.tools_execute(tool="`+name+`", arguments={})`, ExecOptions{Echo: EchoNone})
+		if !out.Failed || want == "" && strings.Contains(out.Text, " takes ") || strings.Count(out.Text, " takes ") > 1 || !strings.Contains(out.Text, want) {
+			t.Errorf("tools.execute of %q:\n%s", name, out.Text)
+		}
 	}
 }
 
@@ -252,6 +327,16 @@ func TestDetectLanguage(t *testing.T) {
 		"// a comment\nreturn await tools.demo.get({ q: \"if x:\" });":   LanguageJavaScript,
 		"async function main() { return 1; }\nreturn await main();":      LanguageJavaScript,
 		"return (await tools.demo.get({})).items.filter((i) => i.ok);\n": LanguageJavaScript,
+		"return 42;":                           LanguageJavaScript,
+		"return { a: 1, b: [true] };":          LanguageJavaScript,
+		"return 42; // the answer":             LanguageJavaScript,
+		"// a comment\nreturn 42":              LanguageJavaScript,
+		"return demo.get()":                    LanguageStarlark,
+		"return len([1, 2])":                   LanguageStarlark,
+		"return None":                          LanguageStarlark,
+		"x = 42\nreturn x":                     LanguageStarlark,
+		"def f():\n  return 1\nreturn f()":     LanguageStarlark,
+		"for x in [1]:\n  print(x)\nreturn 42": LanguageStarlark,
 	} {
 		if got := detectLanguage(code, servers); got != want {
 			t.Errorf("detectLanguage(%q) = %s, want %s", code, got, want)
@@ -371,7 +456,7 @@ func TestEchoAuto(t *testing.T) {
 	if text := run(`const r = await tools.demo.read({ q: "x" }); return r.q;`); !strings.Contains(text, `[TOOL] demo.read raw response: `) {
 		t.Errorf("a short answer:\n%s", text)
 	}
-	if text := run("r = demo.big()\nresult = 1"); len(text) < 200_000 || strings.Contains(text, "Tool calls:") {
+	if text := run("r = demo.big()\nresult = 1"); len(text) < 200_000 || !strings.Contains(text, "Tool calls: 1, all") {
 		t.Errorf("Starlark (len %d):\n%.1000s", len(text), text)
 	}
 }

@@ -1,6 +1,7 @@
 package codemode
 
 import (
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -28,6 +29,8 @@ type jsToken struct {
 	// text is the identifier or punctuation, or a string's value.
 	text string
 	line int
+	// parts are the streams of a template's ${} parts.
+	parts []int
 }
 
 const (
@@ -98,24 +101,27 @@ func (s *jsScanner) scan(inTemplate bool, depth int) ([]jsToken, bool) {
 			if !ok {
 				return nil, false
 			}
-			out = append(out, jsToken{jsString, text, line})
+			out = append(out, jsToken{kind: jsString, text: text, line: line})
 		case c == '`':
 			line := s.line
-			if !s.template(depth) {
+			parts, ok := s.template(depth)
+			if !ok {
 				return nil, false
 			}
-			out = append(out, jsToken{jsTemplate, "", line})
+			out = append(out, jsToken{kind: jsTemplate, line: line, parts: parts})
 		case c >= '0' && c <= '9':
 			start := s.pos
 			for s.pos < len(s.src) && (isJSWord(rune(s.src[s.pos])) || s.src[s.pos] == '.') {
 				s.pos++
 			}
-			out = append(out, jsToken{jsNumber, s.src[start:s.pos], s.line})
+			out = append(out, jsToken{kind: jsNumber, text: s.src[start:s.pos], line: s.line})
 		case c == '/' && regexStarts(out):
 			if !s.regex() {
 				return nil, false
 			}
-			out = append(out, jsToken{jsRegex, "", s.line})
+			out = append(out, jsToken{kind: jsRegex, line: s.line})
+		case c == '\\':
+			return nil, false // a name written with an escape
 		default:
 			r, size := utf8.DecodeRuneInString(s.src[s.pos:])
 			if isJSWord(r) || r == '#' {
@@ -127,7 +133,7 @@ func (s *jsScanner) scan(inTemplate bool, depth int) ([]jsToken, bool) {
 					}
 					s.pos += size
 				}
-				out = append(out, jsToken{jsIdent, s.src[start:s.pos], s.line})
+				out = append(out, jsToken{kind: jsIdent, text: s.src[start:s.pos], line: s.line})
 				continue
 			}
 			if unicode.IsSpace(r) || r == '\uFEFF' {
@@ -144,7 +150,7 @@ func (s *jsScanner) scan(inTemplate bool, depth int) ([]jsToken, bool) {
 				}
 				braces--
 			}
-			out = append(out, jsToken{jsPunct, p, s.line})
+			out = append(out, jsToken{kind: jsPunct, text: p, line: s.line})
 		}
 	}
 	return out, !inTemplate
@@ -172,8 +178,7 @@ func (s *jsScanner) punct() string {
 	return p
 }
 
-// quoted reads a string literal. Its value is exact unless it has escapes
-// other than quotes and backslashes, which no tool name has.
+// quoted reads a string literal, escapes included.
 func (s *jsScanner) quoted(q byte) (string, bool) {
 	var b strings.Builder
 	for s.pos++; s.pos < len(s.src); s.pos++ {
@@ -184,14 +189,13 @@ func (s *jsScanner) quoted(q byte) (string, bool) {
 		case '\n':
 			return "", false
 		case '\\':
-			if s.pos++; s.pos >= len(s.src) {
+			text, size, ok := jsEscape(s.src[s.pos+1:])
+			if !ok {
 				return "", false
 			}
-			if s.src[s.pos] == '\n' {
-				s.line++
-				continue
-			}
-			b.WriteByte(s.src[s.pos])
+			s.line += strings.Count(s.src[s.pos+1:s.pos+1+size], "\n")
+			s.pos += size
+			b.WriteString(text)
 		default:
 			b.WriteByte(c)
 		}
@@ -199,16 +203,81 @@ func (s *jsScanner) quoted(q byte) (string, bool) {
 	return "", false
 }
 
-// template skips a template literal, scanning its ${} parts.
-func (s *jsScanner) template(depth int) bool {
+// jsEscape is what the escape after a backslash stands for, and its length.
+// ok is false for one the language refuses. Half of a surrogate pair, which
+// no Go string holds, is U+FFFD.
+func jsEscape(src string) (text string, size int, ok bool) {
+	if src == "" {
+		return "", 0, false
+	}
+	hex := func(digits string, size int) (string, int, bool) {
+		n, err := strconv.ParseUint(digits, 16, 32)
+		if err != nil || n > unicode.MaxRune {
+			return "", 0, false
+		}
+		return string(rune(n)), size, true
+	}
+	switch c := src[0]; c {
+	case 'n':
+		return "\n", 1, true
+	case 't':
+		return "\t", 1, true
+	case 'r':
+		return "\r", 1, true
+	case 'b':
+		return "\b", 1, true
+	case 'f':
+		return "\f", 1, true
+	case 'v':
+		return "\v", 1, true
+	case '\n':
+		return "", 1, true // the line goes on
+	case '\r':
+		if strings.HasPrefix(src, "\r\n") {
+			return "", 2, true
+		}
+		return "", 1, true
+	case 'x':
+		if len(src) < 3 {
+			return "", 0, false
+		}
+		return hex(src[1:3], 3)
+	case 'u':
+		if strings.HasPrefix(src, "u{") {
+			end := strings.IndexByte(src, '}')
+			if end < 0 {
+				return "", 0, false
+			}
+			return hex(src[2:end], end+1)
+		}
+		if len(src) < 5 {
+			return "", 0, false
+		}
+		return hex(src[1:5], 5)
+	case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		if c != '0' || len(src) > 1 && src[1] >= '0' && src[1] <= '9' {
+			return "", 0, false
+		}
+		return "\x00", 1, true
+	}
+	r, size := utf8.DecodeRuneInString(src)
+	if r == '\u2028' || r == '\u2029' {
+		return "", size, true
+	}
+	return src[:size], size, true
+}
+
+// template skips a template literal and scans its ${} parts, whose streams
+// it returns.
+func (s *jsScanner) template(depth int) (parts []int, ok bool) {
 	if depth >= maxTemplateDepth {
-		return false
+		return nil, false
 	}
 	for s.pos++; s.pos < len(s.src); {
 		switch c := s.src[s.pos]; {
 		case c == '`':
 			s.pos++
-			return true
+			return parts, true
 		case c == '\\':
 			if s.pos+1 < len(s.src) && s.src[s.pos+1] == '\n' {
 				s.line++
@@ -221,14 +290,15 @@ func (s *jsScanner) template(depth int) bool {
 			s.pos += 2
 			toks, ok := s.scan(true, depth+1)
 			if !ok {
-				return false
+				return nil, false
 			}
 			s.streams = append(s.streams, toks)
+			parts = append(parts, len(s.streams)) // the script itself is stream 0
 		default:
 			s.pos++
 		}
 	}
-	return false
+	return nil, false
 }
 
 // regexStarts reports whether a '/' after these tokens starts a regex
@@ -283,7 +353,6 @@ func jsPlan(code string) []plannedCall {
 	// inside a try block, a promise with a handler. Then the plan only
 	// reports.
 	caught := false
-	aliases := map[string]string{}
 	for _, toks := range streams {
 		for i, t := range toks {
 			if t.kind != jsIdent {
@@ -306,26 +375,17 @@ func jsPlan(code string) []plannedCall {
 						caught = true // passed on, a parameter, reassigned
 					}
 				}
-			case t.text == "const" && next.kind == jsIdent:
-				// const L = tools.LinearForAgent;
-				if name, srv := next.text, jsAt(toks, i+5); jsAt(toks, i+2).text == "=" && jsAt(toks, i+3).text == "tools" &&
-					jsAt(toks, i+4).text == "." && srv.kind == jsIdent && !jsHelpers[srv.text] {
-					after := jsAt(toks, i+6)
-					if after.kind == jsPunct && (after.text == ";" || after.text == ",") || after.line > srv.line {
-						if _, twice := aliases[name]; twice {
-							aliases[name] = ""
-						} else {
-							aliases[name] = srv.text
-						}
-					}
-				}
 			}
 		}
 	}
+	aliases := jsAliases(streams)
+	reached := jsReached(streams)
 	var plan []plannedCall
-	add := func(pc plannedCall) {
-		pc.NameCaught = pc.NameCaught || caught
-		pc.ArgsCaught = pc.ArgsCaught || caught
+	add := func(pc plannedCall, reach jsReach) {
+		// A call by name is a promise from the start; a member that does
+		// not exist fails at once.
+		pc.NameCaught = pc.NameCaught || caught || reach == jsMaybe || pc.Name != "" && reach != jsAwaited
+		pc.ArgsCaught = pc.ArgsCaught || caught || reach != jsAwaited
 		if len(plan) < maxPlannedCalls {
 			plan = append(plan, pc)
 		}
@@ -334,7 +394,7 @@ func jsPlan(code string) []plannedCall {
 	// (if (tools.A.b), Object.keys(tools.A)): it may be asking whether they
 	// exist, so a wrong name there is not certain to fail.
 	probed := map[string]bool{}
-	for _, toks := range streams {
+	for k, toks := range streams {
 		for i, t := range toks {
 			if len(plan) == maxPlannedCalls {
 				break
@@ -359,7 +419,7 @@ func jsPlan(code string) []plannedCall {
 							pc.Args = jsArgs(toks, next+3)
 						}
 						pc.NameCaught, pc.ArgsCaught = name == "tryCall", name == "tryCall"
-						add(pc)
+						add(pc, reached[k][i])
 					}
 					continue
 				}
@@ -383,7 +443,7 @@ func jsPlan(code string) []plannedCall {
 				probed[server+"."+member] = true
 				continue
 			}
-			add(plannedCall{Line: t.line, Server: server, Member: member, Args: jsArgs(toks, next+1)})
+			add(plannedCall{Line: t.line, Server: server, Member: member, Args: jsArgs(toks, next+1)}, reached[k][i])
 		}
 	}
 	for i, pc := range plan {
@@ -392,6 +452,42 @@ func jsPlan(code string) []plannedCall {
 		}
 	}
 	return plan
+}
+
+// jsAliases are the constants that stand for a server, as in
+// const L = tools.LinearForAgent; by name. Only a name that is used in no
+// other way counts: a parameter, a second constant or a loop variable of
+// that name would be something else.
+func jsAliases(streams [][]jsToken) map[string]string {
+	out := map[string]string{}
+	made := map[string]*jsToken{}
+	for _, toks := range streams {
+		for i, t := range toks {
+			if t.kind != jsIdent || t.text != "const" || jsAt(toks, i+1).kind != jsIdent || jsAt(toks, i+2).text != "=" ||
+				jsAt(toks, i+3).kind != jsIdent || jsAt(toks, i+3).text != "tools" || jsAt(toks, i+4).text != "." {
+				continue
+			}
+			srv, after := jsAt(toks, i+5), jsAt(toks, i+6)
+			ends := after.kind == jsPunct && (after.text == ";" || after.text == "," || after.text == "}" || after.text == "") ||
+				after.kind == jsIdent && after.line > srv.line && after.text != "in" && after.text != "instanceof"
+			if srv.kind == jsIdent && !jsHelpers[srv.text] && ends {
+				out[toks[i+1].text] = srv.text
+				made[toks[i+1].text] = &toks[i+1]
+			}
+		}
+	}
+	for _, toks := range streams {
+		for i := range toks {
+			t := &toks[i]
+			if t.kind != jsIdent || out[t.text] == "" || made[t.text] == t || i > 0 && isMemberDot(toks[i-1]) {
+				continue
+			}
+			if next := jsAt(toks, i+1); next.kind != jsPunct || next.text != "." && next.text != "?." && next.text != "[" {
+				out[t.text] = ""
+			}
+		}
+	}
+	return out
 }
 
 func isMemberDot(t jsToken) bool { return t.kind == jsPunct && (t.text == "." || t.text == "?.") }
@@ -519,15 +615,19 @@ func jsObject(toks []jsToken, i, depth int) (shape, int, bool) {
 		case t.kind == jsIdent && next.kind == jsPunct && (next.text == "," || next.text == "}"):
 			i++ // shorthand: its value is a variable
 		default:
-			// A spread, a computed key, a method: more fields than named.
+			// A spread, a computed key, a method: more fields than named,
+			// or another value for one named before.
 			out.Open = true
+			for name := range out.F {
+				out.F[name] = shape{}
+			}
 			at := i
 			if _, i, ok = jsShape(toks, i, maxShapeDepth+1); !ok || i == at {
 				return out, i, false
 			}
 			continue
 		}
-		if len(out.F) < maxShapeFields {
+		if _, again := out.F[t.text]; again || len(out.F) < maxShapeFields {
 			out.F[t.text] = sh
 		} else {
 			out.Open = true

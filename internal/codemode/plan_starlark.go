@@ -25,15 +25,22 @@ func starlarkPlan(f *syntax.File, servers map[string]bool) []plannedCall {
 	// A script that asks whether a tool exists handles the answer.
 	asks := false
 	syntax.Walk(f, func(n syntax.Node) bool {
-		if id, ok := n.(*syntax.Ident); ok && (id.Name == "hasattr" || id.Name == "getattr") {
+		if id, ok := n.(*syntax.Ident); ok && (id.Name == "hasattr" || id.Name == "getattr" || id.Name == "dir") {
 			asks = true
 		}
 		return !asks
 	})
 	var plan []plannedCall
 	done := map[*syntax.DotExpr]bool{}
+	// A run may go well without the parts in maybe: branches, function
+	// bodies, loops. sure says, for each node Walk is inside, that every run
+	// that goes well evaluates it.
+	maybe := map[syntax.Node]bool{}
+	var sure []bool
+	here := true
 	add := func(pc plannedCall) {
-		pc.NameCaught = pc.NameCaught || asks
+		pc.NameCaught = pc.NameCaught || asks || !here
+		pc.ArgsCaught = pc.ArgsCaught || !here
 		if len(plan) < maxPlannedCalls {
 			plan = append(plan, pc)
 		}
@@ -52,19 +59,9 @@ func starlarkPlan(f *syntax.File, servers map[string]bool) []plannedCall {
 		}
 		return dot, id.Name
 	}
-	// unused are the parts a literal False or True switches off.
-	unused := map[syntax.Node]bool{}
-	branches := func(cond syntax.Expr, yes, no []syntax.Node) {
-		id, ok := unparen(cond).(*syntax.Ident)
-		if !ok || (id.Name != "True" && id.Name != "False") {
-			return
-		}
-		off := yes
-		if id.Name == "True" {
-			off = no
-		}
-		for _, n := range off {
-			unused[n] = true
+	unsure := func(stmts []syntax.Stmt) {
+		for _, s := range stmts {
+			maybe[s] = true
 		}
 	}
 	line := func(n syntax.Node) int {
@@ -72,14 +69,44 @@ func starlarkPlan(f *syntax.File, servers map[string]bool) []plannedCall {
 		return int(start.Line)
 	}
 	syntax.Walk(f, func(n syntax.Node) bool {
-		if n != nil && unused[n] {
-			return false
+		if n == nil { // the end of the last one
+			sure = sure[:len(sure)-1]
+			return true
 		}
+		here = (len(sure) == 0 || sure[len(sure)-1]) && !maybe[n]
+		sure = append(sure, here)
 		switch n := n.(type) {
 		case *syntax.CondExpr:
-			branches(n.Cond, []syntax.Node{n.True}, []syntax.Node{n.False})
+			maybe[n.True], maybe[n.False] = true, true
+		case *syntax.BinaryExpr:
+			if n.Op == syntax.AND || n.Op == syntax.OR {
+				maybe[n.Y] = true
+			}
+		case *syntax.LambdaExpr:
+			maybe[n.Body] = true
+		case *syntax.Comprehension:
+			each, ok := n.Clauses[0].(*syntax.ForClause)
+			maybe[n.Body] = !ok || len(n.Clauses) > 1 || !hasElements(each.X)
+			for _, c := range n.Clauses[1:] {
+				maybe[c] = true
+			}
+		case *syntax.DefStmt:
+			unsure(n.Body)
 		case *syntax.IfStmt:
-			branches(n.Cond, nodes(n.True), nodes(n.False))
+			unsure(n.True)
+			unsure(n.False)
+		case *syntax.WhileStmt:
+			unsure(n.Body)
+		case *syntax.ForStmt:
+			// Over a list written in place, the first round surely runs, up
+			// to where it may end.
+			runs := 0
+			if hasElements(n.X) {
+				for runs < len(n.Body) && !mayLeave(n.Body[runs]) {
+					runs++
+				}
+			}
+			unsure(n.Body[runs:])
 		case *syntax.CallExpr:
 			if dot, srv := serverOf(n.Fn); dot != nil {
 				done[dot] = true
@@ -113,12 +140,30 @@ func starlarkPlan(f *syntax.File, servers map[string]bool) []plannedCall {
 	return plan
 }
 
-func nodes(stmts []syntax.Stmt) []syntax.Node {
-	out := make([]syntax.Node, len(stmts))
-	for i, s := range stmts {
-		out[i] = s
+// hasElements reports a list or tuple written in place that is not empty.
+func hasElements(e syntax.Expr) bool {
+	switch e := unparen(e).(type) {
+	case *syntax.ListExpr:
+		return len(e.List) > 0
+	case *syntax.TupleExpr:
+		return len(e.List) > 0
 	}
-	return out
+	return false
+}
+
+// mayLeave reports whether a statement of a loop's body can end the round.
+func mayLeave(s syntax.Stmt) bool {
+	leaves := false
+	syntax.Walk(s, func(n syntax.Node) bool {
+		switch n := n.(type) {
+		case *syntax.BranchStmt:
+			leaves = leaves || n.Token != syntax.PASS
+		case *syntax.ReturnStmt:
+			leaves = true
+		}
+		return !leaves
+	})
+	return leaves
 }
 
 func unparen(e syntax.Expr) syntax.Expr {
@@ -253,7 +298,7 @@ func resolveErrors(list resolve.ErrorList) string {
 var (
 	// jsMarks are spellings no Starlark script has outside a string.
 	// (quoted is blanked out first).
-	jsMarks = regexp.MustCompile(`\bawait\s|=>|(?m)^\s*(?:const|let|var)\s+[\w{\[$]|\bfunction\s*[\w$]*\s*\(|\bconsole\.log\s*\(`)
+	jsMarks = regexp.MustCompile(`\bawait\s|=>|(?m)^\s*(?:const|let|var)\s+[\w{\[$]|^\s*//|^return\b.*;|\bfunction\s*[\w$]*\s*\(|\bconsole\.log\s*\(`)
 	quoted  = regexp.MustCompile(`"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'`)
 	// pythonMarks are lines only Python has: a script with one is Python
 	// that Starlark refused, and its error should say so.
@@ -261,10 +306,10 @@ var (
 )
 
 // detectLanguage picks the language of a script whose caller named none.
-// Code that parses as Starlark is Starlark, as it always was, unless it
-// uses the JavaScript tools object, which no Starlark script can; code
-// that does not parse, and so could only fail, is JavaScript when it reads
-// as such.
+// Code that Starlark can run is Starlark, as it always was. Code that could
+// only fail there is JavaScript when it reads as such: it uses the
+// JavaScript tools object, returns from the top level with nothing of
+// Starlark's in it, or does not parse.
 func detectLanguage(code string, servers []wireServer) string {
 	f, err := starlarkOptions.Parse(scriptName, code, 0)
 	if err != nil {
@@ -288,7 +333,32 @@ func detectLanguage(code string, servers []wireServer) string {
 			if name, _, _ := strings.Cut(strings.TrimPrefix(e.Msg, "undefined: "), " "); name == "tools" || name == "console" {
 				return LanguageJavaScript
 			}
+			if strings.HasPrefix(e.Msg, "return statement not within a function") && !readsAsStarlark(f) {
+				return LanguageJavaScript
+			}
 		}
 	}
 	return LanguageStarlark
+}
+
+// readsAsStarlark reports whether a resolved script has something only
+// Starlark has: a name of its own or of a server, an assignment with no
+// const or let, a statement with an indented body.
+func readsAsStarlark(f *syntax.File) bool {
+	found := false
+	for _, s := range f.Stmts {
+		switch s.(type) {
+		case *syntax.ExprStmt, *syntax.ReturnStmt:
+		default:
+			return true
+		}
+	}
+	syntax.Walk(f, func(n syntax.Node) bool {
+		if id, ok := n.(*syntax.Ident); ok {
+			b, ok := id.Binding.(*resolve.Binding)
+			found = found || ok && (b.Scope == resolve.Predeclared || b.Scope == resolve.Universal)
+		}
+		return !found
+	})
+	return found
 }

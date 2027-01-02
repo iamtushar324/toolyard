@@ -983,6 +983,13 @@ func (s *Service) UpsertBuiltin(ctx context.Context, srv Server) (*Server, error
 	if err != nil {
 		return nil, err
 	}
+	// What the admin tells agents about a built-in server is in its row,
+	// not in the start-up configuration.
+	stored, err := s.get(ctx, srv.Name)
+	if err != nil {
+		return nil, err
+	}
+	srv.Guidance = stored.Guidance
 
 	// If something was already connected under this name, drop it first so
 	// we pick up command/args changes across restarts.

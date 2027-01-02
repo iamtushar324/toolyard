@@ -398,16 +398,22 @@ func (g *Gateway) startJob(ctx context.Context, plan *asyncPlan, c jobCall, ev *
 // it keeps the per-call timeout, its nested calls and connect links are an
 // inline call's, and it stops when its caller goes away before the wait
 // ends. Once it is a job, only jobs.cancel, its timeout and the job limits
-// stop it.
+// stop it; the jobs' time limit counts from there.
 func (g *Gateway) runAfter(ctx context.Context, plan *asyncPlan, c jobCall, ev *metrics.Event, run jobRun) (*mcp.CallToolResult, error) {
 	jobEntry, runCtx := c.entry, ctx
 	if !plan.handover {
 		jobEntry.noCallTimeout = true
 		runCtx = jobContext(ctx)
 	}
-	callCtx, cancelTimeout := context.WithTimeout(context.WithoutCancel(runCtx), g.jobs.MaxDuration())
-	callCtx, cancelCall := context.WithCancel(callCtx)
-	cancel := func() { cancelCall(); cancelTimeout() }
+	callCtx, cancelCall := context.WithCancel(context.WithoutCancel(runCtx))
+	// limited ends at the jobs' time limit, and callCtx with it.
+	var limited context.Context
+	var cancelLimit context.CancelFunc = func() {}
+	if !plan.handover {
+		callCtx, cancelLimit = context.WithTimeout(callCtx, g.jobs.MaxDuration())
+		limited = callCtx
+	}
+	cancel := func() { cancelCall(); cancelLimit() }
 	relay := jobs.NewProgressRelay()
 	done := make(chan struct{})
 	jev := newJobEvent(*ev)
@@ -461,9 +467,13 @@ func (g *Gateway) runAfter(ctx context.Context, plan *asyncPlan, c jobCall, ev *
 	// on one that has not.
 	actx, cancelAdopt := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancelAdopt()
+	if plan.handover {
+		limited, cancelLimit = context.WithTimeout(callCtx, g.jobs.MaxDuration())
+	}
 	job, err := g.jobs.Adopt(actx, g.jobRequest(actx, plan, c, ev), jobs.Adoption{
-		StartedAt: started, Cancel: cancel, Context: callCtx, Done: done, Relay: relay,
+		StartedAt: started, Cancel: cancel, Context: limited, Done: done, Relay: relay,
 		Outcome: func() jobs.Outcome {
+			defer cancel()
 			jev.Via = viaAsyncJob
 			g.jobMetrics(started, res, derr, &jev)
 			return jobOutcome(res, derr)
@@ -516,6 +526,7 @@ func (g *Gateway) runAfter(ctx context.Context, plan *asyncPlan, c jobCall, ev *
 	ev.Outcome, ev.ErrorClass = metrics.OutcomeDeferred, "async_job"
 	g.auditJobStarted(actx, c, job)
 	if plan.handover {
+		context.AfterFunc(limited, cancelCall)
 		return g.jobEnvelope(job, g.handoverAfter), nil
 	}
 	return g.jobEnvelope(job, 0), nil
@@ -811,6 +822,14 @@ func paramsHash(args map[string]any) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// The reasons the calls a job's envelope gives carry, so that an agent can
+// make each of them as it is.
+const (
+	waitReason   = "Wait for the result of the call that became this job."
+	checkReason  = "Check whether the call that became this job has ended."
+	cancelReason = "The result of the call that became this job is no longer needed."
+)
+
 // jobEnvelope is the answer to a call that became a job: the job id and
 // how to get the result, as structured content and as text (a client shows
 // its model one or the other, so each is complete). handover is how long an
@@ -836,20 +855,20 @@ func (g *Gateway) jobEnvelope(job *jobs.Job, handover time.Duration) *mcp.CallTo
 		"next_call": map[string]any{
 			"tool": execute,
 			"arguments": map[string]any{
-				"tool": MetaJobsWait, "arguments": map[string]any{"job_id": job.ID, "timeout_seconds": jobWaitDefaultSeconds}, "_reason": "(your reason)",
+				"tool": MetaJobsWait, "arguments": map[string]any{"job_id": job.ID, "timeout_seconds": jobWaitDefaultSeconds}, "_reason": waitReason,
 			},
 		},
 		"next_steps_for_agent": map[string]any{
 			"wait_for_result": map[string]any{
-				"tool": MetaJobsWait, "args": map[string]any{"job_id": job.ID, "timeout_seconds": jobWaitDefaultSeconds, "_reason": "(your reason)"},
+				"tool": MetaJobsWait, "args": map[string]any{"job_id": job.ID, "timeout_seconds": jobWaitDefaultSeconds, "_reason": waitReason},
 				"hint": fmt.Sprintf("blocks up to %d seconds and returns the result as soon as the job ends; call it again while status is queued or running", jobWaitDefaultSeconds),
 			},
 			"check_status": map[string]any{
-				"tool": MetaJobsStatus, "args": map[string]any{"job_id": job.ID, "_reason": "(your reason)"},
+				"tool": MetaJobsStatus, "args": map[string]any{"job_id": job.ID, "_reason": checkReason},
 				"hint": "does not block; carries the result once the job ended",
 			},
 			"cancel_if_no_longer_needed": map[string]any{
-				"tool": MetaJobsCancel, "args": map[string]any{"job_id": job.ID, "_reason": "(your reason)"},
+				"tool": MetaJobsCancel, "args": map[string]any{"job_id": job.ID, "_reason": cancelReason},
 			},
 		},
 		"message": message,

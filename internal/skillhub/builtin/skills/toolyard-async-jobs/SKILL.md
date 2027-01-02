@@ -51,12 +51,12 @@ An async answer looks like this (also summarised in the text content):
 ```json
 {"job_id": "job_3f…", "status": "queued", "tool": "reports.build-monthly",
  "poll": "jobs.status", "wait": "jobs.wait", "result": "jobs.result", "cancel": "jobs.cancel",
- "next_call": {"tool": "tools.execute", "arguments": {"tool": "jobs.wait", "arguments": {"job_id": "job_3f…", "timeout_seconds": 45}, "_reason": "(your reason)"}},
+ "next_call": {"tool": "tools.execute", "arguments": {"tool": "jobs.wait", "arguments": {"job_id": "job_3f…", "timeout_seconds": 45}, "_reason": "Wait for the result of the call that became this job."}},
  "next_steps_for_agent": {"…": "…"},
  "message": "The call runs as an async job. Do not call the tool again for the same work: …"}
 ```
 
-Make `next_call` as it is, with your own reason. Its `_meta` carries `toolyard.job: true` and `toolyard.job_id`.
+Make `next_call` as it is. Its `_meta` carries `toolyard.job: true` and `toolyard.job_id`.
 
 ## Recipe
 

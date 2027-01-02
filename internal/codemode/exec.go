@@ -297,6 +297,8 @@ type session struct {
 	planned  bool
 	problems []planProblem
 	helped   map[string]bool
+	// refused is set when the plan stopped the script before it started.
+	refused bool
 
 	// prints are the print() lines alone, for RunResult.Logs.
 	prints     []string
@@ -619,7 +621,7 @@ func (s *session) perform(pc *preparedCall) (reply parentMsg) {
 	if err != nil {
 		msg := fmt.Sprintf("tool call failed for %s: %v", label, err)
 		if failStatus == StatusFailed {
-			msg += s.argumentHelp(t, label, err.Error())
+			msg += s.argumentHelp(t, label, err.Error(), args)
 		}
 		s.echoLine(fmt.Sprintf("[TOOL] %s error: %v", label, err), true)
 		s.complete(st, req, pcall, out, res, err, msg, handled)
@@ -634,7 +636,7 @@ func (s *session) perform(pc *preparedCall) (reply parentMsg) {
 		s.echoLine(fmt.Sprintf("[TOOL] %s error result: %s", label, text), true)
 		msg := fmt.Sprintf("tool call failed for %s: %s", label, text)
 		if failStatus == StatusFailed {
-			msg += s.argumentHelp(t, label, text)
+			msg += s.argumentHelp(t, label, text, args)
 		}
 		if s.record && out.status == StatusSucceeded {
 			// A failed result the classifier did not place.
@@ -1047,10 +1049,11 @@ func resultText(res *mcp.CallToolResult, toolName string) string {
 
 // render is the response text for each outcome, in Bifrost's shape and
 // wording, which agents and a few programs read: the print output, the
-// returned value after "Return value: ", and an Environment block. That
-// block says only what the reader can use: after a success, the calls made
-// (not under Starlark's echo full, where each has its [TOOL] line); after a
-// failure, the whole ledger and the servers there are. The print output
+// returned value after "Return value: ", and an Environment block, which is
+// always there: programs read the returned value up to it. That block says
+// only what the reader can use: after a success, the calls made in one line;
+// after a failure, the whole ledger (not under Starlark's echo full, where
+// each call has its [TOOL] line) and the servers there are. The print output
 // gives way first when the text would pass the output limit, so the error
 // or the returned value stays whole.
 func (r *Runtime) render(ex execution, code string) (string, bool) {
@@ -1060,6 +1063,7 @@ func (r *Runtime) render(ex execution, code string) (string, bool) {
 	ex.s.mu.Lock()
 	own := res.hasResult || ex.s.printed
 	problems := ex.s.problems
+	refused := ex.s.refused && ex.s.calls == 0
 	ex.s.mu.Unlock()
 	logs := ex.s.snapshotLogs(ex.echo == EchoAuto && own)
 	ledger := ex.s.ledgerSnapshot()
@@ -1068,7 +1072,7 @@ func (r *Runtime) render(ex execution, code string) (string, bool) {
 	var text string
 	failed := false
 	switch {
-	case res.errKind != "" && strings.Contains(res.errMsg, foundBefore):
+	case res.errKind != "" && refused:
 		failed = true
 		text = fmt.Sprintf("Execution %s error:\n\n%s\n\nHints:\nCorrect every line above, then run the script again. There is nothing to undo.", res.errKind, res.errMsg)
 	case res.errKind != "":
@@ -1120,18 +1124,13 @@ func (r *Runtime) render(ex execution, code string) (string, bool) {
 		}
 		text = fmt.Sprintf("Execution completed but produced no data:\n\n"+
 			"The code executed without errors but returned no output %s.\n\n"+
-			"Hints:\n%s", what, strings.Join(hints, "\n"))
-		if withLedger {
-			text += ledgerSummary(ledger)
-		}
+			"Hints:\n%s", what, strings.Join(hints, "\n")) + ledgerSummary(ledger)
 	default:
 		body := "Execution completed successfully."
 		if res.hasResult {
 			body += "\nReturn value: " + compactJSON(res.result)
 		}
-		if withLedger {
-			body += ledgerSummary(ledger)
-		}
+		body += ledgerSummary(ledger)
 		text = body
 		if len(logs) > 0 {
 			text = fitLogs("Print output:\n", logs, "\n\n", max-len(body)) + body
@@ -1187,7 +1186,7 @@ func ledgerText(entries []LedgerEntry) string {
 // succeed (the script caught it, and the reader should know).
 func ledgerSummary(entries []LedgerEntry) string {
 	if len(entries) == 0 {
-		return ""
+		return "\n\nEnvironment:\n  Tool calls: 0"
 	}
 	counts := map[string]int{}
 	var names []string

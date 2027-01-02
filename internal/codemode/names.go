@@ -519,6 +519,26 @@ func (c *catalog) resolveName(name string) (srv *server, b *binding, msg string)
 	return nil, nil, fmt.Sprintf("tool call failed: no tool %q; name it Server.tool, as tools_search shows. %s", name, c.serverKeysLine())
 }
 
+// byTarget finds a tool by any name tools.execute takes: a code-mode name,
+// the gateway's own, or the one tools/list shows. b is nil for none.
+func (c *catalog) byTarget(name string) (srv *server, b *binding) {
+	if srv, b, msg := c.resolveName(name); msg == "" {
+		return srv, b
+	}
+	for _, s := range c.servers {
+		for i := range s.bound {
+			if !sameWords(s.bound[i].tool.Target, name) {
+				continue
+			}
+			if b != nil {
+				return nil, nil // two of them
+			}
+			srv, b = s, &s.bound[i]
+		}
+	}
+	return srv, b
+}
+
 // CodeNames maps each tool's Target to the name a script calls it by
 // ("BkCoreServices.get_client", "toolyard.inbox_request"), for the tools
 // that got an identifier.

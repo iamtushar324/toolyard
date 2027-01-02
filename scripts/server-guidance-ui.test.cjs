@@ -60,6 +60,25 @@ test('the form shows the saved notes and sends only what changed', async () => {
     body: { note: 'Agents write here.', preferred: true, tools: { save_issue: 'Ids: keys like ABC-1.', get_issue: 'One at a time.' } } } }]);
 });
 
+test('a tool name with a colon or a space, and a saved note, stay as they are', async () => {
+  const h = harness();
+  const tools = { 'repo:create': 'Ask first.\nThen create.', 'Save Issue': 'Keys: ABC-1', repo: 'x: y' };
+  h.context.tools = tools;
+  h.run(`openServerEdit({ name: 'tracker', transport: 'http', url: 'https://tracker.example/mcp', enabled: true, guidance: { tools } })`);
+  const text = h.run('state.serverEditModal.toolNotes');
+  assert.equal(text, 'repo:create: Ask first. Then create.\nSave Issue: Keys: ABC-1\nrepo: x: y');
+  // Only the preference changed: the notes go back as they were saved.
+  h.run('state.serverEditModal.preferred = true');
+  await h.run('saveServerEdit()');
+  assert.deepEqual(plain(h.requests[0].opts.body), { preferred: true, tools });
+
+  h.run(`openServerEdit({ name: 'tracker', transport: 'http', url: 'https://tracker.example/mcp', enabled: true, guidance: { tools } })`);
+  h.context.notes = text.replace('Keys: ABC-1', 'Keys: ABC-2') + '\nrepo:delete: never\nrun:fast';
+  h.run('state.serverEditModal.toolNotes = notes');
+  await h.run('saveServerEdit()');
+  assert.deepEqual(plain(h.requests[1].opts.body), { tools: { ...tools, 'Save Issue': 'Keys: ABC-2', 'repo:delete': 'never', run: 'fast' } });
+});
+
 test('clearing every field clears the notes', async () => {
   const h = harness();
   h.run(`openServerEdit(${server}); Object.assign(state.serverEditModal, { note: ' ', preferred: false, toolNotes: '' })`);

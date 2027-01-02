@@ -341,7 +341,7 @@ func TestEchoModes(t *testing.T) {
 result = len(r["blob"])`
 	full := rt.Execute(ctx, starlark, ExecOptions{})
 	if full.Failed || len(full.Text) < 200_000 || !strings.Contains(full.Text, "[TOOL] demo.big raw response: ") ||
-		strings.Contains(full.Text, "Tool calls:") {
+		!strings.Contains(full.Text, "  Tool calls: 1, all succeeded (") {
 		t.Fatalf("echo full (len %d):\n%.400s", len(full.Text), full.Text)
 	}
 	none := rt.Execute(ctx, starlark, ExecOptions{Echo: EchoNone})

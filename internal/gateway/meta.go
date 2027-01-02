@@ -180,9 +180,9 @@ func (g *Gateway) SearchTools(ctx context.Context, req SearchRequest) (map[strin
 	case limit > toolsearch.MaxLimit:
 		limit = toolsearch.MaxLimit
 	}
-	// Read past the limit: a tool's twin on the preferred server may rank
-	// lower, and twins folded into one entry leave room.
-	res, err := g.toolSearch().Search(ctx, g.searchCatalog(ctx), toolsearch.Query{
+	// Read past the limit: twins folded into one entry leave room.
+	catalog := g.searchCatalog(ctx)
+	res, err := g.toolSearch().Search(ctx, catalog, toolsearch.Query{
 		Text: req.Query, Mode: mode, Limit: min(limit*searchOverread, toolsearch.MaxLimit), Server: req.Upstream, Caller: agentIDFromContext(ctx),
 	})
 	var qe *toolsearch.QueryError
@@ -194,6 +194,10 @@ func (g *Gateway) SearchTools(ctx context.Context, req SearchRequest) (map[strin
 	}
 	compact := detail == toolsearch.DetailCompact
 	hits, runs := res.Hits, map[string]string{}
+	if req.Upstream == "" && (compact || res.RankedBy != toolsearch.RankedName) {
+		// A tool's twin on the preferred server may rank below all of them.
+		hits = toolsearch.WithTwins(hits, catalog)
+	}
 	for i, run := range g.runStatuses(ctx, hits) {
 		runs[hits[i].Tool.Name] = run
 	}
@@ -526,7 +530,7 @@ func (g *Gateway) withArgumentHelp(ctx context.Context, name string, res *mcp.Ca
 	}
 	g.mu.RLock()
 	e, ok := g.tools[name]
-	note, _ := g.guidanceFor(e)
+	note, server := g.guidanceFor(e)
 	g.mu.RUnlock()
 	if !ok || !g.allowsEntry(ctx, agentIDFromContext(ctx), e) {
 		return res
@@ -534,7 +538,9 @@ func (g *Gateway) withArgumentHelp(ctx context.Context, name string, res *mcp.Ca
 	props, required := codeModeSchema(e)
 	out := *res
 	out.Content = append(append([]mcp.Content(nil), res.Content...),
-		mcp.NewTextContent(codemode.ArgumentHelp(name, props, required, e.tool.InputSchema.Defs, note)))
+		mcp.NewTextContent(codemode.ArgumentHelp(name, codemode.Tool{
+			Properties: props, Required: required, Defs: e.tool.InputSchema.Defs, Note: note, ServerNote: server.Note,
+		})))
 	return &out
 }
 

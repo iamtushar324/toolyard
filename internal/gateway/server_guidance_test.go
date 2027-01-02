@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/tusharbhardwaj/toolyard/internal/guidance"
+	"github.com/tusharbhardwaj/toolyard/internal/toolsearch"
 )
 
 // TestGuidanceOrdersAndExplainsSearch: two servers with the same tool are
@@ -94,6 +96,42 @@ func TestGuidanceOrdersAndExplainsSearch(t *testing.T) {
 	}
 }
 
+// TestSearchFindsThePreferredTwinAnywhere: the preferred server's tool is
+// the answer however many other servers have it, and however low it ranks.
+func TestSearchFindsThePreferredTwinAnywhere(t *testing.T) {
+	gw := newReplayGateway(t, &recorder{})
+	add := func(server string) {
+		gw.registerEntry(toolEntry{
+			tool: mcp.Tool{Name: server + ".find_invoice", Description: descriptionBanner + "Find an invoice",
+				InputSchema: mcp.ToolInputSchema{Type: "object", Properties: addMetaProps(map[string]any{"id": map[string]any{"type": "string"}})}},
+			upstream: server, originalName: "find_invoice", reasonField: ReasonField, forcedAction: &actionAllow,
+			handle: func(context.Context, map[string]any) (*mcp.CallToolResult, error) {
+				return mcp.NewToolResultText("found"), nil
+			},
+		})
+	}
+	for i := range 3*searchOverread + 1 {
+		add(fmt.Sprintf("billing%02d", i))
+	}
+	add("zz_agents")
+	gw.SetServerGuidance("zz_agents", &guidance.Set{Preferred: true, Note: "Agents use this one."})
+	for _, detail := range []string{"compact", "summary"} {
+		body, err := gw.SearchTools(context.Background(), SearchRequest{Query: "find invoice billing", Limit: 1, Detail: detail})
+		if err != nil {
+			t.Fatal(err)
+		}
+		results, _ := body["results"].([]toolsearch.Entry)
+		if len(results) != 1 || results[0].Name != "zz_agents.find_invoice" {
+			t.Errorf("%s: %+v", detail, body["results"])
+		}
+	}
+	// A search of one server stays there.
+	body, err := gw.SearchTools(context.Background(), SearchRequest{Query: "find invoice", Limit: 1, Upstream: "billing03"})
+	if results, _ := body["results"].([]toolsearch.Entry); err != nil || len(results) != 1 || results[0].Name != "billing03.find_invoice" {
+		t.Errorf("one server: %v %+v", err, body["results"])
+	}
+}
+
 // TestServersListShowsGuidance: servers.list carries the admin's notes.
 func TestServersListShowsGuidance(t *testing.T) {
 	f := newAccessFixture(t, nil)
@@ -131,7 +169,7 @@ func TestExecuteToolSaysWhatTheToolTakes(t *testing.T) {
 			},
 		})
 	}
-	gw.SetServerGuidance("alpha", &guidance.Set{Tools: map[string]string{"get_bad": "Keys look like ABC-1."}})
+	gw.SetServerGuidance("alpha", &guidance.Set{Tools: map[string]string{"get_bad": "Keys look like ABC-1."}, Note: "Production."})
 	all := func(res *mcp.CallToolResult) string {
 		var b strings.Builder
 		for _, c := range res.Content {
@@ -145,7 +183,7 @@ func TestExecuteToolSaysWhatTheToolTakes(t *testing.T) {
 		return route(t, gw, context.Background(), MetaExecuteTool, map[string]any{"tool": tool, "arguments": map[string]any{}, ReasonField: outerReason})
 	}
 	if res := run("alpha.get_bad"); !res.IsError || !strings.HasPrefix(textOf(res), "Invalid arguments: id is required") ||
-		!strings.Contains(all(res), "alpha.get_bad takes { id: string /* The key */ }\nNote from the toolyard admin: Keys look like ABC-1.") {
+		!strings.Contains(all(res), "alpha.get_bad takes { id: string /* The key */ }\nNote from the toolyard admin (this server): Production.\nNote from the toolyard admin (this tool): Keys look like ABC-1.") {
 		t.Errorf("a refused argument: %s", all(res))
 	}
 	if res := run("alpha.get_down"); !res.IsError || strings.Contains(all(res), " takes ") {

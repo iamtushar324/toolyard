@@ -67,7 +67,7 @@ func processGone(pid int) bool {
 func TestWorkerRunsPlainScript(t *testing.T) {
 	rt := workerRuntime(newFake(), Limits{}, nil)
 	text, failed := rt.ExecuteToolCode(context.Background(), "print(\"hi\")\nresult = {\"k\": [1, 2.5, \"s\", None, True]}", "")
-	if failed || text != "Print output:\nhi\n\nExecution completed successfully.\nReturn value: {\"k\": [1, 2.5, \"s\", null, true]}" {
+	if failed || text != "Print output:\nhi\n\nExecution completed successfully.\nReturn value: {\"k\": [1, 2.5, \"s\", null, true]}\n\nEnvironment:\n  Tool calls: 0" {
 		t.Fatalf("worker output (failed=%v):\n%s", failed, text)
 	}
 	if !processGone(int(rt.lastPID.Load())) {
@@ -100,7 +100,7 @@ func TestWorkerHugeAllocationIsCleanError(t *testing.T) {
 	}
 	// The parent is fine: the next script runs, in a fresh worker.
 	text, failed = rt.ExecuteToolCode(context.Background(), multiCallScript, "outer reason from the client, long enough")
-	if failed || text != multiCallWant {
+	if failed || !strings.HasPrefix(text, multiCallWant+"\n\nEnvironment:\n  Tool calls: 3, all succeeded (") {
 		t.Fatalf("after the crash (failed=%v):\n%s", failed, text)
 	}
 	// Growing in a loop dies the same way.

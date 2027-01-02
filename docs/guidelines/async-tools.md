@@ -86,13 +86,13 @@ and nothing runs twice.
 { "job_id": "job_3f…", "status": "queued", "tool": "BkCoreServices.backfill-amz-ads-reports",
   "poll": "jobs.status", "wait": "jobs.wait", "result": "jobs.result", "cancel": "jobs.cancel",
   "next_call": { "tool": "tools.execute", "arguments": { "tool": "jobs.wait",
-    "arguments": { "job_id": "job_3f…", "timeout_seconds": 45 }, "_reason": "(your reason)" } },
+    "arguments": { "job_id": "job_3f…", "timeout_seconds": 45 }, "_reason": "Wait for the result of the call that became this job." } },
   "message": "…", "next_steps_for_agent": { … } }
 ```
 
-`next_call` is the whole next call, for an agent that sees only the six
-tools. An ordinary call that was handed over answers the same way; its
-`message` says that it still runs and that nothing is lost.
+`next_call` is the whole next call, to make as it is, for an agent that sees
+only the six tools. An ordinary call that was handed over answers the same
+way; its `message` says that it still runs and that nothing is lost.
 
 The same is in the text content. **Do not call the tool again for the same
 work**: the job is already running. Then:
@@ -231,7 +231,7 @@ curl "$TOOLYARD_URL/v1/jobs?status=active&limit=20" -H "Authorization: Bearer $T
 
 | Limit | Value |
 |---|---|
-| One job's run time | `-async-job-timeout` (default 1 h); it replaces `-upstream-call-timeout` for the call |
+| One job's run time | `-async-job-timeout` (default 1 h); it replaces `-upstream-call-timeout` for the call. For a call that was handed over it counts from the handover, and the call keeps its `-upstream-call-timeout` |
 | Queued + running jobs per agent | 32; all agents of one owner together 64; anonymous callers together 8. Over the cap a tool the administrator made async runs inline instead; `jobs.start`, `POST /v1/jobs` (`429`) and MCP tasks are refused (`job_budget_exceeded`) |
 | Jobs running at once per replica | 64, at most 16 of them one agent's; more wait `queued` |
 | One wait (`jobs.wait`, `Prefer: wait`) | 60 s |

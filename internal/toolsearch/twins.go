@@ -11,13 +11,55 @@ import (
 // them an agent should use is no question of ranking: the admin marks a
 // server preferred (internal/guidance), and its twin comes first.
 
+// shortName is a tool's name without its server.
+func shortName(t Tool) string { return strings.TrimPrefix(t.Name, t.Server+".") }
+
+// schemaText is a tool's input schema as one comparable text; ok is false
+// for one that cannot be written.
+func schemaText(t Tool) (text string, ok bool) {
+	raw, err := json.Marshal(t.InputSchema)
+	return string(raw), err == nil
+}
+
+// WithTwins adds, after hits, each hit's twins in the catalog that are not
+// among them, with its score.
+func WithTwins(hits []Hit, catalog []Tool) []Hit {
+	type found struct {
+		schema string
+		score  float64
+	}
+	have := make(map[string]bool, len(hits))
+	byName := map[string][]found{}
+	for _, h := range hits {
+		have[h.Tool.Name] = true
+		if schema, ok := schemaText(h.Tool); ok {
+			name := shortName(h.Tool)
+			byName[name] = append(byName[name], found{schema, h.Score})
+		}
+	}
+	out := hits[:len(hits):len(hits)]
+	for _, t := range catalog {
+		same := byName[shortName(t)]
+		if have[t.Name] || len(same) == 0 {
+			continue
+		}
+		schema, ok := schemaText(t)
+		for _, f := range same {
+			if ok && f.schema == schema {
+				out = append(out, Hit{Tool: t, Score: f.score})
+				break
+			}
+		}
+	}
+	return out
+}
+
 // twinGroups finds the hits that are twins: for each group, the indexes of
 // its hits in rank order.
 func twinGroups(hits []Hit) [][]int {
 	byName := map[string][]int{}
 	for i, h := range hits {
-		short := strings.TrimPrefix(h.Tool.Name, h.Tool.Server+".")
-		byName[short] = append(byName[short], i)
+		byName[shortName(h.Tool)] = append(byName[shortName(h.Tool)], i)
 	}
 	var out [][]int
 	for _, same := range byName {
@@ -26,11 +68,9 @@ func twinGroups(hits []Hit) [][]int {
 		}
 		bySchema := map[string][]int{}
 		for _, i := range same {
-			raw, err := json.Marshal(hits[i].Tool.InputSchema)
-			if err != nil {
-				continue
+			if schema, ok := schemaText(hits[i].Tool); ok {
+				bySchema[schema] = append(bySchema[schema], i)
 			}
-			bySchema[string(raw)] = append(bySchema[string(raw)], i)
 		}
 		for _, g := range bySchema {
 			if len(g) > 1 {
