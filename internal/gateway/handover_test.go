@@ -16,6 +16,8 @@ import (
 func handoverFixture(t *testing.T, wait time.Duration, opts ...func(*jobsFixtureConfig)) *jobsFixture {
 	t.Helper()
 	f := newJobsFixture(t, opts...)
+	// The binary's per-call limit: a handover does not depend on it.
+	f.gw.upstreamCallTimeout = 2 * time.Minute
 	f.gw.SetCallHandover(wait)
 	return f
 }

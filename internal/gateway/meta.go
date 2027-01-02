@@ -118,8 +118,11 @@ func (g *Gateway) metaTools() []toolEntry {
 	return []toolEntry{
 		{tool: search, upstream: "tools", originalName: "search",
 			reasonField: ReasonField, handle: g.handleSearchTools()},
+		// No time limit of its own: the call it makes has one, and a second
+		// clock around it would say that the caller stops waiting by itself
+		// (handoverPlan).
 		{tool: execute, upstream: "tools", originalName: "execute",
-			reasonField: ReasonField, handle: g.handleExecuteTool()},
+			reasonField: ReasonField, handle: g.handleExecuteTool(), noCallTimeout: true},
 	}
 }
 

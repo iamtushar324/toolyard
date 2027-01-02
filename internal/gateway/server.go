@@ -141,8 +141,9 @@ type toolEntry struct {
 	// nested calls a script makes still carry a reason.
 	reasonOptional bool
 	// noCallTimeout exempts the dispatch from upstreamCallTimeout for a
-	// tool that enforces its own, longer deadline (executeToolCode). The
-	// calls it makes in turn are still capped through their own dispatch.
+	// tool that enforces its own, longer deadline (executeToolCode) or only
+	// makes another call (tools.execute). The calls it makes in turn are
+	// still capped through their own dispatch.
 	noCallTimeout bool
 	// callNote and protect are the marks the tool's server put on it
 	// (callnote.go): each call carries a signed note of who makes it, and
