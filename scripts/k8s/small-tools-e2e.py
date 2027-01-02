@@ -206,7 +206,12 @@ def main():
 
     # --- Done means 2 and 3: search, ranking and run status ----------------
     def search():
-        res = agent.tool("tools_search", {"query": "who am I and what may I use", "limit": 8})
+        query = {"query": "who am I and what may I use", "limit": 8}
+        short = agent.tool("tools_search", query).get("results", [])
+        check("the default answer gives each tool's name, its run status and its parameters, without schemas",
+              any(x.get("name") == "access.whoami" for x in short) and all(x.get("run") and "input_schema" not in x for x in short)
+              and any(x.get("params") for x in short), short[:3])
+        res = agent.tool("tools_search", dict(query, detail="full"))
         hits = res.get("results", [])
         names = [x.get("name") for x in hits]
         report["search"] = {k: res.get(k) for k in ("mode", "ranked_by", "fallback", "matched")}

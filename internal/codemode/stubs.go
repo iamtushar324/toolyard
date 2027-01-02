@@ -188,6 +188,19 @@ func sliceLines(content string, startLine, endLine *int) string {
 	return strings.Join(lines[start-1:end], "\n")
 }
 
+// noteLines are the toolyard admin's notes on a server and a tool, one line
+// each.
+func noteLines(server, tool string) []string {
+	var out []string
+	if server != "" {
+		out = append(out, "Note from the toolyard admin (this server): "+strings.Join(strings.Fields(server), " "))
+	}
+	if tool != "" {
+		out = append(out, "Note from the toolyard admin (this tool): "+strings.Join(strings.Fields(tool), " "))
+	}
+	return out
+}
+
 func clamp(v, lo, hi int) int {
 	if v < lo {
 		return lo
@@ -247,8 +260,14 @@ func compactSignatures(srv *server, tools []binding, toolLevel bool) string {
 			fmt.Fprintf(&b, "# Not callable: %s (ambiguous, could be %s)\n", ident, strings.Join(quoteAll(srv.ambiguous[ident]), " or "))
 		}
 	}
+	for _, n := range noteLines(srv.note(), "") {
+		b.WriteString("# " + n + "\n")
+	}
 	b.WriteString("\n")
 	for _, t := range tools {
+		for _, n := range noteLines("", t.tool.Note) {
+			b.WriteString("# " + n + "\n")
+		}
 		params := pythonParams(t.tool.Properties, t.tool.Required, t.tool.Defs)
 		if desc := shortDescription(t.tool.Description); desc != "" {
 			fmt.Fprintf(&b, "def %s(%s) -> dict:  # %s\n", t.ident, params, desc)
@@ -661,9 +680,7 @@ func toolDocs(serverName string, bd binding) string {
 	fmt.Fprintf(&b, "# Call tools using: result = %s.tool_name(param=value)\n", serverName)
 	b.WriteString("# No async/await needed - calls are synchronous.\n")
 	b.WriteString("#\n")
-	b.WriteString("# STARLARK DIFFERENCE FROM PYTHON:\n")
-	b.WriteString("# for/if/while at top level MUST be inside a function.\n")
-	b.WriteString("# Wrap loops: def main(): for x in items: ... then result = main()\n")
+	fmt.Fprintf(&b, "# JavaScript: const r = await tools.%s.%s(%s);\n", serverName, bd.ident, tsExample(bd.tool.Properties, bd.tool.Required))
 	b.WriteString("#\n")
 	b.WriteString("# CRITICAL - HANDLING RESPONSES:\n")
 	b.WriteString("# Tool responses are dicts. To avoid runtime errors:\n")
@@ -673,10 +690,13 @@ func toolDocs(serverName string, bd binding) string {
 	b.WriteString("#\n")
 	b.WriteString("# Common error: \"key not found\" or \"has no attribute\"\n")
 	b.WriteString("# Fix: Use print() to see actual structure, then use result[\"key\"] or .get()\n")
+	t := bd.tool
+	for _, n := range noteLines(t.ServerNote, t.Note) {
+		b.WriteString("# " + n + "\n")
+	}
 	b.WriteString(rule)
 	b.WriteString("\n")
 
-	t := bd.tool
 	fmt.Fprintf(&b, "def %s(%s) -> dict:\n", bd.ident, pythonParams(t.Properties, t.Required, t.Defs))
 	b.WriteString("    \"\"\"\n")
 	if desc := strings.TrimSpace(t.Description); desc != "" {

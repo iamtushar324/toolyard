@@ -1,8 +1,6 @@
 # JavaScript in code mode
 
-Pass `"language": "javascript"` to `executeToolCode` (the schema lists only
-`starlark` and `javascript`; the server also takes `js`, but send the listed
-value). The engine
+Pass `"language": "javascript"` to `executeToolCode`. The engine
 is QuickJS-NG (ES2023: `async`/`await`, arrow functions, classes,
 destructuring, `Map`, `Set`, template strings), run in the same sandboxed
 worker as Starlark.
@@ -36,6 +34,7 @@ return { first: first.title, titles: all.map((i) => i.title) };
 | `tools.call("Server.tool", args)` | The same, by name. Any form `readToolFile` accepts works on either side of the dot. |
 | `tools.tryCall(nameOrFunction, args)` | `{ok: true, status: "succeeded", result}` or `{ok: false, status, error, approval_id?}`. Never rejects. |
 | `tools.parallel(fns, {limit})` | The results in order, like `Promise.all`: rejects on the first failure. Default limit 4, at most 8. Use `tryCall` inside the functions to collect every outcome. |
+| `tools.sleep(ms)` | A promise that resolves after that time; the script's clock goes on. `setTimeout` and `clearTimeout` work too. |
 | `tools.search(query, opts)` | The matching tools (`name`, `upstream`, `description`, `code`, `score`). `opts` takes `mode`, `detail`, `limit`, `upstream`. |
 | `console.log` (`info`, `warn`, `error`, `debug`), `print` | One output line; objects print as JSON. |
 
@@ -46,8 +45,10 @@ return { first: first.title, titles: all.map((i) => i.title) };
 - toolyard's own tools are under `tools.toolyard`:
   `await tools.toolyard.inbox_check({...})`,
   `await tools.toolyard.skills_search({ query: "..." })`.
+- `Object.keys(tools.github)` lists a server's tools, and a tool that does not
+  exist is `undefined`.
 - The helpers win over a server with the same name (`call`, `tryCall`,
-  `parallel`, `search`); that server stays callable by name:
+  `parallel`, `search`, `sleep`); that server stays callable by name:
   `tools.call("call.tool", {...})`.
 - Calls you start before the next `await` go out together, so un-awaited
   calls and `tools.parallel` really run in parallel (8 in flight at most).
@@ -64,7 +65,7 @@ return { first: first.title, titles: all.map((i) => i.title) };
 
 ## Not available
 
-- `setTimeout`, `fetch`, files, modules from disk, the environment.
+- `fetch`, files, modules from disk, the environment.
 - The host modules (`qjs:std`, `qjs:os`, `qjs:bjson`) are not globals. Do not
   import them: they reach nothing outside the sandbox, and writing to
   `std.out` breaks your own program.

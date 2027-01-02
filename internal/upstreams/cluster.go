@@ -31,6 +31,9 @@ const (
 	// opSync: reconcile the server with its row (connect, reconnect when
 	// the configuration changed, or take it down).
 	opSync = "sync"
+	// opGuidance: a built-in server's guidance changed. Nothing else about
+	// one is another replica's business.
+	opGuidance = "guidance"
 	// opReconnect: reconnect the server even when its configuration is
 	// unchanged (a new shared token, an operator's reconnect).
 	opReconnect = "reconnect"
@@ -93,7 +96,7 @@ func (s *Service) SetCluster(ctx context.Context, c *cluster.Cluster) {
 // publish tells the other replicas about a change this replica saved.
 func (s *Service) publish(op, name, userID string) {
 	r := s.remote
-	if r == nil || isReservedBuiltin(name) {
+	if r == nil || isReservedBuiltin(name) && op != opGuidance {
 		return
 	}
 	body, err := json.Marshal(upstreamMsg{Instance: r.c.InstanceID(), Op: op, Name: name, User: userID})
@@ -131,7 +134,7 @@ func (s *Service) runRemote(ctx context.Context, r *remoteSync) {
 
 // applyRemote applies one change another replica saved, on this replica.
 func (s *Service) applyRemote(ctx context.Context, m upstreamMsg) {
-	if isReservedBuiltin(m.Name) {
+	if isReservedBuiltin(m.Name) && m.Op != opGuidance {
 		return
 	}
 	switch m.Op {
@@ -151,13 +154,20 @@ func (s *Service) applyRemote(ctx context.Context, m upstreamMsg) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if m.Op == opGuidance {
+		if srv != nil {
+			s.gw.SetServerGuidance(m.Name, srv.Guidance)
+		}
+		return
+	}
 	if srv == nil || !srv.Enabled || s.stdioRefused(*srv) {
 		s.takeDownLocked(m.Name)
 		return
 	}
-	// The description is not part of the connection: it changes here even
-	// when nothing needs reconnecting.
+	// The description and the guidance are not part of the connection: they
+	// change here even when nothing needs reconnecting.
 	s.gw.SetServerDescription(m.Name, srv.Description)
+	s.gw.SetServerGuidance(m.Name, srv.Guidance)
 	if m.Op != opReconnect && s.applied[m.Name] == configFingerprint(*srv) {
 		return
 	}
@@ -182,10 +192,12 @@ func (s *Service) resync(ctx context.Context) {
 	stored := map[string]bool{}
 	for _, srv := range servers {
 		if isReservedBuiltin(srv.Name) {
+			s.gw.SetServerGuidance(srv.Name, srv.Guidance)
 			continue
 		}
 		stored[srv.Name] = true
 		s.gw.SetServerDescription(srv.Name, srv.Description)
+		s.gw.SetServerGuidance(srv.Name, srv.Guidance)
 		cur, have := s.applied[srv.Name]
 		switch want := srv.Enabled && !s.stdioRefused(srv); {
 		case !want && have:

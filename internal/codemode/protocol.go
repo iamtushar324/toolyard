@@ -10,9 +10,11 @@ import (
 
 // The parent and the worker speak newline-delimited JSON over the worker's
 // stdin and stdout. The parent opens with one start message; the worker
-// then sends prints and call requests, the parent answers each call with a
-// result, and the worker ends with done or error and exits. Nothing else
-// crosses: no reasons, no credentials, no catalog beyond identifiers.
+// may send one plan (the calls written out in the script, checkplan.go),
+// which the parent answers with what is wrong with them; then it sends
+// prints and call requests, the parent answers each call with a result, and
+// the worker ends with done or error and exits. Nothing else crosses: no
+// reasons, no credentials, no catalog beyond identifiers.
 //
 // Sizes are bounded at the source, so no message can approach the line
 // limit and leave a side blocked on a pipe: the worker caps a returned
@@ -21,6 +23,7 @@ import (
 
 const (
 	msgStart  = "start"
+	msgPlan   = "plan"
 	msgCall   = "call"
 	msgPrint  = "print"
 	msgDone   = "done"
@@ -59,8 +62,9 @@ type startMsg struct {
 	Code    string       `json:"code"`
 	Servers []wireServer `json:"servers"`
 	Limits  Limits       `json:"limits"`
-	// Language is LanguageStarlark ("" in an older parent) or
-	// LanguageJavaScript.
+	// Language is LanguageStarlark ("" in an older parent),
+	// LanguageJavaScript, or LanguageAuto: the worker reads the code, and
+	// its plan message says which language it runs.
 	Language string `json:"language,omitempty"`
 	// MaxParallel caps the calls a script keeps in flight at once
 	// (JavaScript's tools.parallel, Starlark's parallel).
@@ -74,8 +78,12 @@ type startMsg struct {
 // member identifiers it may call, and the identifiers it must refuse with
 // the given message (names two tools mangle to).
 type wireServer struct {
-	Ident   string            `json:"ident"`
-	Members []string          `json:"members"`
+	Ident   string   `json:"ident"`
+	Members []string `json:"members"`
+	// Loose are more spellings that work (list_issues for ListIssues), as
+	// far as the script's text holds them. They are not listed by dir() or
+	// Object.keys().
+	Loose   []string          `json:"loose,omitempty"`
 	Refused map[string]string `json:"refused,omitempty"`
 }
 
@@ -93,6 +101,10 @@ type childMsg struct {
 	// Try asks for the call's outcome as data: a failed or held call does
 	// not end the script.
 	Try bool `json:"try,omitempty"`
+	// plan: the calls written out in the script, and the language it runs
+	// in (see startMsg.Language)
+	Plan     []plannedCall `json:"plan,omitempty"`
+	Language string        `json:"language,omitempty"`
 	// print
 	Text string `json:"text,omitempty"`
 	// done
@@ -111,7 +123,8 @@ type childMsg struct {
 }
 
 // parentMsg answers one call: the tool's text (or, for JavaScript, its
-// structured content as JSON), or the error that aborts the script.
+// structured content as JSON), or the error that aborts the script. It also
+// answers a plan: Error is why the script must not start, "" to go on.
 type parentMsg struct {
 	Type  string `json:"type"`
 	ID    int    `json:"id"`

@@ -128,7 +128,7 @@ func TestJavaScriptAcceptanceScript(t *testing.T) {
 			t.Fatalf("script failed:\n%s", out.Text)
 		}
 		for _, want := range []string{"Print output:\n[TOOL] demo.read raw response: ", "\nheld: permission_required false\n", `"status": "permission_required"`,
-			`"facts": [`, "Note: This is a JavaScript (QuickJS) environment", "  Tool calls: 8\n    1. demo.read succeeded "} {
+			`"facts": [`, "  Tool calls: 8\n    1. demo.read succeeded "} {
 			if !strings.Contains(out.Text, want) {
 				t.Errorf("output missing %q:\n%s", want, out.Text)
 			}
@@ -216,8 +216,9 @@ func TestJavaScriptErrors(t *testing.T) {
 		{"return undefinedThing + 1;", []string{"Execution runtime error:", "ReferenceError", "is not defined", "A name is not defined"}},
 		{"throw new Error('boom');", []string{"Error: boom"}},
 		{"throw { code: 7 };", []string{`Uncaught {"code":7}`}},
-		{"await tools.nope.x({});", []string{"Execution runtime error:", "TypeError"}},
-		{`await tools.call("demo.missing", {});`, []string{`no tool "demo.missing"`}},
+		{"await tools.nope.x({});", []string{"Execution runtime error:", "no tool was called", `line 1: there is no server "nope"`}},
+		{`await tools.call("demo.missing", {});`, []string{"no tool was called", `line 1: demo has no tool "missing"`}},
+		{`const name = ["miss", "ing"].join(""); await tools.demo[name]({});`, []string{`demo has no tool "missing"`}},
 		{"return tools.demo.read('not an object');", []string{"tool arguments must be an object"}},
 		{"await new Promise(() => {});", []string{"never settled"}},
 		{"Promise.reject(new Error('lost'));\nawait tools.demo.read({ q: 'x' });", []string{"Possibly unhandled promise rejection", "lost"}},
@@ -340,12 +341,12 @@ func TestEchoModes(t *testing.T) {
 result = len(r["blob"])`
 	full := rt.Execute(ctx, starlark, ExecOptions{})
 	if full.Failed || len(full.Text) < 200_000 || !strings.Contains(full.Text, "[TOOL] demo.big raw response: ") ||
-		strings.Contains(full.Text, "Tool calls:") {
+		!strings.Contains(full.Text, "  Tool calls: 1, all succeeded (") {
 		t.Fatalf("echo full (len %d):\n%.400s", len(full.Text), full.Text)
 	}
 	none := rt.Execute(ctx, starlark, ExecOptions{Echo: EchoNone})
 	if none.Failed || len(none.Text) >= 5<<10 || strings.Contains(none.Text, "[TOOL]") ||
-		!strings.Contains(none.Text, "Return value: 200000") || !strings.Contains(none.Text, "  Tool calls: 1\n    1. demo.big succeeded ") {
+		!strings.Contains(none.Text, "Return value: 200000") || !strings.Contains(none.Text, "  Tool calls: 1, all succeeded (") || !strings.Contains(none.Text, "demo.big") {
 		t.Fatalf("echo none (len %d):\n%s", len(none.Text), none.Text)
 	}
 	preview := rt.Execute(ctx, starlark, ExecOptions{Echo: EchoPreview})
@@ -418,7 +419,7 @@ result = {"held": held["status"], "ok": ok["result"]["q"], "many": [m["ok"] for 
 		// An unknown tool named to try_call is data, not an abort.
 		out = rt.Execute(context.Background(), `r = try_call("demo.nope", {})
 result = r`, ExecOptions{})
-		if out.Failed || !strings.Contains(out.Text, `"ok": false`) || !strings.Contains(out.Text, `no tool \"demo.nope\"`) {
+		if out.Failed || !strings.Contains(out.Text, `"ok": false`) || !strings.Contains(out.Text, `demo has no tool \"nope\"`) {
 			t.Fatalf("unknown tool via try_call:\n%s", out.Text)
 		}
 	})
@@ -701,4 +702,31 @@ return "woke";`, ExecOptions{Language: LanguageJavaScript})
 	if !out.Failed || !strings.Contains(out.Text, "a returned value may be at most 1 MiB") {
 		t.Fatalf("a 1.1 MB result:\n%.500s", out.Text)
 	}
+}
+
+// TestJavaScriptServerObject: tools.<Server> makes its functions on demand
+// and still reads like a plain, read-only object.
+func TestJavaScriptServerObject(t *testing.T) {
+	f := newPlanFake()
+	bothWays(t, f, Limits{}, func(t *testing.T, rt *Runtime) {
+		out := rt.Execute(context.Background(), `const S = tools.Tracker;
+const { ListIssues } = S;
+S.extra = 1;
+const pick = "list_issues";
+return {
+  keys: Object.keys(S),
+  has: ["ListIssues" in S, "nope" in S, S.nope === undefined],
+  same: S.ListIssues === S["ListIssues"],
+  kinds: [typeof S.QueryIssue, S.QueryIssue.name, typeof S[pick], typeof S.extra],
+  copy: Object.keys({ ...S }),
+  servers: Object.keys(tools).filter((k) => typeof tools[k] === "object"),
+  called: [await ListIssues({}), await S[pick]({})],
+};`, ExecOptions{Language: LanguageJavaScript, Echo: EchoNone})
+		want := `{"keys":["ListIssues","QueryIssue","listissues","queryissue"],"has":[true,false,true],"same":true,` +
+			`"kinds":["function","QueryIssue","function","undefined"],"copy":["ListIssues","QueryIssue","listissues","queryissue"],` +
+			`"servers":["Tracker","demo"],"called":[{"ok":true},{"ok":true}]}`
+		if got := strings.Join(strings.Fields(out.Text), ""); out.Failed || !strings.Contains(got, want) {
+			t.Fatalf("the server object:\n%s\nwant %s", out.Text, want)
+		}
+	})
 }

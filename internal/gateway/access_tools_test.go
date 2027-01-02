@@ -813,7 +813,7 @@ func TestCodeModeToolyardNamespace(t *testing.T) {
 
 	// Scope still applies in the namespace: a member has no memory tools.
 	res = route(t, f.gw, f.member, CodeModeExecuteToolCode, map[string]any{"code": `result = toolyard.memory_get(key="k")`})
-	if !res.IsError || !strings.Contains(textOf(res), "has no .memory_get") {
+	if !res.IsError || !strings.Contains(textOf(res), `toolyard has no tool "memory_get"`) {
 		t.Fatalf("member calling memory via toolyard: %s", textOf(res))
 	}
 	// And code mode cannot nest itself through tools.execute.

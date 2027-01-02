@@ -37,6 +37,11 @@ import (
 // executor already runs the tool in the background); it never becomes a
 // job that waits.
 //
+// One more way in needs no setting: a call an agent makes itself that is
+// still running after the handover wait (SetCallHandover) is answered with a
+// job id before the agent's client stops waiting, so its result is kept
+// (handoverPlan).
+//
 // The job runs the same dispatch (identity forwarding, the call.dispatch
 // and outcome audit rows, metrics) on a context that keeps the call's
 // values but not its cancellation, under the job's own time limit instead
@@ -56,8 +61,11 @@ const (
 	jobsUpstream = "jobs"
 	// viaAsyncJob is the metric Via of a job's own dispatch.
 	viaAsyncJob = "async-job"
-	// jobWaitMaxSeconds caps jobs.wait.
-	jobWaitMaxSeconds = 60
+	// jobWaitMaxSeconds caps jobs.wait, and jobWaitDefaultSeconds is its
+	// wait when the caller names none: below the 60 seconds after which
+	// common MCP clients stop waiting for an answer.
+	jobWaitMaxSeconds     = 60
+	jobWaitDefaultSeconds = 45
 	// jobSnapshotResultLimit is the largest result a status or wait
 	// snapshot carries; larger ones come from jobs.result.
 	jobSnapshotResultLimit = 256 << 10
@@ -91,7 +99,19 @@ type AsyncPolicy interface {
 type jobsState struct {
 	jobs        *jobs.Service
 	asyncPolicy AsyncPolicy
+	// handoverAfter is how long an agent's own call runs before it is
+	// answered with a job id (SetCallHandover); 0 is never.
+	handoverAfter time.Duration
 }
+
+// DefaultCallHandover is the gateway binary's -handover-after: common MCP
+// clients stop waiting for a tool call after 60 seconds.
+const DefaultCallHandover = 45 * time.Second
+
+// SetCallHandover makes a call an agent makes itself (a tool, tools.execute
+// or executeToolCode) answer with a job id when it still runs after d, and
+// go on as that job; 0 turns it off. Call it at start, before any call.
+func (g *Gateway) SetCallHandover(d time.Duration) { g.handoverAfter = max(d, 0) }
 
 // SetAsyncPolicy wires the administrator's async settings. Without it only
 // jobs.start, POST /v1/jobs and MCP tasks start jobs.
@@ -157,28 +177,69 @@ func (r *asyncRequest) result() (*jobs.Job, error) {
 type asyncPlan struct {
 	// afterMs > 0 waits that long for an inline answer first.
 	afterMs int
-	req     *asyncRequest
+	// handover marks an ordinary call that only becomes a job because its
+	// client may stop waiting: until then, and in every other respect, it is
+	// an inline call (runAfter).
+	handover bool
+	req      *asyncRequest
 }
 
-// asyncPlanFor decides whether the admitted call to entry runs as a job.
-func (g *Gateway) asyncPlanFor(ctx context.Context, entry toolEntry) *asyncPlan {
+// asyncPlanFor decides whether the admitted call to entry, which came in
+// through via, runs as a job.
+func (g *Gateway) asyncPlanFor(ctx context.Context, entry toolEntry, via string) *asyncPlan {
 	if g.jobs == nil || entry.upstream == jobsUpstream || inJob(ctx) {
 		return nil
 	}
 	if r, ok := ctx.Value(asyncRequestKey{}).(*asyncRequest); ok && r != nil && r.used.CompareAndSwap(false, true) {
 		return &asyncPlan{req: r}
 	}
-	if g.asyncPolicy == nil || internalEntry(entry) {
+	if g.asyncPolicy != nil && !internalEntry(entry) {
+		set := g.asyncPolicy.AsyncSetting(entry.upstream)
+		rule := set.RuleFor(entry.originalName)
+		switch rule.Mode {
+		case jobs.AsyncAlways:
+			return &asyncPlan{}
+		case jobs.AsyncAfter:
+			return &asyncPlan{afterMs: rule.AfterMs}
+		}
+		if _, own := set.Tools[entry.originalName]; own {
+			return nil // the administrator keeps this tool inline
+		}
+	}
+	return g.handoverPlan(ctx, entry, via)
+}
+
+// handoverPlan keeps the result of a call whose agent may stop waiting for
+// it: an MCP client gives up on a tool call after a while (60 seconds is
+// common), the tool runs on, and its answer used to be lost with the
+// connection, so the agent ran the work again. Only a call the agent made
+// itself qualifies, directly or through tools.execute, and only an upstream
+// tool's or executeToolCode's: a script, a job, the REST API and the
+// dashboard wait for the answer itself.
+func (g *Gateway) handoverPlan(ctx context.Context, entry toolEntry, via string) *asyncPlan {
+	if g.handoverAfter <= 0 || (via != viaDirect && via != MetaExecuteTool) || !calledOverMCP(ctx) || isWithinCodeMode(ctx) {
 		return nil
 	}
-	rule := g.asyncPolicy.AsyncSetting(entry.upstream).RuleFor(entry.originalName)
-	switch rule.Mode {
-	case jobs.AsyncAlways:
-		return &asyncPlan{}
-	case jobs.AsyncAfter:
-		return &asyncPlan{afterMs: rule.AfterMs}
+	if internalEntry(entry) && entry.tool.Name != CodeModeExecuteToolCode {
+		return nil
 	}
-	return nil
+	if _, limited := ctx.Deadline(); limited {
+		return nil // the caller set its own clock
+	}
+	return &asyncPlan{afterMs: int(g.handoverAfter.Milliseconds()), handover: true}
+}
+
+// mcpCallKey marks the context of a call that came in over MCP, for the
+// calls tools.execute makes on its behalf.
+type mcpCallKey struct{}
+
+func withMCPCall(ctx context.Context) context.Context {
+	return context.WithValue(ctx, mcpCallKey{}, true)
+}
+
+func calledOverMCP(ctx context.Context) bool {
+	v, _ := ctx.Value(mcpCallKey{}).(bool)
+	return v
 }
 
 // jobRun is the dispatch a job runs: the call routeEntry admitted.
@@ -202,7 +263,7 @@ type jobCall struct {
 // runOrStartJob runs the admitted call inline, or as a job when
 // asyncPlanFor says so.
 func (g *Gateway) runOrStartJob(ctx context.Context, c jobCall, ev *metrics.Event, run jobRun) (*mcp.CallToolResult, error) {
-	plan := g.asyncPlanFor(ctx, c.entry)
+	plan := g.asyncPlanFor(ctx, c.entry, ev.Via)
 	switch {
 	case plan == nil:
 		return run(ctx, c.entry, ev)
@@ -324,7 +385,7 @@ func (g *Gateway) startJob(ctx context.Context, plan *asyncPlan, c jobCall, ev *
 	if h != nil {
 		g.auditJobStarted(ctx, c, job)
 	}
-	return jobEnvelope(job), nil
+	return g.jobEnvelope(job, 0), nil
 }
 
 // runAfter is the `after` mode: the call starts at once, inline, and only
@@ -332,16 +393,43 @@ func (g *Gateway) startJob(ctx context.Context, plan *asyncPlan, c jobCall, ev *
 // fast call stores nothing and takes no job slot. When the job budget is
 // full, or the server drains, the caller keeps waiting for the answer
 // inline.
+//
+// A handover (handoverPlan) goes the same way with an inline call's rules:
+// it keeps the per-call timeout, its nested calls and connect links are an
+// inline call's, and it stops when its caller goes away before the wait
+// ends. Once it is a job, only jobs.cancel, its timeout and the job limits
+// stop it; the jobs' time limit counts from there.
 func (g *Gateway) runAfter(ctx context.Context, plan *asyncPlan, c jobCall, ev *metrics.Event, run jobRun) (*mcp.CallToolResult, error) {
-	jobEntry := c.entry
-	jobEntry.noCallTimeout = true
-	callCtx, cancelTimeout := context.WithTimeout(context.WithoutCancel(jobContext(ctx)), g.jobs.MaxDuration())
-	callCtx, cancelCall := context.WithCancel(callCtx)
-	cancel := func() { cancelCall(); cancelTimeout() }
+	jobEntry, runCtx := c.entry, ctx
+	if !plan.handover {
+		jobEntry.noCallTimeout = true
+		runCtx = jobContext(ctx)
+	}
+	callCtx, cancelCall := context.WithCancel(context.WithoutCancel(runCtx))
+	// limited ends at the jobs' time limit, and callCtx with it.
+	var limited context.Context
+	var cancelLimit context.CancelFunc = func() {}
+	if !plan.handover {
+		callCtx, cancelLimit = context.WithTimeout(callCtx, g.jobs.MaxDuration())
+		limited = callCtx
+	}
+	cancel := func() { cancelCall(); cancelLimit() }
 	relay := jobs.NewProgressRelay()
 	done := make(chan struct{})
-	base := *ev
-	jev := newJobEvent(base)
+	jev := newJobEvent(*ev)
+	sunk := withProgressSink(callCtx, relay.Report)
+	if plan.handover {
+		// The event and the request the upstream sees stay an inline call's.
+		jev, sunk = *ev, callCtx
+	}
+	// settle copies what the dispatch recorded onto the call's own event.
+	settle := func() {
+		if plan.handover {
+			*ev = jev
+			return
+		}
+		mergeEvent(ev, &jev)
+	}
 	started := time.Now()
 	var res *mcp.CallToolResult
 	var derr error
@@ -352,7 +440,7 @@ func (g *Gateway) runAfter(ctx context.Context, plan *asyncPlan, c jobCall, ev *
 				derr = fmt.Errorf("panic in %s: %v", c.entry.tool.Name, p)
 			}
 		}()
-		res, derr = run(withProgressSink(callCtx, relay.Report), jobEntry, &jev)
+		res, derr = run(sunk, jobEntry, &jev)
 	}()
 	wait := time.NewTimer(time.Duration(plan.afterMs) * time.Millisecond)
 	defer wait.Stop()
@@ -360,10 +448,17 @@ func (g *Gateway) runAfter(ctx context.Context, plan *asyncPlan, c jobCall, ev *
 	case <-done:
 		cancel()
 		// Answered in time: as if it ran inline (and no callback is sent).
-		mergeEvent(ev, &jev)
+		settle()
 		return res, derr
 	case <-wait.C:
 	case <-ctx.Done():
+		if plan.handover {
+			// An inline call stops with its caller.
+			cancel()
+			<-done
+			settle()
+			return res, derr
+		}
 		// The caller gave up first (a client timeout, a script's
 		// deadline): the call becomes a job all the same, so it can be
 		// found, waited on and cancelled, within the job caps and limits.
@@ -372,13 +467,30 @@ func (g *Gateway) runAfter(ctx context.Context, plan *asyncPlan, c jobCall, ev *
 	// on one that has not.
 	actx, cancelAdopt := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancelAdopt()
+	if plan.handover {
+		limited, cancelLimit = context.WithTimeout(callCtx, g.jobs.MaxDuration())
+	}
 	job, err := g.jobs.Adopt(actx, g.jobRequest(actx, plan, c, ev), jobs.Adoption{
-		StartedAt: started, Cancel: cancel, Context: callCtx, Done: done, Relay: relay,
+		StartedAt: started, Cancel: cancel, Context: limited, Done: done, Relay: relay,
 		Outcome: func() jobs.Outcome {
+			defer cancel()
+			jev.Via = viaAsyncJob
 			g.jobMetrics(started, res, derr, &jev)
 			return jobOutcome(res, derr)
 		},
 	})
+	if err != nil && plan.handover {
+		// No job: the call was inline all along and goes on so.
+		select {
+		case <-done:
+		case <-ctx.Done():
+			cancel()
+			<-done
+		}
+		cancel()
+		settle()
+		return res, derr
+	}
 	if err != nil {
 		// No job (budget full, draining, a database error): the call is an
 		// inline call again, with an inline call's limits. It stops when
@@ -402,7 +514,7 @@ func (g *Gateway) runAfter(ctx context.Context, plan *asyncPlan, c jobCall, ev *
 			<-done
 		}
 		cancel()
-		mergeEvent(ev, &jev)
+		settle()
 		if timedOut && (derr != nil || res == nil || res.IsError) {
 			log.Printf("upstream-timeout: tool=%s upstream=%s agent=%s elapsed=%s timeout=%s",
 				c.entry.tool.Name, c.entry.upstream, c.agentID, time.Since(started).Round(time.Millisecond), g.upstreamCallTimeout)
@@ -413,7 +525,11 @@ func (g *Gateway) runAfter(ctx context.Context, plan *asyncPlan, c jobCall, ev *
 	}
 	ev.Outcome, ev.ErrorClass = metrics.OutcomeDeferred, "async_job"
 	g.auditJobStarted(actx, c, job)
-	return jobEnvelope(job), nil
+	if plan.handover {
+		context.AfterFunc(limited, cancelCall)
+		return g.jobEnvelope(job, g.handoverAfter), nil
+	}
+	return g.jobEnvelope(job, 0), nil
 }
 
 // mergeEvent copies the dispatch's metric fields of a call that ended
@@ -706,9 +822,27 @@ func paramsHash(args map[string]any) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// The reasons the calls a job's envelope gives carry, so that an agent can
+// make each of them as it is.
+const (
+	waitReason   = "Wait for the result of the call that became this job."
+	checkReason  = "Check whether the call that became this job has ended."
+	cancelReason = "The result of the call that became this job is no longer needed."
+)
+
 // jobEnvelope is the answer to a call that became a job: the job id and
-// how to get the result, as structured content and as text.
-func jobEnvelope(job *jobs.Job) *mcp.CallToolResult {
+// how to get the result, as structured content and as text (a client shows
+// its model one or the other, so each is complete). handover is how long an
+// ordinary call ran before it was handed over, 0 for an async tool's.
+func (g *Gateway) jobEnvelope(job *jobs.Job, handover time.Duration) *mcp.CallToolResult {
+	message := "The call runs as an async job. Do not call the tool again for the same work: wait for this job, or end your turn and read it later."
+	head := fmt.Sprintf("%s runs as an async job.", job.Tool)
+	if handover > 0 {
+		message = fmt.Sprintf("The call is still running after %s. It goes on, and toolyard keeps its result for this job_id, so nothing is lost. "+
+			"Do not call the tool again for the same work: make next_call, and make it again while the status is running.", handover)
+		head = fmt.Sprintf("%s is still running after %s. It goes on as a job, and toolyard keeps its result: nothing is lost.", job.Tool, handover)
+	}
+	execute := g.mcpToolName(MetaExecuteTool)
 	body := map[string]any{
 		"job_id": job.ID,
 		"status": job.Status,
@@ -717,28 +851,36 @@ func jobEnvelope(job *jobs.Job) *mcp.CallToolResult {
 		"wait":   MetaJobsWait,
 		"result": MetaJobsResult,
 		"cancel": MetaJobsCancel,
+		// The whole call, for an agent that sees only the six tools.
+		"next_call": map[string]any{
+			"tool": execute,
+			"arguments": map[string]any{
+				"tool": MetaJobsWait, "arguments": map[string]any{"job_id": job.ID, "timeout_seconds": jobWaitDefaultSeconds}, "_reason": waitReason,
+			},
+		},
 		"next_steps_for_agent": map[string]any{
 			"wait_for_result": map[string]any{
-				"tool": MetaJobsWait, "args": map[string]any{"job_id": job.ID, "timeout_seconds": jobWaitMaxSeconds, "_reason": "(your reason)"},
-				"hint": "blocks up to 60 seconds and returns the result as soon as the job ends; call it again while status is queued or running",
+				"tool": MetaJobsWait, "args": map[string]any{"job_id": job.ID, "timeout_seconds": jobWaitDefaultSeconds, "_reason": waitReason},
+				"hint": fmt.Sprintf("blocks up to %d seconds and returns the result as soon as the job ends; call it again while status is queued or running", jobWaitDefaultSeconds),
 			},
 			"check_status": map[string]any{
-				"tool": MetaJobsStatus, "args": map[string]any{"job_id": job.ID, "_reason": "(your reason)"},
+				"tool": MetaJobsStatus, "args": map[string]any{"job_id": job.ID, "_reason": checkReason},
 				"hint": "does not block; carries the result once the job ended",
 			},
 			"cancel_if_no_longer_needed": map[string]any{
-				"tool": MetaJobsCancel, "args": map[string]any{"job_id": job.ID, "_reason": "(your reason)"},
+				"tool": MetaJobsCancel, "args": map[string]any{"job_id": job.ID, "_reason": cancelReason},
 			},
 		},
-		"message": "The call runs as an async job. Do not call the tool again for the same work: wait for this job, or end your turn and read it later.",
+		"message": message,
 	}
 	if job.CallbackRef != "" {
 		body["callback_ref"] = job.CallbackRef
 		body["callback"] = "toolyard sends a job.completed or job.failed event to this receiver when the job ends, if its events list asks for job events (job.*)"
 	}
-	text := fmt.Sprintf("%s runs as an async job.\njob_id: %s (status %s)\n"+
-		"Get the result: jobs.wait(job_id=%q, timeout_seconds=60) blocks until it ends (up to 60 s); jobs.status(job_id=%q) does not block. "+
-		"Do not call %s again for the same work.", job.Tool, job.ID, job.Status, job.ID, job.ID, job.Tool)
+	text := fmt.Sprintf("%s\njob_id: %s (status %s)\n"+
+		"Get the result: %s(tool=%q, arguments={\"job_id\": %q, \"timeout_seconds\": %d}) blocks until it ends (up to %d s; call it again while the job runs); "+
+		"jobs.status does not block. Do not call %s again for the same work.",
+		head, job.ID, job.Status, execute, MetaJobsWait, job.ID, jobWaitDefaultSeconds, jobWaitDefaultSeconds, job.Tool)
 	res := mcp.NewToolResultText(text)
 	res.StructuredContent = body
 	res.Meta = &mcp.Meta{AdditionalFields: map[string]any{"toolyard.job": true, "toolyard.job_id": job.ID}}
@@ -854,7 +996,7 @@ func (g *Gateway) jobSnapshot(ctx context.Context, j *jobs.Job, withResult bool)
 	}
 	switch j.Status {
 	case jobs.StatusQueued, jobs.StatusRunning:
-		out["how_to_proceed"] = "Still going. Block on it with jobs.wait (up to 60 s), or end your turn and check jobs.status later. Do not call the tool again."
+		out["how_to_proceed"] = "Still going. Block on it with jobs.wait (up to 60 s; 45 by default), or end your turn and check jobs.status later. Do not call the tool again."
 	case jobs.StatusSucceeded:
 		out["how_to_proceed"] = "Done. result is exactly what the tool returned."
 	case jobs.StatusFailed:
@@ -931,12 +1073,12 @@ func (g *Gateway) jobsTools() []toolEntry {
 			"The result of an async job that ended, exactly as the tool returned it (content, structured content, isError). While the job is still queued or running it answers with the job's status instead; use jobs.wait to block until it ends.",
 			map[string]any{"job_id": jobID}, []string{"job_id"}, g.handleJobsResult()),
 		entry(MetaJobsWait,
-			"Block until async jobs end, up to timeout_seconds (at most 60), then return their status and results. Pass job_id for one job or job_ids (up to 32) for several; mode all (default) waits for every job, any for the first. Call it again while a job is still running. A job also keeps running if you stop waiting.",
+			"Block until async jobs end, up to timeout_seconds (45 by default, at most 60), then return their status and results. Pass job_id for one job or job_ids (up to 32) for several; mode all (default) waits for every job, any for the first. Call it again while a job is still running. A job also keeps running if you stop waiting.",
 			map[string]any{
 				"job_id":          jobID,
 				"job_ids":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1, "maxItems": 32, "description": "Several job ids to wait on."},
 				"mode":            map[string]any{"type": "string", "enum": []string{"all", "any"}, "description": "all (default): return when every job ended. any: return when one ended."},
-				"timeout_seconds": map[string]any{"type": "integer", "minimum": 1, "maximum": jobWaitMaxSeconds, "description": "How long to wait. Default and maximum 60."},
+				"timeout_seconds": map[string]any{"type": "integer", "minimum": 1, "maximum": jobWaitMaxSeconds, "description": "How long to wait. Default 45, maximum 60; many clients stop waiting at 60."},
 			}, nil, g.handleJobsWait()),
 		entry(MetaJobsCancel,
 			"Cancel one of your async jobs. A queued job is cancelled before it starts (nothing ran). A running job's upstream call is interrupted, but a write may already have taken effect: check the target before you call the tool again. Cancelling a job that already ended changes nothing.",
@@ -1048,7 +1190,7 @@ func (g *Gateway) handleJobsWait() directHandler {
 			}
 			mode = m
 		}
-		timeout := jobWaitMaxSeconds
+		timeout := jobWaitDefaultSeconds
 		if n, ok := asInt(args["timeout_seconds"]); ok && n > 0 {
 			timeout = min(n, jobWaitMaxSeconds)
 		}
@@ -1258,7 +1400,7 @@ func (g *Gateway) handleJobsStart() directHandler {
 		}
 		// Code mode cannot nest, however a script reaches it (routeEntry
 		// refuses it at any depth too; this answers early).
-		if r, ok := actor.RaiserFrom(ctx); ok && (r.Via == codemode.Via || isWithinCodeMode(ctx)) && isCodeModeTool(resolved) {
+		if r, ok := actor.RaiserFrom(ctx); ok && (r.Via == codemode.Via || isWithinCodeMode(ctx)) && resolved == CodeModeExecuteToolCode {
 			return mcp.NewToolResultErrorf("%s cannot be called from code mode: call the tools you need directly in the script", target), nil
 		}
 		ref := strings.TrimSpace(stringArg(args, "callback_ref"))

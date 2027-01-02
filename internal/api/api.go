@@ -1753,6 +1753,10 @@ func (s *Server) serversItem(w http.ResponseWriter, r *http.Request) {
 		s.serversAsync(w, r, name)
 		return
 	}
+	if subpath == "guidance" {
+		s.serversGuidance(w, r, name)
+		return
+	}
 	if subpath == "reconnect" {
 		if r.Method != http.MethodPost {
 			writeError(w, http.StatusMethodNotAllowed, "POST")

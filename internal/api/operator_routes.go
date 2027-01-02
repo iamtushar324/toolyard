@@ -558,7 +558,7 @@ var operatorCatalog = []operatorCatalogEntry{
 	{"/v1/tools", "GET", "full tool catalog"},
 	{"/v1/tools/run", "POST", "run a tool as the user {tool, arguments}; writes still need approval"},
 	{"/v1/servers", "GET POST", "MCP upstream servers: list, add {name, transport, command, args, url, env, headers, identity, auth_mode: shared|per_user, enabled}"},
-	{"/v1/servers/{id}", "GET PATCH DELETE POST PUT", "one server; PATCH {url, headers, env, identity, auth_mode, enabled}; POST /reconnect, /convert-env, /oauth/*; GET /connections (who signed in to a per_user server); GET/PUT /async {mode: off|always|after, after_ms, tools: {tool: {mode, after_ms}}} (async tools)"},
+	{"/v1/servers/{id}", "GET PATCH DELETE POST PUT", "one server; PATCH {url, headers, env, identity, auth_mode, enabled}; POST /reconnect, /convert-env, /oauth/*; GET /connections (who signed in to a per_user server); GET/PUT /async {mode: off|always|after, after_ms, tools: {tool: {mode, after_ms}}} (async tools); GET/PUT /guidance {note, preferred, tools: {tool: note}} (what agents are told about the server)"},
 	{"/v1/mcp-oauth/callback", "GET", "OAuth redirect target for upstream servers"},
 	{"/v1/mcp-oauth/paste", "POST", "paste an OAuth code for an upstream server"},
 	{"/v1/mcp-oauth/github-app", "GET", "GitHub App manifest return target; stores only the OAuth client secret"},

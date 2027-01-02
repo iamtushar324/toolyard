@@ -1,6 +1,6 @@
 // tools.Linear.save_issue: Create or update an issue.
 // Usage (executeToolCode, language "javascript"):
-//   const r = await tools.Linear.save_issue({ state: "todo" });
+//   const r = await tools.Linear.save_issue({ state: "todo", title: "..." });
 // A call resolves to the tool's structuredContent when it sends one, else to its
 // text parsed as JSON, else to the text. A failed or held call rejects with a
 // ToolCallError; tools.tryCall("Linear.save_issue", args) resolves to

@@ -73,8 +73,8 @@ your phone and allow some or all of the tools; each allowed tool gets a
 single-use permission (a grant) tied to the exact parameters you saw.
 
 - **Agents** see six tools by default: `tools.search` (whose `run` says
-  which tools run now, need approval or are blocked, and whose
-  `input_schema` lets `tools.execute` run one call next), `tools.execute`,
+  which tools run now, need approval or are blocked, and whose `params`
+  let `tools.execute` run one call next), `tools.execute`,
   `getToolDocs`, `executeToolCode`, `inbox.request` and `inbox.status`. In each round an
   agent sends one `inbox.request` with every restricted call and every
   question it has: a first-person message, a ≤75-word voice-note script,

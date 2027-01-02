@@ -107,6 +107,9 @@ type Tool struct {
 	// gateway's injected fields (_reason and friends) already removed.
 	Properties map[string]any
 	Required   []string
+	// Note and ServerNote are what the toolyard admin wrote for agents
+	// about this tool and its server ("" for none).
+	Note, ServerNote string
 	// Defs is the input schema's root $defs, so a property's local $ref
 	// ("#/$defs/X") resolves; nil when the schema has none.
 	Defs map[string]any

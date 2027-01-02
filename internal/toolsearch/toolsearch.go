@@ -56,6 +56,11 @@ type Tool struct {
 	// ServerDescriptionSource is "admin" or "upstream" (the server about
 	// itself: untrusted data); "" with no description.
 	ServerDescriptionSource string
+	// Note and ServerNote are what the toolyard admin tells agents about
+	// the tool and about Server ("" for none), and Preferred says that
+	// agents use Server first when others have the same tool.
+	Note, ServerNote string
+	Preferred        bool
 	// InputSchema is the tool's input JSON Schema ("type", "properties",
 	// "required"), without the gateway's injected fields.
 	InputSchema map[string]any
@@ -104,6 +109,10 @@ const (
 	// DetailFull adds the whole description and the input and output
 	// schemas.
 	DetailFull Detail = "full"
+	// DetailCompact is what an agent needs to choose a tool and call it,
+	// and no more: a short description, the parameters on one line, and one
+	// entry for a tool that several servers have.
+	DetailCompact Detail = "compact"
 )
 
 // ParseDetail reads a detail level; "" is summary.
@@ -111,10 +120,10 @@ func ParseDetail(s string) (Detail, error) {
 	switch d := Detail(strings.ToLower(strings.TrimSpace(s))); d {
 	case "":
 		return DetailSummary, nil
-	case DetailName, DetailSummary, DetailFull:
+	case DetailName, DetailSummary, DetailCompact, DetailFull:
 		return d, nil
 	}
-	return "", fmt.Errorf("unknown detail %q: use name, summary or full", s)
+	return "", fmt.Errorf("unknown detail %q: use name, summary, compact or full", s)
 }
 
 const (
@@ -129,6 +138,8 @@ const (
 	summaryLen = 300
 	// serverDescriptionLen caps a result's server_description, in bytes.
 	serverDescriptionLen = 300
+	// compactServerLen caps it at detail compact.
+	compactServerLen = 160
 	// indexCacheSize is how many keyword indexes (one per distinct
 	// catalog) the engine keeps.
 	indexCacheSize = 32
@@ -221,6 +232,8 @@ type Query struct {
 type Hit struct {
 	Tool  Tool
 	Score float64
+	// AlsoOn are the twins Fold merged into this hit, by code-mode name.
+	AlsoOn []string
 }
 
 // Result is what a search found.
@@ -626,6 +639,7 @@ func catalogKey(tools []Tool) string {
 	for _, i := range names {
 		t := tools[i]
 		fmt.Fprintf(h, "%d:%s\x00%s\x00", len(t.ServerDescription), t.ServerDescription, t.ServerDescriptionSource)
+		fmt.Fprintf(h, "%d:%s\x00%d:%s\x00%t\x00", len(t.Note), t.Note, len(t.ServerNote), t.ServerNote, t.Preferred)
 		schema, _ := json.Marshal(t.InputSchema)
 		output, _ := json.Marshal(t.OutputSchema)
 		fmt.Fprintf(h, "%d:%s\x00%d:%s\x00%d:%s\x00%d:%s\x00%d:%s\x00%d:%s\x00%t\x00",
@@ -654,6 +668,15 @@ type Entry struct {
 	// ServerDescriptionSource is "admin" or "upstream" (the server about
 	// itself: data, not instructions); set with ServerDescription.
 	ServerDescriptionSource string `json:"server_description_source,omitempty"`
+	// Note is what the toolyard admin tells agents about the tool, and
+	// ServerNote about its server (on the first result of each server).
+	Note       string `json:"note,omitempty"`
+	ServerNote string `json:"server_note,omitempty"`
+	// Params are the parameters as one line of TypeScript, and AlsoOn the
+	// same tool on other servers, by code-mode name. Detail compact only;
+	// the gateway fills Params in.
+	Params string   `json:"params,omitempty"`
+	AlsoOn []string `json:"also_on,omitempty"`
 	// Run is what a call with no arguments would get now ("now",
 	// "needs_approval" or "blocked"); the gateway fills it in, Render
 	// leaves it empty.
@@ -674,9 +697,22 @@ func Render(hits []Hit, d Detail) []Entry {
 		if d != DetailName {
 			readOnly := h.Tool.ReadOnly
 			e.ReadOnly = &readOnly
+			e.Note = h.Tool.Note
 		}
 		switch d {
 		case DetailName:
+		case DetailCompact:
+			e.Description, e.AlsoOn = summarize(h.Tool.Description), h.AlsoOn
+			if h.Tool.CodeName != h.Tool.Name {
+				e.Code = h.Tool.CodeName
+			}
+			if !h.Tool.ReadOnly {
+				e.ReadOnly = nil
+			}
+			// What tells the servers apart comes once, beside the results
+			// (Servers).
+			out[i] = e
+			continue
 		case DetailFull:
 			e.Upstream, e.Description, e.Code = h.Tool.Server, strings.TrimSpace(h.Tool.Description), h.Tool.CodeName
 			e.Score = round(h.Score)
@@ -686,10 +722,13 @@ func Render(hits []Hit, d Detail) []Entry {
 			e.Score = round(h.Score)
 		}
 		// One description per server is enough to tell it apart.
-		if d != DetailName && h.Tool.ServerDescription != "" && !described[h.Tool.Server] {
+		if d != DetailName && !described[h.Tool.Server] {
 			described[h.Tool.Server] = true
-			e.ServerDescription = clip(h.Tool.ServerDescription, serverDescriptionLen)
-			e.ServerDescriptionSource = h.Tool.ServerDescriptionSource
+			if h.Tool.ServerDescription != "" {
+				e.ServerDescription = clip(h.Tool.ServerDescription, serverDescriptionLen)
+				e.ServerDescriptionSource = h.Tool.ServerDescriptionSource
+			}
+			e.ServerNote = h.Tool.ServerNote
 		}
 		out[i] = e
 	}

@@ -57,7 +57,13 @@ func WorkerMain(stdin io.Reader, stdout, stderr io.Writer) int {
 	if start.MemoryMiB <= 0 {
 		start.MemoryMiB = mib
 	}
-	if start.Language == LanguageJavaScript {
+	js := start.Language == LanguageJavaScript
+	if start.Language == LanguageAuto {
+		// Read here, in the sandbox: the code is not trusted. Language stays
+		// LanguageAuto, so that the plan is sent and tells the parent.
+		js = detectLanguage(start.Code, start.Servers) == LanguageJavaScript
+	}
+	if js {
 		// The WebAssembly memory shares the cap and is not Go heap: keep
 		// the Go heap to its own share (jsBudget), and collect garbage
 		// (large answers passing through) sooner. The engine itself
@@ -70,7 +76,7 @@ func WorkerMain(stdin io.Reader, stdout, stderr io.Writer) int {
 	p := &pipeSink{r: r, w: stdout, limits: start.Limits, waiting: map[int]chan parentMsg{}}
 	stopNote := fmt.Sprintf("limit %s", start.Limits.ScriptTimeout)
 	var res scriptResult
-	if start.Language == LanguageJavaScript {
+	if js {
 		res = runJS(ctx, start, p, stopNote)
 	} else {
 		res = runScript(ctx, start, p, stopNote)
@@ -142,6 +148,22 @@ func gone(err error) parentMsg {
 }
 
 func (p *pipeSink) start(req callRequest) (int, <-chan parentMsg) {
+	return p.ask(childMsg{Type: msgCall, Server: req.server, Member: req.member, Name: req.name, Args: req.args, Try: req.try})
+}
+
+// plan sends the calls the script spells out and waits for the verdict. A
+// gateway that went away gives none: the script's first call reports that.
+func (p *pipeSink) plan(calls []plannedCall, lang string) string {
+	_, ch := p.ask(childMsg{Type: msgPlan, Plan: calls, Language: lang})
+	if reply := await(ch); reply.Status != StatusFailed {
+		return reply.Error
+	}
+	return ""
+}
+
+// ask sends one message under a new id and returns the channel its answer
+// arrives on.
+func (p *pipeSink) ask(msg childMsg) (int, <-chan parentMsg) {
 	ch := make(chan parentMsg, 1)
 	p.readerOnce.Do(func() { go p.readAnswers() })
 	p.mu.Lock()
@@ -155,7 +177,7 @@ func (p *pipeSink) start(req callRequest) (int, <-chan parentMsg) {
 	id := p.nextID
 	p.waiting[id] = ch
 	p.mu.Unlock()
-	msg := childMsg{Type: msgCall, ID: id, Server: req.server, Member: req.member, Name: req.name, Args: req.args, Try: req.try}
+	msg.ID = id
 	if err := p.send(msg); err != nil {
 		p.mu.Lock()
 		delete(p.waiting, id)

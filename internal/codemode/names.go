@@ -145,9 +145,74 @@ type server struct {
 	// byIdent resolves every callable identifier (canonical names and
 	// aliases) to its tool.
 	byIdent map[string]*binding
+	// loose resolves the other common spellings of a name (list_issues,
+	// listIssues and listissues for ListIssues), each claimed by exactly one
+	// tool and never an identifier of byIdent or ambiguous. Agents guess
+	// them, and each has one possible meaning, so they work.
+	loose map[string]*binding
 	// ambiguous maps an identifier two or more tools mangle to onto their
 	// real names. Such an identifier is never callable.
 	ambiguous map[string][]string
+}
+
+// find is the tool a script's member name calls: an exact identifier, else
+// one of the loose spellings.
+func (s *server) find(member string) *binding {
+	if b, ok := s.byIdent[member]; ok {
+		return b
+	}
+	return s.loose[member]
+}
+
+// nameWords splits a tool name into lower-case words at '_', '-', '.',
+// spaces and camelCase humps: get-All-Clients, ListIssues, getHTTPUrl.
+func nameWords(name string) []string {
+	var words []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, strings.ToLower(string(cur)))
+			cur = nil
+		}
+	}
+	rs := []rune(name)
+	for i, r := range rs {
+		switch {
+		case !unicode.IsLetter(r) && !unicode.IsDigit(r):
+			flush()
+			continue
+		case i > 0 && unicode.IsUpper(r):
+			prev := rs[i-1]
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) ||
+				(unicode.IsUpper(prev) && i+1 < len(rs) && unicode.IsLower(rs[i+1])) {
+				flush()
+			}
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return words
+}
+
+// looseForms are the spellings agents guess for a tool name: snake_case,
+// camelCase, PascalCase and the words run together.
+func looseForms(name string) []string {
+	words := nameWords(name)
+	if len(words) == 0 {
+		return nil
+	}
+	pascal := make([]string, len(words))
+	for i, w := range words {
+		rs := []rune(w)
+		rs[0] = unicode.ToUpper(rs[0])
+		pascal[i] = string(rs)
+	}
+	return []string{
+		strings.Join(words, "_"),
+		words[0] + strings.Join(pascal[1:], ""),
+		strings.Join(pascal, ""),
+		strings.Join(words, ""),
+	}
 }
 
 // catalog is one caller's servers, resolved.
@@ -165,7 +230,7 @@ func buildCatalog(tools []Tool) *catalog {
 	for _, t := range tools {
 		s, ok := byName[t.Server]
 		if !ok {
-			s = &server{name: t.Server, ident: serverIdent(t.Server), byIdent: map[string]*binding{}, ambiguous: map[string][]string{}}
+			s = &server{name: t.Server, ident: serverIdent(t.Server), byIdent: map[string]*binding{}, loose: map[string]*binding{}, ambiguous: map[string][]string{}}
 			byName[t.Server] = s
 		}
 		s.bound = append(s.bound, binding{tool: t})
@@ -211,8 +276,10 @@ func (c *catalog) byIdent(ident string) *server {
 	return nil
 }
 
-// wire is the catalog as the worker binds it.
-func (c *catalog) wire() []wireServer {
+// wire is the catalog as the worker binds it for a script. Of the loose
+// spellings it carries only those the script's text holds: there are
+// several for each tool, and a large catalog's would slow every start.
+func (c *catalog) wire(code string) []wireServer {
 	out := make([]wireServer, 0, len(c.servers))
 	for _, s := range c.servers {
 		ws := wireServer{Ident: s.ident, Members: make([]string, 0, len(s.byIdent))}
@@ -220,6 +287,12 @@ func (c *catalog) wire() []wireServer {
 			ws.Members = append(ws.Members, ident)
 		}
 		sort.Strings(ws.Members)
+		for ident := range s.loose {
+			if strings.Contains(code, ident) {
+				ws.Loose = append(ws.Loose, ident)
+			}
+		}
+		sort.Strings(ws.Loose)
 		for ident, names := range s.ambiguous {
 			if _, callable := s.byIdent[ident]; callable {
 				continue
@@ -260,7 +333,18 @@ func (c *catalog) refusedNotes() []string {
 // alias if that is uncontested, otherwise it stays unbound.
 func (s *server) resolve() {
 	claims := map[string]int{}
+	// guesses counts, for each loose spelling, the tools it could mean: a
+	// tool left unbound below still counts, so a spelling that could mean it
+	// stays refused.
+	guesses := map[string]int{}
 	for _, b := range s.bound {
+		seen := map[string]bool{}
+		for _, f := range looseForms(b.tool.Name) {
+			if !seen[f] {
+				seen[f] = true
+				guesses[f]++
+			}
+		}
 		claims[canonicalName(b.tool.Name)]++
 		if a := aliasName(b.tool.Name); a != "" {
 			claims[a]++
@@ -293,6 +377,14 @@ func (s *server) resolve() {
 			s.byIdent[a] = b
 		}
 	}
+	for i := range s.bound {
+		b := &s.bound[i]
+		for _, f := range looseForms(b.tool.Name) {
+			if guesses[f] == 1 && claims[f] == 0 && isBindable(f) {
+				s.loose[f] = b
+			}
+		}
+	}
 	for ident, names := range s.ambiguous {
 		sort.Strings(names)
 		s.ambiguous[ident] = names
@@ -315,6 +407,9 @@ func (s *server) lookup(name string) (*binding, []string) {
 	}
 	if names, ok := s.ambiguous[canonicalName(name)]; ok {
 		return nil, names
+	}
+	if b, ok := s.loose[name]; ok {
+		return b, nil
 	}
 	want := strings.ToLower(name)
 	var found *binding
@@ -388,6 +483,10 @@ func quoteAll(names []string) []string {
 // resolves to nothing, or to more than one tool.
 func (c *catalog) resolveName(name string) (srv *server, b *binding, msg string) {
 	name = strings.TrimSpace(name)
+	// onServer is the first server the name starts with, member the rest:
+	// what a refusal explains.
+	var onServer *server
+	var member string
 	for i := 0; i < len(name); i++ {
 		if name[i] != '.' {
 			continue
@@ -403,6 +502,9 @@ func (c *catalog) resolveName(name string) (srv *server, b *binding, msg string)
 		if found != nil {
 			return s, found, ""
 		}
+		if onServer == nil {
+			onServer, member = s, name[i+1:]
+		}
 	}
 	for _, s := range c.servers {
 		for i := range s.bound {
@@ -411,7 +513,30 @@ func (c *catalog) resolveName(name string) (srv *server, b *binding, msg string)
 			}
 		}
 	}
-	return nil, nil, fmt.Sprintf("tool call failed: no tool %q; name it Server.tool, as listToolFiles shows", name)
+	if onServer != nil {
+		return nil, nil, "tool call failed: " + c.unknownTool(onServer, member)
+	}
+	return nil, nil, fmt.Sprintf("tool call failed: no tool %q; name it Server.tool, as tools_search shows. %s", name, c.serverKeysLine())
+}
+
+// byTarget finds a tool by any name tools.execute takes: a code-mode name,
+// the gateway's own, or the one tools/list shows. b is nil for none.
+func (c *catalog) byTarget(name string) (srv *server, b *binding) {
+	if srv, b, msg := c.resolveName(name); msg == "" {
+		return srv, b
+	}
+	for _, s := range c.servers {
+		for i := range s.bound {
+			if !sameWords(s.bound[i].tool.Target, name) {
+				continue
+			}
+			if b != nil {
+				return nil, nil // two of them
+			}
+			srv, b = s, &s.bound[i]
+		}
+	}
+	return srv, b
 }
 
 // CodeNames maps each tool's Target to the name a script calls it by

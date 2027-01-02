@@ -86,14 +86,34 @@ const (
 
 // jsBoot is the first line the prelude reads.
 type jsBoot struct {
-	Code        string       `json:"code"`
-	Servers     []wireServer `json:"servers"`
-	MaxParallel int          `json:"maxParallel"`
+	Code        string     `json:"code"`
+	Servers     []jsServer `json:"servers"`
+	MaxParallel int        `json:"maxParallel"`
+}
+
+// jsServer is a wireServer with its names joined by spaces: in the
+// interpreted engine one long string is read several times faster than a
+// list, and the prelude splits it only for a server the script uses.
+type jsServer struct {
+	Ident   string            `json:"ident"`
+	Members string            `json:"members"`
+	Loose   string            `json:"loose,omitempty"`
+	Refused map[string]string `json:"refused,omitempty"`
+}
+
+func jsServers(servers []wireServer) []jsServer {
+	out := make([]jsServer, len(servers))
+	for i, s := range servers {
+		out[i] = jsServer{Ident: s.Ident, Members: strings.Join(s.Members, " "), Loose: strings.Join(s.Loose, " "), Refused: s.Refused}
+	}
+	return out
 }
 
 // jsMsg is a line the prelude writes.
 type jsMsg struct {
 	T string `json:"t"`
+	// timer: ID is answered after MS milliseconds
+	MS int64 `json:"ms"`
 	// call
 	ID  int             `json:"id"`
 	S   string          `json:"s"`
@@ -178,6 +198,11 @@ func runJS(ctx context.Context, start startMsg, s sink, stopNote string) scriptR
 	internal := func(msg string) scriptResult {
 		return scriptResult{errKind: "runtime", cause: ErrorInternal, errMsg: msg}
 	}
+	if calls := jsPlan(start.Code); len(calls) > 0 || start.Language == LanguageAuto {
+		if refusal := s.plan(calls, LanguageJavaScript); refusal != "" {
+			return scriptResult{errKind: "runtime", errMsg: refusal}
+		}
+	}
 	if err := checkQuickJS(); err != nil {
 		return internal(err.Error())
 	}
@@ -196,7 +221,7 @@ func runJS(ctx context.Context, start startMsg, s sink, stopNote string) scriptR
 	h := &jsHost{ctx: hctx, cancel: cancel, s: s, ids: map[int]int{}}
 	h.in = &jsStdin{ctx: hctx, lines: make(chan []byte, 2*maxParallelCalls)}
 	h.out = &jsStdout{h: h}
-	boot, err := json.Marshal(jsBoot{Code: start.Code, Servers: start.Servers, MaxParallel: maxParallel})
+	boot, err := json.Marshal(jsBoot{Code: start.Code, Servers: jsServers(start.Servers), MaxParallel: maxParallel})
 	if err != nil {
 		return internal("could not start the JavaScript engine: " + err.Error())
 	}
@@ -269,6 +294,8 @@ func (h *jsHost) handle(line []byte) {
 		h.s.print(m.Text)
 	case "call":
 		h.call(m)
+	case "timer":
+		h.timer(m)
 	case "done", "error":
 		h.mu.Lock()
 		h.final = &m
@@ -277,6 +304,23 @@ func (h *jsHost) handle(line []byte) {
 			h.cancel()
 		}
 	}
+}
+
+// timer answers the prelude once the timer it started has run out, or not
+// at all when the script ends first.
+func (h *jsHost) timer(m jsMsg) {
+	ms := max(m.MS, 0)
+	// The run's clock ends the wait long before a day.
+	wait := time.Duration(min(ms, 24*60*60*1000)) * time.Millisecond
+	go func(jsID int) {
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			h.reply(jsID, parentMsg{})
+		case <-h.ctx.Done():
+		}
+	}(m.ID)
 }
 
 // call hands one call to the sink and answers the prelude when it
@@ -435,7 +479,7 @@ func (h *jsHost) outcome(ctx context.Context, runErr error, stderr, stopNote str
 	case runErr != nil:
 		return scriptResult{errKind: "runtime", errMsg: "the JavaScript engine stopped: " + firstLine(runErr.Error())}
 	}
-	return scriptResult{errKind: "runtime", errMsg: "the script ended without finishing: its top-level promise never settled, because it awaited a promise nothing resolves (tool calls always settle; code mode has no global setTimeout)"}
+	return scriptResult{errKind: "runtime", errMsg: "the script ended without finishing: its top-level promise never settled, because it awaited a promise nothing resolves (tool calls and timers always settle)"}
 }
 
 // jsStdin is the prelude's stdin: the boot line, then the answers.

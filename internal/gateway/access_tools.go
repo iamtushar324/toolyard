@@ -33,6 +33,7 @@ import (
 
 	"github.com/tusharbhardwaj/toolyard/internal/access"
 	"github.com/tusharbhardwaj/toolyard/internal/audit"
+	"github.com/tusharbhardwaj/toolyard/internal/guidance"
 	"github.com/tusharbhardwaj/toolyard/internal/jobs"
 	"github.com/tusharbhardwaj/toolyard/internal/policy"
 	"github.com/tusharbhardwaj/toolyard/internal/realtime"
@@ -112,6 +113,9 @@ type ServerInfo struct {
 	// Async is the server's async-tool setting, when it has one
 	// (jobs_tools.go).
 	Async *jobs.AsyncSetting `json:"async,omitempty"`
+	// Guidance is the admin's notes for agents on the server and its tools
+	// (server_guidance.go).
+	Guidance *guidance.Set `json:"guidance,omitempty"`
 }
 
 // ServersProvider is the upstream service as the access tools see it.
@@ -974,6 +978,9 @@ func (g *Gateway) handleServersList() directHandler {
 				r.DescriptionSource = DescriptionAdmin
 			} else {
 				r.Description, r.DescriptionSource = g.describeServer(r.Name, owner)
+			}
+			if set := g.serverGuidanceOf(r.Name); !set.IsZero() {
+				r.Guidance = &set
 			}
 			out = append(out, r)
 		}

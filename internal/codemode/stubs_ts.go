@@ -30,7 +30,7 @@ const (
 
 // tsHelperNames are the tools object's own members; a server of the same
 // name is reachable only by name (tools.call("call.x", ...)).
-var tsHelperNames = map[string]bool{"call": true, "tryCall": true, "parallel": true, "search": true}
+var tsHelperNames = map[string]bool{"call": true, "tryCall": true, "parallel": true, "search": true, "sleep": true}
 
 // listTSFiles renders the servers/ tree of .d.ts files for the ctx caller.
 func (r *Runtime) listTSFiles(ctx context.Context) string {
@@ -49,7 +49,7 @@ func (r *Runtime) listTSFiles(ctx context.Context) string {
 	lines := []string{
 		"// Workflow (JavaScript): listToolFiles -> readToolFile -> executeToolCode with language \"javascript\".",
 		"// Each tool is servers/<Server>/<tool>.d.ts; servers/index.d.ts declares the tools object, its helpers",
-		"// (tools.call, tools.tryCall, tools.parallel, tools.search) and console.",
+		"// (tools.call, tools.tryCall, tools.parallel, tools.search, tools.sleep) and console.",
 		"// In a script: const r = await tools.<Server>.<tool>({ param: value });",
 	}
 	for _, note := range cat.refusedNotes() {
@@ -121,6 +121,9 @@ func tsTool(srv *server, bd binding) string {
 	if srv.ident != srv.name {
 		fmt.Fprintf(&b, "// Server %q is called %s in code.\n", srv.name, srv.ident)
 	}
+	for _, n := range noteLines(t.ServerNote, t.Note) {
+		b.WriteString("// " + n + "\n")
+	}
 	b.WriteString("\n")
 	writeDoc(&b, "", strings.TrimSpace(t.Description))
 	fmt.Fprintf(&b, "export interface Input %s\n\n", tsObjectBody(t.Properties, stringSet(t.Required), nil, t.Defs, "", 0))
@@ -181,8 +184,14 @@ func tsServer(srv *server) string {
 	for _, ident := range idents {
 		fmt.Fprintf(&b, "// Not callable: %s (ambiguous, could be %s)\n", ident, strings.Join(quoteAll(srv.ambiguous[ident]), " or "))
 	}
+	for _, n := range noteLines(srv.note(), "") {
+		b.WriteString("// " + n + "\n")
+	}
 	b.WriteString("\nexport interface Tools {\n")
 	for _, bd := range srv.bound {
+		for _, n := range noteLines("", bd.tool.Note) {
+			b.WriteString("  // " + n + "\n")
+		}
 		if desc := tsShort(bd.tool.Description); desc != "" {
 			writeDoc(&b, "  ", desc)
 		}
@@ -214,8 +223,8 @@ export type TryResult<T = unknown> =
 export interface SearchOptions {
   /** auto (the default: by meaning with Jev where the operator turned it on, else keyword), semantic (Jev, refused where it is off; falls back to keyword when Jev fails), keyword (ranked words) or regex (an RE2 pattern of at most 200 characters, case-insensitive). */
   mode?: "auto" | "semantic" | "keyword" | "regex";
-  /** name, summary (the default) or full (with the input and output schemas). */
-  detail?: "name" | "summary" | "full";
+  /** name, summary (the default), compact (summary with each tool's parameters on one line) or full (with the input and output schemas). */
+  detail?: "name" | "summary" | "compact" | "full";
   /** At most this many results: 50 by default, 200 at most. */
   limit?: number;
   /** Only the tools of this upstream server. */
@@ -235,6 +244,12 @@ export interface SearchResult {
   score?: number;
   /** What a call gets now: "now" runs; "needs_approval" needs your owner's yes (ask with toolyard.inbox_request, every restricted call of this round in one request); "blocked" is denied by policy. Absent at detail "name". */
   run?: "now" | "needs_approval" | "blocked";
+  /** The parameters as one line of TypeScript, required ones first; at detail "compact". */
+  params?: string;
+  /** What the toolyard admin wrote for agents about this tool. */
+  note?: string;
+  /** The same tool on other servers, by code-mode name; at detail "compact". */
+  also_on?: string[];
   input_schema?: Record<string, unknown>;
   output_schema?: Record<string, unknown>;
 }
@@ -251,6 +266,8 @@ export interface ToolHelpers {
   parallel<T>(fns: Array<() => Promise<T>>, opts?: { limit?: number }): Promise<T[]>;
   /** Search the tools you may use (toolyard.tools_search); the results only. tools.call("toolyard.tools_search", { query }) returns the whole answer, with ranked_by and fallback. */
   search(query: string, opts?: SearchOptions): Promise<SearchResult[]>;
+  /** Wait ms milliseconds. The run's clock goes on. */
+  sleep(ms: number): Promise<void>;
 }
 `
 
@@ -283,22 +300,28 @@ declare global {
     error(...args: unknown[]): void;
     debug(...args: unknown[]): void;
   };
+  function setTimeout(callback: (...args: any[]) => void, ms?: number, ...args: any[]): number;
+  function clearTimeout(id?: number): void;
 }
 `)
 	return b.String()
 }
 
-// tsExample is the argument object of the usage line: the first required
-// parameter (alphabetically), or {} when there is none.
+// tsExample is the argument object of the usage line: every required
+// parameter, or {} when there is none.
 func tsExample(props map[string]any, required []string) string {
 	names := append([]string(nil), required...)
 	sort.Strings(names)
+	var fields []string
 	for _, n := range names {
 		if p, ok := props[n]; ok {
-			return fmt.Sprintf("{ %s: %s }", tsKey(n), tsSample(p))
+			fields = append(fields, tsKey(n)+": "+tsSample(p))
 		}
 	}
-	return "{}"
+	if len(fields) == 0 {
+		return "{}"
+	}
+	return "{ " + strings.Join(fields, ", ") + " }"
 }
 
 // tsSample is a placeholder value of a parameter's type.

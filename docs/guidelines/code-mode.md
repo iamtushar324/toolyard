@@ -13,7 +13,7 @@ gateway work unchanged:
 |---|---|
 | `listToolFiles` | The stub files of the tools you may use (`language: "javascript"` for TypeScript stubs). |
 | `readToolFile` | One stub: `servers/<Server>/<tool>.pyi`, or `.d.ts` for JavaScript. |
-| `getToolDocs` | One tool's full documentation (Python flavoured). |
+| `getToolDocs` | One tool's full documentation, with an example in JavaScript and in Starlark. |
 | `executeToolCode` | Runs the program: `code`, and optionally `language` and `echo`. |
 
 `tools.search` finds tools by what they do (see [Finding tools](#finding-tools)).
@@ -22,8 +22,8 @@ By default an agent's tool list shows six tools: `tools.search`,
 `tools.execute`, `getToolDocs`, `executeToolCode`, `inbox.request` and
 `inbox.status` (see
 [the tool list](access-tools.md#the-tool-list-six-tools-by-default)).
-One call needs no script: `tools.search` returns the tool's `input_schema`,
-and `tools.execute` runs it. Code mode is for several calls, loops and
+One call needs no script: `tools.search` returns the tool's parameters
+(`params`), and `tools.execute` runs it. Code mode is for several calls, loops and
 result filtering.
 `listToolFiles` and `readToolFile` are not among them, but they still answer
 a direct call, and an agent its owner switched to the full list sees them.
@@ -31,10 +31,12 @@ a direct call, and an agent its owner switched to the full list sees them.
 ## The workflow
 
 1. Find the tool: `tools.search` with a few words about the task. Each
-   result's `code` is the name to call it by, and its `run` says whether a
-   call runs now (`now`), needs your owner's yes (`needs_approval`) or is
-   denied by policy (`blocked`).
-2. Read its parameters: `getToolDocs` with the two halves of `code`
+   result's `code` (its `name` when it has no `code`) is the name to call it
+   by, its `params` are its parameters, and its `run` says whether a call
+   runs now (`now`), needs your owner's yes (`needs_approval`) or is denied
+   by policy (`blocked`).
+2. Only when the `params` are unclear (a parameter shown as `object`, or
+   none shown), read more: `getToolDocs` with the two halves of `code`
    (`server` before the dot, `tool` after it), or its stub with
    `readToolFile` (the `.d.ts` for JavaScript, the `.pyi` for Starlark).
    Never guess a name or a parameter.
@@ -47,6 +49,67 @@ a direct call, and an agent its owner switched to the full list sees them.
    `inbox.status`, and run the program again with each grant as the call's
    `_grant` argument and exactly the approved parameters. Ask again only for
    what the answers open.
+
+## The language
+
+Write JavaScript unless you have a reason not to. `language` names it
+(`"javascript"` or `"starlark"`). Without it `executeToolCode` tells from the
+code: a program that is no Starlark and reads as JavaScript runs as
+JavaScript, and every other one as Starlark. `POST /v1/code/run` does not
+guess: without a `language` it runs Starlark.
+
+## The check before the first call
+
+toolyard reads the whole program before it starts. A call that the program
+surely makes, and that, as written, can only fail, stops the program there:
+
+- a server or a tool that does not exist (the answer names the closest ones);
+- a required parameter that is missing;
+- a value of the wrong kind, such as an object where the tool takes a string.
+
+The answer lists every such mistake with its line and the parameters the
+tool takes, and **nothing has run**, so you can correct the program and send
+it again:
+
+```text
+the script has 2 mistakes, found before its first tool call: no tool was called
+
+1. line 3: Linear has no tool "get_isue"; closest: get_issue, list_issues. Find tools with tools_search
+2. line 5: Linear.save_issue: the required parameter title is missing
+   Linear.save_issue takes { title: string; team?: string /* Team name or ID */ }
+```
+
+Everything else runs:
+
+- a call the program may not make: in a branch, a loop, a function, after an
+  `if (…) return`, or one that it does not wait for (a list written in the
+  program is the exception: Starlark's first round over it, and each function
+  in `tools.parallel([...])`, surely run);
+- what the check cannot read for certain: arguments in a variable, a spread, a
+  value from an earlier call;
+- a mistake the program handles itself: `tools.tryCall`, `try_call`, a
+  `catch`, a test such as `if (tools.Linear.x)`;
+- a parameter the tool does not name, which many servers ignore, and one in
+  another spelling (`spreadsheet_id` for `spreadsheetId`), which some take.
+
+When such a program then fails, the answer adds what the check saw under "Also
+seen in the script".
+
+A call that fails because of its arguments also comes back with the
+parameters the tool takes, and with the administrator's
+[notes](access-tools.md#notes-for-agents-on-servers-and-tools) on the tool and
+its server, if any.
+
+## The answer's text
+
+The print output comes first, then the returned value as JSON after
+`Return value: `, then a blank line and an `Environment:` block with the calls
+made. The block is always there after a success, so a program may read the
+value between the two.
+
+A tool answers to the usual spellings of its name: `ListIssues` is also
+`list_issues`, `listIssues` and `listissues`, unless two tools of the server
+could be meant.
 
 ## JavaScript
 
@@ -81,14 +144,17 @@ return { team: team.name, titles: all.map((i) => i.title) };
 | `tools.call("Server.tool", args)` | The same, by name. Any form `readToolFile` accepts works on either side of the dot. |
 | `tools.tryCall(nameOrFunction, args)` | `{ok: true, status: "succeeded", result}` or `{ok: false, status, error, approval_id?}`. Never rejects. |
 | `tools.parallel(fns, {limit})` | The results in order, like `Promise.all`: rejects on the first failure. Use `tryCall` inside the functions to collect every outcome. |
+| `tools.sleep(ms)` | A promise that resolves after that time. The program's clock goes on. `setTimeout` and `clearTimeout` work too. |
 | `tools.search(query, opts)` | The matching tools only, the answer's `results` (`name`, `upstream`, `description`, `code`, `score`, `run`). `tools.call("toolyard.tools_search", { query })` returns the whole answer, with `ranked_by` and `fallback`. See below. |
 | `console.log` (`info`, `warn`, `error`, `debug`) | One print line; objects are printed as JSON. |
 
 A result is the tool's `structuredContent` when it sends one, else its text
 parsed as JSON, else the text. Arguments must be a JSON object.
 
-Not available: `setTimeout`, `fetch`, files, modules from disk and the
-environment. A promise that nothing settles ends the program with an error.
+`tools.<Server>` reads like a plain, read-only object: `Object.keys` lists its
+tools, and a tool that does not exist is `undefined`.
+
+Not available: `fetch`, files, modules from disk and the environment. A promise that nothing settles ends the program with an error.
 An unhandled rejection ends it too, as in Node.js. A thrown error is
 reported with its stack, using the program's own line numbers. Unbounded
 recursion is a `RangeError` you can catch. Recursion inside the engine's own
@@ -117,8 +183,9 @@ The TypeScript stubs (`listToolFiles` with `language: "javascript"`):
 
 ## Starlark
 
-Starlark is the default (`language` omitted or `"starlark"`), and its output is
-Bifrost's, byte for byte, so skills that parse it keep working.
+Starlark is a small dialect of Python: pass `language: "starlark"`. Its output
+keeps Bifrost's lines (`Return value: …`, `[TOOL] … raw response: …`), so skills
+that read them keep working.
 
 ```python
 issue = Linear.get_issue(id="TEC-1")              # a failed or held call ends the script
@@ -139,17 +206,22 @@ result = {"titles": [m["result"]["title"] for m in many if m["ok"]]}
 - `parallel(calls, limit=4)` makes the calls (each a tool, `(tool, {args})` or
   `[tool, {args}]`) at most `limit` at a time (8 at most) and returns their
   `try_call` results in the order given.
-- A server named `try_call` or `parallel` keeps its name; the helper then is
-  not bound.
+- `json.decode` and `json.encode` read and write JSON (`json.loads` and
+  `json.dumps` are the same two).
+- A server named `try_call`, `parallel` or `json` keeps its name; the helper
+  then is not bound.
 
 ## Output: echo and the call ledger
 
-`executeToolCode`'s text repeats each tool's answer as a `[TOOL] <tool> raw
-response: …` line by default (`echo: "full"`, Bifrost's behaviour). Large
-answers then crowd the output, so:
+`executeToolCode`'s text can repeat each tool's answer as a `[TOOL] <tool> raw
+response: …` line. `echo` says how much of it:
 
-- `echo: "preview"` shows the first 500 bytes of each answer.
-- `echo: "none"` shows no answers, only failures (cut to 2 KiB).
+- `full`: the whole answer (Bifrost's behaviour, and the default for
+  Starlark). Large answers then crowd the output.
+- `preview`: the first 500 bytes of each answer. The default for a JavaScript
+  run that returns or prints something; one with no output of its own shows
+  the answers in full.
+- `none`: no answers, only failures (cut to 2 KiB).
 
 Tool answers may use three quarters of the output limit (1 MiB). Past that,
 one line says the echo stopped, so the program's own prints and its result
@@ -157,9 +229,9 @@ always fit.
 
 Every result carries the **call ledger**: each call with its status and
 duration in milliseconds. It is in the result's `_meta` (`toolyard.calls`,
-with `toolyard.run_id`) for every run, and in the text's `Environment`
-block for JavaScript and for `echo` `preview` or `none`. A Starlark run with
-`echo: "full"` keeps Bifrost's exact text. `_meta` also carries the run's
+with `toolyard.run_id`) for every run, and at the end of the text for
+JavaScript and for `echo` `preview` or `none`. The text names the servers you
+may use (`Available server keys`) only when a run failed. `_meta` also carries the run's
 `toolyard.status` (`succeeded`, `failed`, `permission_required`,
 `deferred` or `outcome_unknown`) and, when it did not succeed,
 `toolyard.error_kind`; an `outcome_unknown` run (a call was cut short, or
@@ -183,9 +255,19 @@ every audit row of the run: the outer call's and every nested call's
 |---|---|
 | `query` | The task in plain words (auto, semantic, keyword) or a pattern (regex). Empty lists every tool by name. |
 | `mode` | `auto` (default): ranked by meaning with Jev, a classification model, where the operator turned the ranker on (see [Tool search ranking](../self-hosting.md#tool-search-ranking)), else by keyword; it also falls back to keyword when Jev is slow or fails. `semantic`: Jev with the same fallback, refused where the ranker is off. `keyword`: BM25 ranking over tool names (split at dots, underscores, dashes and camelCase), descriptions, parameter names and parameter descriptions, with the name weighted most. `regex`: an RE2 pattern of at most 200 characters, case-insensitive unless the pattern says `(?-i)`. `keyword` and `regex` never ask Jev. |
-| `detail` | `summary`: `name`, `upstream`, `description`, `code` (the name to call it by), `score`, `run`. `name`: the name only (no `run`). `full`: also `input_schema` and `output_schema`. The default is `full` for an agent's own call of the MCP tool `tools.search` (its answer has always carried the input schemas) and `summary` inside a script (JavaScript and Starlark, also through `tools.execute`) and for `GET /v1/code/search`. |
-| `limit` | 50 by default, 200 at most. |
+| `detail` | `compact`: what an agent needs to choose a tool and call it, see below. `summary`: `name`, `upstream`, `description`, `code` (the name to call it by), `score`, `run`. `name`: the name only (no `run`). `full`: also `input_schema` and `output_schema`. The default is `compact` for an agent's own call of the MCP tool `tools.search`, and `summary` inside a script (JavaScript and Starlark, also through `tools.execute`) and for `GET /v1/code/search`. |
+| `limit` | 50 by default (10 for the MCP tool), 200 at most. |
 | `upstream` | Only one server's tools. |
+
+A **compact** result has `name`, `code` (only when it is not the same as the
+name), `description`, `run`, `read_only` (only when the tool changes nothing),
+`note` (the administrator's) and `params`: the parameters on one line of
+TypeScript, required ones without a `?`, with a comment from the schema where
+it fits. The same tool on several servers is one result: `also_on` names the
+others. The server shown is one you may call, and the one the administrator
+[prefers](access-tools.md#notes-for-agents-on-servers-and-tools) where there is
+one. `servers` says once what tells each server apart. The answer is one line
+of JSON. Scores, `mcp_name` and the JSON schemas are in `full`.
 
 The answer has `total`, `matched` (before the limit), `mode` (the mode that
 ran: `semantic` when Jev ranked, else `keyword` or `regex`), `ranked_by`

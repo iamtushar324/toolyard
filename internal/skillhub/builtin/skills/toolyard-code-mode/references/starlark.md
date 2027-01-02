@@ -1,9 +1,8 @@
 # Starlark in code mode
 
-Starlark is the default language of `executeToolCode` (`language` omitted,
-`"starlark"`; send that value, since the schema lists only `starlark` and
-`javascript`, though the server also takes `python`). Its output format is stable, so skills and
-scripts that parse that output keep working.
+Starlark is a small dialect of Python. Pass `"language": "starlark"` to
+`executeToolCode`. Its output lines are stable, so skills and scripts that
+read them keep working.
 
 ## Shape of a script
 
@@ -34,6 +33,8 @@ result = counts
   script. Use `try_call` when a failure is expected.
 - No classes, no imports (`load()` too), no network, no filesystem.
 - No `is`. No f-strings: use `%` formatting (`"%s: %d" % (name, n)`).
+- `json.decode(text)` and `json.encode(value)` read and write JSON
+  (`json.loads` and `json.dumps` work too).
 - Dict access uses brackets or `.get()`: `r["key"]`, `r.get("key", default)`.
 
 ## try_call

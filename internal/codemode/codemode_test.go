@@ -201,7 +201,7 @@ func TestServerIdentifiers(t *testing.T) {
 	}
 
 	text, failed := rt.ExecuteToolCode(ctx, "result = [BkCoreServices.ping()[\"from\"], bk_core.ping()[\"from\"], _9lives.ping()[\"from\"], load_.ping()[\"from\"]]", "")
-	if failed || !strings.Contains(text, "Available server keys: BkCoreServices, _9lives, bk_core, load_") ||
+	if failed || strings.Contains(text, "Available server keys") ||
 		!strings.Contains(text, "[TOOL] bk_core.ping raw response:") || !strings.Contains(text, `"9lives"`) {
 		t.Fatalf("calls through sanitised identifiers (failed=%v):\n%s", failed, text)
 	}
@@ -583,8 +583,9 @@ func TestLongEnumIsListedOnceAndShort(t *testing.T) {
 			t.Errorf("docs missing %q:\n%s", want, doc)
 		}
 	}
-	if n := strings.Count(doc, `"action_000"`); n != 1 {
-		t.Errorf("first enum value printed %d times, want once:\n%s", n, doc)
+	// Once in the list, once as the value the JavaScript example passes.
+	if n := strings.Count(doc, `"action_000"`); n != 2 || !strings.Contains(doc, `tools.BkT3.t3_ui_call({ action: "action_000" })`) {
+		t.Errorf("first enum value printed %d times, want twice:\n%s", n, doc)
 	}
 	if strings.Contains(doc, "action_020") {
 		t.Errorf("docs list more than %d values:\n%s", enumShown, doc)
@@ -746,20 +747,7 @@ var multiCallWant = strings.Join([]string{
 	`[TOOL] memory.get raw response: "plain text, not json"`,
 	"",
 	"Execution completed successfully.",
-	"Return value: {",
-	`  "id": "ols-us",`,
-	`  "ids": [`,
-	`    "vai-us",`,
-	`    "ols-us"`,
-	`  ],`,
-	`  "n": 12345678901234567,`,
-	`  "note": "plain text, not json",`,
-	`  "seller": "A1B2"`,
-	"}",
-	"",
-	"Environment:",
-	"  Available server keys: BkCoreServices, memory",
-	"Note: This is a Starlark (Python subset) environment. Use MCP tools for external interactions.",
+	`Return value: {"id": "ols-us", "ids": ["vai-us", "ols-us"], "n": 12345678901234567, "note": "plain text, not json", "seller": "A1B2"}`,
 }, "\n")
 
 func TestExecuteMultiCallScript(t *testing.T) {
@@ -770,7 +758,7 @@ func TestExecuteMultiCallScript(t *testing.T) {
 		if failed {
 			t.Fatalf("script failed:\n%s", text)
 		}
-		if text != multiCallWant {
+		if !strings.HasPrefix(text, multiCallWant+"\n\nEnvironment:\n  Tool calls: 3, all succeeded (") {
 			t.Fatalf("output:\n%s\nwant:\n%s", text, multiCallWant)
 		}
 		calls := f.seen()
@@ -795,12 +783,12 @@ func TestExecuteReturnValueOnlyAndNoData(t *testing.T) {
 	rt := inProcess(newFake(), Limits{})
 	ctx := context.Background()
 	text, failed := rt.ExecuteToolCode(ctx, `result = [1, 2.5, None, True, "s", {"k": (1, 2)}]`, "")
-	if failed || text != "Execution completed successfully.\nReturn value: [\n  1,\n  2.5,\n  null,\n  true,\n  \"s\",\n  {\n    \"k\": [\n      1,\n      2\n    ]\n  }\n]\n\nEnvironment:\n  Available server keys: BkCoreServices, memory\nNote: This is a Starlark (Python subset) environment. Use MCP tools for external interactions." {
+	if failed || text != "Execution completed successfully.\nReturn value: [1, 2.5, null, true, \"s\", {\"k\": [1, 2]}]\n\nEnvironment:\n  Tool calls: 0" {
 		t.Fatalf("return only (failed=%v):\n%s", failed, text)
 	}
 	text, failed = rt.ExecuteToolCode(ctx, `x = 1`, "")
 	if failed || !strings.HasPrefix(text, "Execution completed but produced no data:\n\nThe code executed without errors but returned no output (no print output and no result variable).\n\nHints:\nAdd print()") ||
-		!strings.HasSuffix(text, "Environment:\n  Available server keys: BkCoreServices, memory") {
+		!strings.HasSuffix(text, "\n\nEnvironment:\n  Tool calls: 0") {
 		t.Fatalf("no data (failed=%v):\n%s", failed, text)
 	}
 	text, failed = rt.ExecuteToolCode(ctx, `result = "<b>&</b>"`, "")
@@ -810,6 +798,30 @@ func TestExecuteReturnValueOnlyAndNoData(t *testing.T) {
 	if text, failed := rt.ExecuteToolCode(ctx, "   ", ""); !failed || text != "code parameter is required and must be a non-empty string" {
 		t.Fatalf("empty code: failed=%v %q", failed, text)
 	}
+}
+
+// TestReturnValueCanBeReadByPrograms: the returned value is the JSON
+// between "Return value: " and the Environment block, in both languages,
+// with and without calls: programs outside toolyard read it so.
+func TestReturnValueCanBeReadByPrograms(t *testing.T) {
+	bothWays(t, newFake(), Limits{}, func(t *testing.T, rt *Runtime) {
+		for _, c := range []struct{ name, code string }{
+			{"starlark without calls", `result = {"a": "x\n\ny", "b": [1, None]}`},
+			{"starlark with a call", `BkCoreServices.get_client(clientId="vai-us")` + "\n" + `result = {"a": "x\n\ny", "b": [1, None]}`},
+			{"starlark with a print", `print("Return of the value")` + "\n" + `result = {"a": "x\n\ny", "b": [1, None]}`},
+			{"javascript without calls", `return { a: "x\n\ny", b: [1, null] };`},
+			{"javascript with a call", `await tools.BkCoreServices.get_client({ clientId: "vai-us" }); return { a: "x\n\ny", b: [1, null] };`},
+		} {
+			for _, echo := range []string{EchoAuto, EchoFull, EchoPreview, EchoNone} {
+				out := rt.Execute(context.Background(), c.code, ExecOptions{Language: LanguageAuto, Echo: echo})
+				_, after, _ := strings.Cut(out.Text, "Return value: ")
+				value, _, ok := strings.Cut(after, "\n\nEnvironment:")
+				if out.Failed || !ok || canonical(t, json.RawMessage(value)) != `{"a":"x\n\ny","b":[1,null]}` {
+					t.Errorf("%s, echo %q:\n%s", c.name, echo, out.Text)
+				}
+			}
+		}
+	})
 }
 
 func TestExecuteSyntaxError(t *testing.T) {
@@ -854,7 +866,7 @@ result = d["missing"]
 		t.Fatalf("undefined server:\n%s", text)
 	}
 	text, _ = rt.ExecuteToolCode(context.Background(), `result = BkCoreServices.nope()`, "")
-	if !strings.Contains(text, "has no .nope") || !strings.Contains(text, "You're trying to access an attribute that doesn't exist.") {
+	if !strings.Contains(text, "found before its first tool call: no tool was called") || !strings.Contains(text, `line 1: BkCoreServices has no tool "nope"`) {
 		t.Fatalf("unknown tool:\n%s", text)
 	}
 	text, _ = rt.ExecuteToolCode(context.Background(), `result = BkCoreServices.get_client("vai-us")`, "")
@@ -1130,7 +1142,7 @@ func TestConversions(t *testing.T) {
 	// Round trip: Starlark -> Go -> JSON keeps ints exact and sets as lists.
 	rt := inProcess(newFake(), Limits{})
 	text, failed := rt.ExecuteToolCode(context.Background(), `result = {"big": 12345678901234567890, "set": sorted(set([3, 1])), "f": 1.5, "t": (1, "a")}`, "")
-	if failed || !strings.Contains(text, `"big": 12345678901234567890`) || !strings.Contains(text, "\"set\": [\n    1,\n    3\n  ]") {
+	if failed || !strings.Contains(text, `"big": 12345678901234567890`) || !strings.Contains(text, `"set": [1, 3]`) {
 		t.Fatalf("round trip:\n%s", text)
 	}
 }

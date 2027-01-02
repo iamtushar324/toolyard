@@ -38,6 +38,32 @@ policies, reconnect servers or sign in shared connections, even when its
 owner is an admin; neither can an OAuth client unless its admin owner chose
 "May manage toolyard" for it (`access.whoami` shows `can_change_policies`).
 
+## Notes for agents on servers and tools
+
+An administrator can tell every agent how to use a server, in the place
+where the agent chooses a tool:
+
+- a **note on the server** ("Ids here are keys such as ABC-1, not numbers");
+- a **note on one tool** of it ("One call takes up to 50 issues");
+- **preferred**: when several servers have the same tool (two accounts of
+  one service), agents get this server's first, and the others only as
+  `also_on`.
+
+A note is at most 400 characters. Agents see it in `tools.search`,
+`servers.list` and `getToolDocs`, and again in the error of a call whose
+arguments were wrong. It is advice: it grants nothing and forbids nothing.
+To keep agents off a server, use access or a policy.
+
+- **Dashboard:** Servers → Edit server (one tool note per line,
+  `tool_name: the note`, with the tool's own name on the server).
+- **REST:** `PUT /v1/servers/{name}/guidance` (admin) with
+  `{"note": "…", "preferred": true, "tools": {"list-issues": "…"}}`; the body
+  replaces what is stored, and `{}` clears it. `GET` on the same path reads
+  it.
+
+Saving never reconnects the server. The audit event `server.guidance` records
+who changed it and how much was set, not the text.
+
 ## The tool list: six tools by default
 
 Every MCP agent's `tools/list` shows six tools by default (the small tool
@@ -45,10 +71,10 @@ list):
 
 | Tool (listed as) | What the agent does with it |
 |---|---|
-| `tools.search` (`tools_search`) | Find a tool by what it does. Each result gives its catalog name (`name`), the name `tools/list` shows for it (`mcp_name`), its code-mode name (`code`), whether it runs now, needs approval or is blocked (`run`: `now`, `needs_approval` or `blocked`) and, at the default detail, its `input_schema`. Default `limit` 10, at most 200. |
-| `tools.execute` (`tools_execute`) | Run one call: `tool` is a result's name, `arguments` match its `input_schema`. Same access, policy and approval as a direct call. |
-| `getToolDocs` | Read one tool's full parameters when the schema is unclear (`server` and `tool`: the two halves of a result's `code`). |
-| `executeToolCode` | Run several calls, loops or result filtering in a Starlark or JavaScript script. |
+| `tools.search` (`tools_search`) | Find a tool by what it does. Each result gives its `name`, its code-mode name (`code`, when it is not the same), its parameters on one line (`params`), the administrator's `note` and whether it runs now, needs approval or is blocked (`run`: `now`, `needs_approval` or `blocked`). `detail` `full` adds the JSON schemas and the name `tools/list` shows (`mcp_name`). Default `limit` 10, at most 200. |
+| `tools.execute` (`tools_execute`) | Run one call: `tool` is a result's name, `arguments` match its `params`. Same access, policy and approval as a direct call. An error that blames the arguments comes with the parameters the tool takes. |
+| `getToolDocs` | Read one tool's full parameters when the `params` are unclear (`server` and `tool`: the two halves of a result's `code`). |
+| `executeToolCode` | Run several calls, loops or result filtering in a JavaScript or Starlark script. |
 | `inbox.request` (`inbox_request`) | Ask the owner for permission. |
 | `inbox.status` (`inbox_status`) | Read the decision, the answers and the grants. |
 

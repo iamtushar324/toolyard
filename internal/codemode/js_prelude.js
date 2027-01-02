@@ -13,7 +13,10 @@
 // promise reaction has run: by then the script has started every call it
 // can. The pump sends them, then blocks reading one answer (there is
 // nothing else to do until one comes), settles its promise and schedules
-// itself again while calls are outstanding.
+// itself again while calls are outstanding. The script's own timers
+// (setTimeout, tools.sleep) go through the host for the same reason: a
+// timer's end arrives on stdin like an answer, so it fires while the pump
+// waits. A timer never keeps a script that has ended alive.
 (function () {
   "use strict";
   const std = globalThis.std;
@@ -67,6 +70,8 @@
   let outstanding = 0;
   let outbox = [];
   const pending = new Map(); // id -> settle(reply | null)
+  const MAX_TIMERS = 1000;
+  const timers = new Map(); // id -> callback
   let scheduled = false;
   let settled = null; // {ok, value} or {ok: false, error} once the script ends
   let finished = false;
@@ -85,18 +90,23 @@
         const batch = outbox;
         outbox = [];
         for (const line of batch) sendLine(line);
-        outstanding += batch.length;
       }
-      if (outstanding > 0) {
+      if (outstanding > 0 || (timers.size > 0 && !settled)) {
         const line = input.getline();
         if (line === null) {
           // The gateway went away, or the clock ran out.
           const waiting = Array.from(pending.values());
           pending.clear();
+          timers.clear();
           outstanding = 0;
           for (const settle of waiting) settle(null);
         } else {
           const reply = JSON.parse(line);
+          const ring = timers.get(reply.id);
+          if (ring) {
+            timers.delete(reply.id);
+            ring();
+          }
           const settle = pending.get(reply.id);
           if (settle) {
             pending.delete(reply.id);
@@ -112,7 +122,29 @@
     }
     if (outbox.length || outstanding > 0) schedule();
     else if (settled) finish();
+    else if (timers.size > 0) schedule();
   }
+
+  // startTimer runs callback after ms milliseconds.
+  function startTimer(callback, ms) {
+    if (timers.size >= MAX_TIMERS) {
+      throw new RangeError("too many timers: at most " + MAX_TIMERS + " may run at once");
+    }
+    ms = Math.min(Math.floor(Number(ms)), 24 * 60 * 60 * 1000);
+    if (!(ms > 0)) ms = 0;
+    const id = ++nextId;
+    timers.set(id, callback);
+    outbox.push(JSON.stringify({ t: "timer", id: id, ms: ms }));
+    schedule();
+    return id;
+  }
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (typeof fn !== "function") throw new TypeError("setTimeout takes a function");
+    return startTimer(() => fn(...args), ms);
+  };
+  globalThis.clearTimeout = (id) => {
+    timers.delete(id);
+  };
 
   // request queues one call message and returns [id, promise of reply].
   function request(msg) {
@@ -130,6 +162,7 @@
         " bytes; one call may pass at most 4 MiB. Pass less, or split the work across calls"))];
     }
     const p = new Promise((resolve) => pending.set(id, resolve));
+    outstanding++;
     outbox.push(line);
     schedule();
     return [id, p];
@@ -287,15 +320,57 @@
       r && Array.isArray(r.results) ? r.results : r);
   }
 
-  const tools = {};
-  for (const srv of boot.servers || []) {
-    const ns = {};
-    for (const m of srv.members || []) ns[m] = makeTool(srv.ident, m);
-    for (const ident of Object.keys(srv.refused || {})) {
-      if (!(ident in ns)) ns[ident] = refusing(srv.refused[ident]);
-    }
-    tools[srv.ident] = Object.freeze(ns);
+  // missing is the last tool a script asked for that does not exist.
+  let missing = "";
+
+  // serverTools is tools.<Server>: a read-only object of the server's
+  // tools. Each function is made when the script first asks for it, as
+  // making a large catalog's up front takes longer than most scripts.
+  function serverTools(srv) {
+    const words = (s) => (s ? s.split(" ") : []);
+    const refused = srv.refused || {};
+    const made = new Map();
+    let listed = null; // the names Object.keys gives
+    let loose = null; // other spellings that work
+    const names = () => {
+      if (listed === null) {
+        listed = new Set(words(srv.members).concat(Object.keys(refused)));
+        loose = new Set(words(srv.loose));
+      }
+      return listed;
+    };
+    const find = (m) => {
+      if (typeof m !== "string") return undefined;
+      let fn = made.get(m);
+      if (fn) return fn;
+      if (names().has(m)) fn = Object.hasOwn(refused, m) ? refusing(refused[m]) : makeTool(srv.ident, m);
+      else if (loose.has(m) && !(m in Object.prototype)) fn = makeTool(srv.ident, m);
+      if (fn) made.set(m, fn);
+      return fn;
+    };
+    return new Proxy({}, {
+      get(target, m) {
+        const fn = find(m);
+        if (fn || typeof m !== "string" || m in target) return fn || target[m];
+        // Promises and JSON.stringify ask every object for these.
+        if (m !== "then" && m !== "toJSON") missing = srv.ident + " has no tool " + JSON.stringify(m);
+        return undefined;
+      },
+      has: (target, m) => find(m) !== undefined || m in target,
+      ownKeys: () => Array.from(names()),
+      getOwnPropertyDescriptor(target, m) {
+        const fn = find(m);
+        return fn && { value: fn, writable: false, enumerable: listed.has(m), configurable: true };
+      },
+      set: () => false,
+      defineProperty: () => false,
+      deleteProperty: () => false,
+      preventExtensions: () => false,
+    });
   }
+
+  const tools = {};
+  for (const srv of boot.servers || []) tools[srv.ident] = serverTools(srv);
   // The helpers win over a server of the same name, which stays callable
   // by name: tools.call("call.tool", {...}).
   tools.call = (name, args) => {
@@ -314,6 +389,7 @@
   };
   tools.parallel = parallel;
   tools.search = search;
+  tools.sleep = (ms) => new Promise((resolve) => startTimer(resolve, ms));
   Object.freeze(tools);
 
   // ---- console ----
@@ -345,7 +421,8 @@
   function describe(e) {
     if (e instanceof ToolCallError) return e.message;
     if (e instanceof Error) {
-      const head = e.name + ": " + e.message;
+      let head = e.name + ": " + e.message;
+      if (missing && e instanceof TypeError && /not a function/.test(e.message)) head += " (" + missing + ")";
       const stack = typeof e.stack === "string" ? e.stack.replace(/\s+$/, "") : "";
       return stack ? head + "\n" + stack : head;
     }
