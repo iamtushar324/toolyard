@@ -34,16 +34,16 @@ may use:
 
 | Tool | What you do with it |
 |---|---|
-| `tools.search` | Find a tool by what it does. Each result gives its `name`, the name to call it by in a script (`code`), its `input_schema` and `run`: `now`, `needs_approval` or `blocked`. |
-| `tools.execute` | Run one call: `tool` is a result's `name`, `arguments` match its `input_schema`. |
-| `executeToolCode` | Run several calls, a loop or result filtering in a short Starlark (default) or JavaScript script. |
-| `getToolDocs` | Read one tool's parameters when the schema is unclear: `server` and `tool` are the two halves of a result's `code`. |
+| `tools.search` | Find a tool by what it does. Each result gives its `name`, the name to call it by in a script (`code`, when it is not the same), its parameters (`params`, required ones without a `?`), the administrator's `note` and `run`: `now`, `needs_approval` or `blocked`. |
+| `tools.execute` | Run one call: `tool` is a result's `name`, `arguments` match its `params`. An error about the arguments comes with the parameters the tool takes. |
+| `executeToolCode` | Run several calls, a loop or result filtering in a short JavaScript or Starlark script. |
+| `getToolDocs` | Read one tool's parameters in full when the `params` are unclear: `server` and `tool` are the two halves of a result's `code`. |
 | `inbox.request` | Ask your owner for permission: every restricted call and every question of a round in one request. |
 | `inbox.status` | Read the decision, the answers and the grants. |
 
 The flow is find, then run: one call is `tools.search`, then `tools.execute`
 (two round trips); several calls, loops or result filtering go in
-`executeToolCode`. Read `getToolDocs` only when the schema is unclear. Ask
+`executeToolCode`. Read `getToolDocs` only when the `params` are unclear. Ask
 once per round when something needs approval.
 
 First contact, in short: every call needs `_reason`; whether a call reads or
@@ -163,8 +163,9 @@ explicit rule allows it. Declaring `read` never lets a call skip approval.
   set a surface mode: `full` (everything), `top_n` (the pinned tools plus the
   tools used most, 20 by default) or `router_only` (the pinned tools only).
   The built-in tools are pinned. Neither list changes what you may call.
-- `tools.search`: `query` (the task in plain words), `mode`, `detail` (`full`
-  default with input and output schemas, `summary`, `name`), `upstream` (one
+- `tools.search`: `query` (the task in plain words), `mode`, `detail`
+  (`compact` by default, `full` with input and output schemas, `summary`,
+  `name`), `upstream` (one
   server), `limit` (default 10, at most 200). `mode` `auto` (default) ranks by
   meaning with Jev, a classification model, where the operator turned it on,
   else by keyword; `semantic` is Jev only (refused where it is off);
@@ -172,14 +173,18 @@ explicit rule allows it. Declaring `read` never lets a call skip approval.
   characters. The answer has `total`, `matched`, `mode`, `ranked_by` (`jev`,
   `keyword`, `regex` or `name`), `fallback` (why Jev did not rank: `off`,
   `no_key`, `timeout`, `error`, `empty`, `busy`; `""` when it did) and
-  `results` (`name`, `upstream`, `description`, `code`, `score`, `run`,
-  schemas). `run` is what a call with no arguments gets now: `now`,
+  `results`. A compact result has `name`, `code` (when it is not the same),
+  `description`, `params` (the parameters on one line, required ones without
+  a `?`), `read_only`, `run`, `note` (the administrator's advice: follow it)
+  and `also_on` (other servers with the same tool; the one shown comes
+  first for a reason). `full` adds `upstream`, `score`, `mcp_name` and the
+  schemas. `run` is what a call with no arguments gets now: `now`,
   `needs_approval` or `blocked`. When toolyard serves skills the answer also
   names up to 3 matching skills under `skills`: read one with `skills.get`
   (in a script, `toolyard.skills_get(skill="…")`).
 - `tools.execute` (on the default list too): call any tool you may use by its
   catalog name, including one a surface mode hides, with `arguments` that
-  match the search result's `input_schema`. The target's access, policy and
+  match the search result's `params`. The target's access, policy and
   approval rules apply unchanged. The outer `_reason` is used when
   `arguments` has none.
 - `servers.list`: each server you may use, with `status` (`ok`, `error`,

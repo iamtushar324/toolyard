@@ -15,9 +15,9 @@ How agents are taught this, and why it's layered, is in
 ## The short version
 
 By default your tool list shows six tools: `tools.search` (find a tool;
-each result carries its `input_schema`), `tools.execute` (run one call),
+each result carries its parameters, `params`), `tools.execute` (run one call),
 `executeToolCode` (run several calls, loops or filtering), `getToolDocs`
-(read parameters when the schema is unclear), `inbox.request` (ask for
+(read parameters when the `params` are unclear), `inbox.request` (ask for
 permission) and `inbox.status` (read the decision). Every other tool you may use still works. The other toolyard
 tools named here (`inbox.guide`, `inbox.upload`, `inbox.wait`, `inbox.ask`,
 `inbox.post`, `inbox.cancel`, `inbox.check`, `session.start`, …) run inside

@@ -708,6 +708,10 @@ answers with a job id at once (`always`), or after a wait (`after`,
 
 - `-async-job-timeout` (default `1h`) is one job's run time limit; it
   replaces `-upstream-call-timeout` for that call.
+- `-handover-after` (or `TOOLYARD_HANDOVER_AFTER`, default `45s`): an agent's
+  own call that still runs after this long answers with a job id and goes on,
+  so its result is not lost when the agent's client stops waiting. Set it
+  below the time those clients wait (60 seconds is common); `0` turns it off.
 - Results over 256 KiB go to the blob store: files under
   `<data>/job-results` on SQLite, chunks in the database on Postgres.
   Finished jobs are kept 7 days. `toolyard db copy` moves these files into
@@ -716,6 +720,14 @@ answers with a job id at once (`always`), or after a wait (`after`,
 - Several replicas on one Postgres database share the jobs: each job has a
   lease its replica renews, and a replica that stops leaves its running
   jobs `outcome_unknown` (never re-run) once the lease ends (60 s).
+
+### Notes for agents
+
+An admin can give agents a note on a server and on single tools of it, and
+mark one of several servers with the same tools as preferred (Edit server,
+or `PUT /v1/servers/{name}/guidance`). Agents read it where they choose a
+tool: [Notes for agents](guidelines/access-tools.md#notes-for-agents-on-servers-and-tools).
+Migration 0083 adds the column that stores it, and changes nothing else.
 
 ## Skills hub
 

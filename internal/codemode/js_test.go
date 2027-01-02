@@ -722,8 +722,8 @@ return {
   servers: Object.keys(tools).filter((k) => typeof tools[k] === "object"),
   called: [await ListIssues({}), await S[pick]({})],
 };`, ExecOptions{Language: LanguageJavaScript, Echo: EchoNone})
-		want := `{"keys":["ListIssues","QueryIssue"],"has":[true,false,true],"same":true,` +
-			`"kinds":["function","QueryIssue","function","undefined"],"copy":["ListIssues","QueryIssue"],` +
+		want := `{"keys":["ListIssues","QueryIssue","listissues","queryissue"],"has":[true,false,true],"same":true,` +
+			`"kinds":["function","QueryIssue","function","undefined"],"copy":["ListIssues","QueryIssue","listissues","queryissue"],` +
 			`"servers":["Tracker","demo"],"called":[{"ok":true},{"ok":true}]}`
 		if got := strings.Join(strings.Fields(out.Text), ""); out.Failed || !strings.Contains(got, want) {
 			t.Fatalf("the server object:\n%s\nwant %s", out.Text, want)

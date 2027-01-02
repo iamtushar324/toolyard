@@ -1,6 +1,6 @@
 ---
 name: toolyard-code-mode
-description: Run many toolyard tool calls in one round trip with executeToolCode (Starlark by default, or JavaScript) and filter large results before they reach your context. Covers finding tools and their code names with tools.search, listToolFiles, readToolFile and getToolDocs (toolyard.inbox_request in Starlark, tools.toolyard.skills_search in JavaScript); try_call, tools.tryCall and parallel; echo modes and the call ledger; limits (5 minutes, 100 calls, 1 MiB output, busy); and how policy, permission_required, deferred approvals and outcome_unknown behave inside a script. Also covers the REST fallback when MCP fails (POST /v1/code/run, the ty command, TOOLYARD_TOKEN_FILE, resume with a request_id). Use when you plan several tool calls, loop over items, need to trim a big result, hit executeToolCode errors (script_error, script_diverged, limit, busy), or lose your MCP connection to toolyard.
+description: Run many toolyard tool calls in one round trip with executeToolCode (JavaScript or Starlark) and filter large results before they reach your context. Covers finding tools and their code names with tools.search, listToolFiles, readToolFile and getToolDocs (toolyard.inbox_request in Starlark, tools.toolyard.skills_search in JavaScript); the check of the whole script before its first call; try_call, tools.tryCall and parallel; echo modes and the call ledger; limits (5 minutes, 100 calls, 1 MiB output, busy); and how policy, permission_required, deferred approvals and outcome_unknown behave inside a script. Also covers the REST fallback when MCP fails (POST /v1/code/run, the ty command, TOOLYARD_TOKEN_FILE, resume with a request_id). Use when you plan several tool calls, loop over items, need to trim a big result, hit executeToolCode errors (script_error, script_diverged, limit, busy), or lose your MCP connection to toolyard.
 metadata:
   toolyard-runs: anywhere
 ---
@@ -26,26 +26,28 @@ direct call (recorded with via `code_mode`).
 
 By default your tool list shows six tools (`tools.search`, `tools.execute`,
 `getToolDocs`, `executeToolCode`, `inbox.request`, `inbox.status`). For one
-call you need no script: `tools.search` returns the tool's `input_schema`,
-and `tools.execute` runs it. Use a script for several calls, loops or result
+call you need no script: `tools.search` returns the tool's parameters
+(`params`), and `tools.execute` runs it. Use a script for several calls, loops or result
 filtering.
 
 ## Recipe
 
-1. Find the tool. Search by what it does; each hit's `code` is the name to
-   call it by in a script.
+1. Find the tool. Search by what it does; each hit's `code` (its `name` when
+   it has no `code`) is the name to call it by in a script, and `params` are
+   its parameters, required ones without a `?`. A `note` is the
+   administrator's advice: follow it.
 
    ```text
    tools.search
-   {"query": "list pull requests", "detail": "summary", "limit": 5, "_reason": "Find the tool that lists open pull requests so a script can rank them"}
+   {"query": "list pull requests", "limit": 5, "_reason": "Find the tool that lists open pull requests so a script can rank them"}
    ```
 
    Or list every stub: `listToolFiles` (`{"language": "javascript"}` for
    TypeScript stubs).
-2. Read its parameters: the hit's `input_schema` (search with the default
-   `detail` `full`), or `getToolDocs` (`server` and `tool`: the two halves of
-   the hit's `code`) or its stub with `readToolFile` when the schema is
-   unclear. Never guess a name or a parameter.
+2. Only when the `params` are unclear (a parameter shown as `object`, or none
+   shown), read more: `getToolDocs` (`server` and `tool`: the two halves of
+   the hit's `code`) or its stub with `readToolFile`. Never guess a name or a
+   parameter.
 
    ```text
    readToolFile
@@ -63,8 +65,14 @@ filtering.
 
    ```text
    executeToolCode
-   {"code": "# Pick the oldest open PR to review\nprs = github.list_pull_requests(owner=\"acme\", repo=\"api\", state=\"open\")\noldest = sorted([[p[\"created_at\"], p[\"number\"]] for p in prs])\nresult = oldest[0][1] if oldest else None", "echo": "none", "_reason": "Find the oldest open pull request to review next, returning only its number"}
+   {"code": "// Pick the oldest open PR to review\nconst prs = await tools.github.list_pull_requests({ owner: \"acme\", repo: \"api\", state: \"open\" });\nprs.sort((a, b) => a.created_at.localeCompare(b.created_at));\nreturn prs.length ? prs[0].number : null;", "language": "javascript", "echo": "none", "_reason": "Find the oldest open pull request to review next, returning only its number"}
    ```
+
+   If the script names a tool that does not exist, leaves out a required
+   parameter or passes a value of the wrong kind, toolyard says so before the
+   first call ("found before its first tool call"): every mistake at once,
+   with its line and the parameters the tool takes. Nothing has run, so
+   correct the script and send it again.
 
 5. Read the answer: the text (prints, `Return value: …`), and the result's
    `_meta`: `toolyard.status`, `toolyard.run_id` (`cm_…`, also on every audit
@@ -72,23 +80,24 @@ filtering.
    `toolyard.error_kind`.
 6. If a call was held or failed, follow [Approvals inside a script](#approvals-inside-a-script).
 
-## Starlark or JavaScript
+## JavaScript or Starlark
 
-| | Starlark (default) | JavaScript (`"language": "javascript"`) |
+| | JavaScript (`"language": "javascript"`) | Starlark (`"language": "starlark"`) |
 |---|---|---|
-| Calls | `github.get_issue(number=1)`, synchronous | `await tools.github.get_issue({number: 1})` |
-| Return a value | assign it to `result` | `return value` |
-| Errors | no `try`/`except`: use `try_call` | `try`/`catch`, or `tools.tryCall` |
-| Fan-out | `parallel([...], limit=4)` | `tools.parallel([...], {limit: 4})` |
-| Stubs | `.pyi` | `.d.ts` |
+| Calls | `await tools.github.get_issue({number: 1})` | `github.get_issue(number=1)`, synchronous |
+| Return a value | `return value` | assign it to `result` |
+| Errors | `try`/`catch`, or `tools.tryCall` | no `try`/`except`: use `try_call` |
+| Fan-out | `tools.parallel([...], {limit: 4})` | `parallel([...], limit=4)` |
+| Wait | `await tools.sleep(ms)` | no sleep |
+| JSON text | `JSON.parse`, `JSON.stringify` | `json.decode`, `json.encode` |
+| Stubs | `.d.ts` | `.pyi` |
 
-Pick Starlark when a skill or a parser expects the established code-mode
-output format, or for a short linear script. Pick JavaScript when you need `try`/`catch`, regular
-expressions, classes or heavy JSON reshaping. Send `language` as `starlark`
-or `javascript`: those are the values the tool schema lists (the server also
-takes `python` and `js`, but a client that checks the schema may refuse
-them). Details: [Starlark](references/starlark.md),
-[JavaScript](references/javascript.md).
+Write JavaScript. Pick Starlark when a skill gives you a Starlark script, or a
+parser expects its output. Starlark looks like Python but has no
+`try`/`except`, imports, classes or f-strings. Send `language` as
+`javascript` or `starlark`, the values the tool schema lists; without it
+toolyard tells from the code. Details:
+[JavaScript](references/javascript.md), [Starlark](references/starlark.md).
 
 ## How tool names become code names
 
@@ -108,6 +117,8 @@ them). Details: [Starlark](references/starlark.md),
 - An upstream keeps its server key. A key that is not an identifier gets
   `-`, `.` and spaces turned into `_`, other punctuation dropped, a `_` before
   a leading digit.
+- The usual spellings of a tool's name all work: `ListIssues` is also
+  `list_issues` and `listIssues`, unless two tools could be meant.
 - A tool name is lowercased, `-` and spaces become `_`, other punctuation is
   dropped. A case-preserving alias is bound too when it is a valid
   identifier (`getClient` and `getclient`). A name that is a Starlark keyword
@@ -117,8 +128,9 @@ them). Details: [Starlark](references/starlark.md),
 - By string: `try_call("github.get_issue", {...})`, `tools.call("github.get_issue", {...})`
   accept any form `readToolFile` accepts, or the catalog name
   (`"tools.search"`).
-- A script cannot call `listToolFiles`, `readToolFile`, `getToolDocs` or
-  `executeToolCode`: code mode does not nest.
+- A script can read docs too: `toolyard.getToolDocs(server="github",
+  tool="get_issue")`. It cannot call `executeToolCode`: code mode does not
+  nest.
 
 ## Approvals inside a script
 
@@ -156,14 +168,15 @@ them). Details: [Starlark](references/starlark.md),
 
 ## Output: echo and the call ledger
 
-- `echo: "full"` (default) repeats each tool answer as a `[TOOL] <tool> raw response: …` line.
-- `echo: "preview"` shows the first 500 bytes of each answer.
+- `echo: "full"` repeats each tool answer as a `[TOOL] <tool> raw response: …` line. The default for Starlark.
+- `echo: "preview"` shows the first 500 bytes of each answer. The default for a
+  JavaScript run that returns or prints something.
 - `echo: "none"` shows no answers, only failures (cut to 2 KiB).
 
 Tool echoes may use three quarters of the 1 MiB output; past that one line
 says the echo stopped, so your prints and result still fit. With `preview` or
-`none` (and always in JavaScript) the text's `Environment` block lists each
-call with its status and milliseconds.
+`none` (and always in JavaScript) the end of the text lists the calls with
+their status and milliseconds.
 
 Run statuses: `succeeded`, `failed`, `permission_required`, `deferred`,
 `outcome_unknown`. Error kinds include `script_error`, `tool_error`,
@@ -204,10 +217,10 @@ as busy. Full table: [limits](references/limits.md).
 - Tool results are the tool's `structuredContent`, else its text parsed as
   JSON, else the text. In Starlark use `r["key"]` or `r.get("key")`, not
   `r.key`.
-- Top-level `for`, `if` and `while` work in toolyard's Starlark, although the
-  `getToolDocs` header says to wrap loops in a function.
 - A Starlark script that hits a failed call stops there; nothing after it
   runs. Use `try_call` where a failure is expected.
+- A script still running after 45 seconds answers with a `job_id` and goes
+  on. Do not send it again: make the `next_call` in the answer (`jobs.wait`).
 - `busy`: no script slot came free in time (every slot taken, or your own
   per-agent cap reached). Wait a moment, then run again.
 

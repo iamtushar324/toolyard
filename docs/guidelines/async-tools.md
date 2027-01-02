@@ -11,6 +11,10 @@ A job is not a way around anything. It starts only once the call was
 admitted exactly as an inline call would be: access, policy, approval or a
 redeemed grant, identity forwarding and the audit rows all apply first.
 
+Any other call an agent makes itself is an ordinary, inline one, and its
+result is still not lost when it takes long: see
+[A call that outlives its client's wait](#a-call-that-outlives-its-clients-wait).
+
 ## 1. For administrators: marking tools async
 
 An administrator marks a whole upstream server, or single tools of it,
@@ -18,7 +22,7 @@ async. Each rule has a mode:
 
 | Mode | What a call does |
 |---|---|
-| `off` | Runs inline, as without async tools (the default). |
+| `off` | Runs inline, as without async tools (the default). Set on a tool itself, it also keeps the tool out of the [handover](#a-call-that-outlives-its-clients-wait). |
 | `always` | Answers with a job id at once. |
 | `after` | Runs inline, and answers with a job id only if it is still running after `after_ms` milliseconds (10 – 600000). A fast call answers as before and stores no job. |
 
@@ -52,20 +56,50 @@ run as a job on the agent's request (section 3).
 Any tool can also run as a job on the agent's own request (`jobs.start`,
 `POST /v1/jobs`, an MCP task), whatever its setting.
 
+### A call that outlives its client's wait
+
+An MCP client stops waiting for a tool call after a while; 60 seconds is
+common. The tool runs on, but its answer used to be lost with the
+connection, so the agent ran the work again. So a call an agent makes itself
+(a tool, `tools.execute` or `executeToolCode`) that still runs after **45
+seconds** is handed over: the agent gets a job id, the same call goes on, and
+toolyard keeps its result as it keeps a job's (7 days). It needs no setting,
+and nothing runs twice.
+
+- `-handover-after` (or `TOOLYARD_HANDOVER_AFTER`) is the wait, `45s` by
+  default. Keep it below the time your agents' clients wait. `0` turns the
+  handover off.
+- Until then the call is an inline call in every respect, and it stops when
+  its caller goes away. Once it is a job it keeps the same time limit
+  (`-upstream-call-timeout`, or a script's own clock), and only that,
+  `jobs.cancel` and the job limits stop it.
+- A tool an administrator set to `off` itself stays inline to the end. A
+  tool set to `always` or `after` follows its own rule.
+- Calls inside a script, jobs, MCP tasks, the REST API and the dashboard are
+  not handed over: they wait for the answer themselves.
+- When no job can be stored (the job budget is full, the server is
+  restarting), the call goes on inline.
+
 ## 2. For agents: what an async call returns
 
 ```json
 { "job_id": "job_3f…", "status": "queued", "tool": "BkCoreServices.backfill-amz-ads-reports",
   "poll": "jobs.status", "wait": "jobs.wait", "result": "jobs.result", "cancel": "jobs.cancel",
-  "next_steps_for_agent": { … } }
+  "next_call": { "tool": "tools.execute", "arguments": { "tool": "jobs.wait",
+    "arguments": { "job_id": "job_3f…", "timeout_seconds": 45 }, "_reason": "(your reason)" } },
+  "message": "…", "next_steps_for_agent": { … } }
 ```
+
+`next_call` is the whole next call, for an agent that sees only the six
+tools. An ordinary call that was handed over answers the same way; its
+`message` says that it still runs and that nothing is lost.
 
 The same is in the text content. **Do not call the tool again for the same
 work**: the job is already running. Then:
 
 | Tool | What it does |
 |---|---|
-| `jobs.wait {job_id \| job_ids[], mode?, timeout_seconds ≤ 60}` | Blocks until the job ends (or one/all of several), then returns its status and result. Call it again while it is still running. If toolyard cannot read the job state (a restart, a database error) it answers a retryable error (`status: unavailable`), never `unknown`: the job is not affected, so call `jobs.wait` again and do not start the work again. |
+| `jobs.wait {job_id \| job_ids[], mode?, timeout_seconds ≤ 60}` | Blocks until the job ends (or one/all of several), 45 seconds by default, then returns its status and result. Call it again while it is still running. If toolyard cannot read the job state (a restart, a database error) it answers a retryable error (`status: unavailable`), never `unknown`: the job is not affected, so call `jobs.wait` again and do not start the work again. |
 | `jobs.status {job_id}` | Never blocks: status, last progress, and the result once it ended (results up to 256 KiB; larger ones only through `jobs.result`). |
 | `jobs.result {job_id}` | The tool's result exactly as the tool returned it (content, structured content, `isError`). While the job runs it answers with the status. |
 | `jobs.cancel {job_id}` | Cancels it: a queued job never runs; a running call is interrupted, but **a write may already have taken effect**, so check the target before calling the tool again. |

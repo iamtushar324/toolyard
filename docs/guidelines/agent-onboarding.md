@@ -86,10 +86,10 @@ first: `toolyard/toolyard-basics` and `toolyard/toolyard-permissions-and-inbox`
 (with `references/request-fields.md`).
 
 > FIND: call `tools.search` (each result's `run` says whether it runs now,
-> needs approval or is blocked, and its `input_schema` gives the
-> parameters). RUN ONE CALL: `tools.execute`. SEVERAL CALLS, LOOPS OR
-> RESULT FILTERING: `executeToolCode`. READ: `getToolDocs` only when the
-> schema is unclear. PERMISSIONS: `inbox.request` is the one way to get
+> needs approval or is blocked, its `params` are the parameters, and its
+> `note` is the admin's). RUN ONE CALL: `tools.execute`. SEVERAL CALLS, LOOPS
+> OR RESULT FILTERING: `executeToolCode`. READ: `getToolDocs` only when the
+> params are unclear. PERMISSIONS: `inbox.request` is the one way to get
 > permission. Plan the round first, then send ONE `inbox.request` with every
 > restricted call and every question you have for your owner; start another
 > round only for what the answers open (call `inbox.guide` first …). In a

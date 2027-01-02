@@ -18,8 +18,12 @@ grant, identity forwarding and audit all come first.
 
 ## When to use
 
-- A call answered with a `job_id` instead of its result.
-- A tool is slow, or a direct call timed out: run it with `jobs.start`.
+- A call answered with a `job_id` instead of its result. Any call you make
+  that still runs after 45 seconds does (your administrator can change that):
+  it goes on, and toolyard keeps its result.
+- A tool is slow: run it with `jobs.start`.
+- A call was cut off before it answered: look for it with `jobs.list` before
+  you call the tool again.
 - You want several slow calls to run while you do other work.
 - A job ended `failed`, `cancelled` or `outcome_unknown` and you must decide
   what to do next.
@@ -36,6 +40,9 @@ An administrator marks upstream servers, or single tools, async:
   N ms becomes a job. The same tool can answer inline once and with a job
   the next time, so always check the shape of the answer.
 
+A tool with no such setting answers inline, unless the call still runs after
+45 seconds: then you get a job id for the same call.
+
 `servers.list` shows each server's `async` setting. Any tool can also run as
 a job on your own request (`jobs.start`), whatever its setting.
 
@@ -44,11 +51,12 @@ An async answer looks like this (also summarised in the text content):
 ```json
 {"job_id": "job_3f…", "status": "queued", "tool": "reports.build-monthly",
  "poll": "jobs.status", "wait": "jobs.wait", "result": "jobs.result", "cancel": "jobs.cancel",
+ "next_call": {"tool": "tools.execute", "arguments": {"tool": "jobs.wait", "arguments": {"job_id": "job_3f…", "timeout_seconds": 45}, "_reason": "(your reason)"}},
  "next_steps_for_agent": {"…": "…"},
  "message": "The call runs as an async job. Do not call the tool again for the same work: …"}
 ```
 
-Its `_meta` carries `toolyard.job: true` and `toolyard.job_id`.
+Make `next_call` as it is, with your own reason. Its `_meta` carries `toolyard.job: true` and `toolyard.job_id`.
 
 ## Recipe
 
@@ -61,11 +69,12 @@ Its `_meta` carries `toolyard.job: true` and `toolyard.job_id`.
 
 2. You get a `job_id`. **Do not call the tool again for the same work**: the
    job is already running.
-3. Block on it, up to 60 seconds per call, and call again while it runs:
+3. Block on it, 45 seconds per call (at most 60, when many clients give up),
+   and call again while it runs:
 
    ```text
    jobs.wait
-   {"job_id": "job_3f…", "timeout_seconds": 60, "_reason": "Wait for the September report job to finish before summarising it"}
+   {"job_id": "job_3f…", "timeout_seconds": 45, "_reason": "Wait for the September report job to finish before summarising it"}
    ```
 
    Or end your turn and check later with `jobs.status`, or let a callback
@@ -80,7 +89,7 @@ Its `_meta` carries `toolyard.job: true` and `toolyard.job_id`.
 | Tool | Arguments | What it does |
 |---|---|---|
 | `jobs.start` | `tool` (catalog name), `arguments`, `callback_ref?` | Runs any tool you may call as a job; same rules as a direct call. A `_reason` inside `arguments` wins; else this call's is used. Its own `_callback_ref` works as `callback_ref`. |
-| `jobs.wait` | `job_id` or `job_ids` (up to 32), `mode?` (`all` default, `any`), `timeout_seconds?` (1 to 60, default 60) | Blocks until the job ends (or one or all of several), then returns status and result. `timed_out: true` means it is still running. |
+| `jobs.wait` | `job_id` or `job_ids` (up to 32), `mode?` (`all` default, `any`), `timeout_seconds?` (1 to 60, default 45) | Blocks until the job ends (or one or all of several), then returns status and result. `timed_out: true` means it is still running. |
 | `jobs.status` | `job_id` | Never blocks: status, last progress, error, and the result once ended (up to 256 KiB). |
 | `jobs.result` | `job_id` | The tool's result exactly as returned (content, structured content, `isError`). While the job runs it answers the status. |
 | `jobs.cancel` | `job_id` | A queued job never runs. A running call is interrupted, but a write may already have taken effect. A job that already ended is unchanged. |
