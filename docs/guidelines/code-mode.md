@@ -65,8 +65,7 @@ can only fail stops the program there:
 
 - a server or a tool that does not exist (the answer names the closest ones);
 - a required parameter that is missing;
-- a value of the wrong kind, such as an object where the tool takes a string;
-- a parameter the tool does not have, where its schema allows no others.
+- a value of the wrong kind, such as an object where the tool takes a string.
 
 The answer lists every such mistake with its line and the parameters the
 tool takes, and **nothing has run**, so you can correct the program and send
@@ -83,9 +82,10 @@ the script has 2 mistakes, found before its first tool call: no tool was called
 What the check cannot read for certain it lets run: arguments in a variable,
 a spread, a value from an earlier call. So does a mistake the program handles
 itself (`tools.tryCall`, `try_call`, a `catch`, a test such as
-`if (tools.Linear.x)`), and a parameter in another spelling (`spreadsheet_id`
-for `spreadsheetId`), which some servers take. When such a program then
-fails, the answer adds what the check saw under "Also seen in the script".
+`if (tools.Linear.x)`), a parameter the tool does not name, which many servers
+ignore, and one in another spelling (`spreadsheet_id` for `spreadsheetId`),
+which some servers take. When such a program then fails, the answer adds what
+the check saw under "Also seen in the script".
 
 A call that fails because of its arguments also comes back with the
 parameters the tool takes, and with the administrator's

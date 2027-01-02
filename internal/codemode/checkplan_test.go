@@ -11,7 +11,7 @@ import (
 )
 
 // newPlanFake is a gateway with the shapes the check reads: a tool with
-// nested arguments, one that refuses unknown parameters, and names agents
+// nested arguments, one with a single optional parameter, and names agents
 // spell in several ways. Every call works.
 func newPlanFake() *fakeCaller {
 	f := &fakeCaller{handlers: map[string]func(map[string]any) (*mcp.CallToolResult, error){}}
@@ -20,7 +20,7 @@ func newPlanFake() *fakeCaller {
 	}}
 	f.tools = []Tool{
 		{Server: "demo", Name: "get", Target: "demo.get", Properties: map[string]any{}, ReasonField: "_reason"},
-		{Server: "demo", Name: "strict", Target: "demo.strict", Properties: map[string]any{"a": prop("string", "")}, Closed: true, ReasonField: "_reason"},
+		{Server: "demo", Name: "one", Target: "demo.one", Properties: map[string]any{"a": prop("string", "")}, ReasonField: "_reason"},
 		{Server: "Tracker", Name: "ListIssues", Target: "Tracker.ListIssues", ReasonField: "_reason", ServerNote: "Ids are keys.",
 			Properties: map[string]any{"team": prop("string", "The team's key"), "limit": prop("integer", ""), "filter": map[string]any{"type": "object"}}},
 		{Server: "Tracker", Name: "QueryIssue", Target: "Tracker.QueryIssue", ReasonField: "_reason", ServerNote: "Ids are keys.", Note: "One call takes many issues.",
@@ -52,8 +52,6 @@ func TestPlanRefusesBeforeTheFirstCall(t *testing.T) {
 			[]string{"the required parameter issues[0].id is missing"}},
 		{"starlark wrong kind inside", "demo.get()\nresult = Tracker.QueryIssue(issues=[\"ABC-1\"])",
 			[]string{"issues[0] must be an object, and the script passes a string"}},
-		{"starlark closed schema", "demo.get()\nresult = demo.strict(b=1)",
-			[]string{"demo.strict: there is no parameter b", "demo.strict takes { a?: string }"}},
 		{"starlark object for text", "demo.get()\nresult = Tracker.ListIssues(team={\"key\": \"ABC\"})",
 			[]string{"team must be a string, and the script passes an object: send it as JSON text, with json.encode(...)"}},
 		{"starlark try_call of a missing member", "demo.get()\nresult = try_call(Tracker.nope, id=1)",
@@ -109,7 +107,8 @@ func TestPlanLetsTheRestRun(t *testing.T) {
 		{"starlark comment and string", "# Tracker.nope()\nresult = [\"Tracker.nope()\", demo.get()]", 1},
 		{"starlark null for optional", "result = Tracker.ListIssues(team=None, limit=5)", 1},
 		{"starlark text for an object", "result = Tracker.ListIssues(filter=\"{}\")", 1},
-		{"starlark unknown parameter, open schema", "result = Tracker.ListIssues(teem=\"ABC\")", 1},
+		{"starlark unknown parameter", "result = [Tracker.ListIssues(teem=\"ABC\"), demo.one(b=1)]", 2},
+		{"starlark switched off", "a = Tracker.nope() if False else 1\nif False:\n  Tracker.QueryIssue()\nif True:\n  demo.get()\nelse:\n  Tracker.gone()\nresult = a", 1},
 		{"javascript try", "try { await tools.Tracker.nope({}); } catch (e) { console.log(\"caught\"); }\nreturn await tools.demo.get({});", 1},
 		{"javascript handler", "await tools.Tracker.QueryIssue({}).catch(() => 0);\nreturn await tools.demo.get({});", 2},
 		{"javascript tryCall", "await tools.tryCall(\"Tracker.nope\", {});\nreturn await tools.demo.get({});", 1},

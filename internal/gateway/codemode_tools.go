@@ -455,7 +455,6 @@ func (c codeModeCaller) Tools(ctx context.Context) []codemode.Tool {
 		server, name := codeModeName(e)
 		props, required := codeModeSchema(e)
 		note, guide := g.guidanceFor(e)
-		closed, known := e.tool.InputSchema.AdditionalProperties.(bool)
 		out = append(out, codemode.Tool{
 			Server:       server,
 			Name:         name,
@@ -466,7 +465,6 @@ func (c codeModeCaller) Tools(ctx context.Context) []codemode.Tool {
 			Defs:         e.tool.InputSchema.Defs,
 			OutputSchema: outputSchemaOf(e.tool),
 			ReasonField:  e.reasonField,
-			Closed:       known && !closed,
 			Note:         note,
 			ServerNote:   guide.Note,
 		})

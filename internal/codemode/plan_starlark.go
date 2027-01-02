@@ -52,12 +52,34 @@ func starlarkPlan(f *syntax.File, servers map[string]bool) []plannedCall {
 		}
 		return dot, id.Name
 	}
+	// unused are the parts a literal False or True switches off.
+	unused := map[syntax.Node]bool{}
+	branches := func(cond syntax.Expr, yes, no []syntax.Node) {
+		id, ok := unparen(cond).(*syntax.Ident)
+		if !ok || (id.Name != "True" && id.Name != "False") {
+			return
+		}
+		off := yes
+		if id.Name == "True" {
+			off = no
+		}
+		for _, n := range off {
+			unused[n] = true
+		}
+	}
 	line := func(n syntax.Node) int {
 		start, _ := n.Span()
 		return int(start.Line)
 	}
 	syntax.Walk(f, func(n syntax.Node) bool {
+		if n != nil && unused[n] {
+			return false
+		}
 		switch n := n.(type) {
+		case *syntax.CondExpr:
+			branches(n.Cond, []syntax.Node{n.True}, []syntax.Node{n.False})
+		case *syntax.IfStmt:
+			branches(n.Cond, nodes(n.True), nodes(n.False))
 		case *syntax.CallExpr:
 			if dot, srv := serverOf(n.Fn); dot != nil {
 				done[dot] = true
@@ -89,6 +111,14 @@ func starlarkPlan(f *syntax.File, servers map[string]bool) []plannedCall {
 		return true
 	})
 	return plan
+}
+
+func nodes(stmts []syntax.Stmt) []syntax.Node {
+	out := make([]syntax.Node, len(stmts))
+	for i, s := range stmts {
+		out[i] = s
+	}
+	return out
 }
 
 func unparen(e syntax.Expr) syntax.Expr {

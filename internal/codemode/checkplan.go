@@ -20,9 +20,11 @@ import (
 //
 // A problem is certain when the call, as written, can only fail and the
 // script does not catch it: those refuse the script. Anything less (a
-// failure the script catches, an unknown parameter where the schema does
-// not forbid more, a string where an object belongs, which some servers
-// parse) never stops a script; it is shown only when the run fails.
+// failure the script catches, an unknown parameter, a string where an object
+// belongs, which some servers parse) never stops a script; it is shown only
+// when the run fails. An unknown parameter is never certain, whatever the
+// schema says: common MCP servers publish "additionalProperties": false and
+// then drop what they do not know.
 
 const (
 	// maxPlannedCalls caps the calls one plan carries; later ones are not
@@ -182,9 +184,6 @@ func (c *catalog) problems(call plannedCall, js bool) []planProblem {
 		return nil
 	}
 	schema := map[string]any{"type": "object", "properties": b.tool.Properties, "required": toAnySlice(b.tool.Required)}
-	if b.tool.Closed {
-		schema["additionalProperties"] = false
-	}
 	ck := shapeCheck{defs: b.tool.Defs, js: js}
 	ck.object("", *call.Args, schema, 0)
 	if len(ck.found) == 0 {
@@ -226,8 +225,8 @@ func (c *shapeCheck) add(certain bool, format string, args ...any) {
 }
 
 // object checks an object's fields: required ones present, known ones of
-// the right kind, unknown ones refused only where the schema is closed.
-// path is "" for the arguments themselves.
+// the right kind, unknown ones noted. path is "" for the arguments
+// themselves.
 func (c *shapeCheck) object(path string, sh shape, schema map[string]any, depth int) {
 	props, _ := schema["properties"].(map[string]any)
 	prefix := ""
@@ -270,10 +269,6 @@ func (c *shapeCheck) object(path string, sh shape, schema map[string]any, depth 
 			c.add(true, "the required parameters %s are missing", strings.Join(missing, ", "))
 		}
 	}
-	closed := false
-	if b, ok := schema["additionalProperties"].(bool); ok && !b {
-		closed = true
-	}
 	names := make([]string, 0, len(sh.F))
 	for name := range sh.F {
 		names = append(names, name)
@@ -286,12 +281,12 @@ func (c *shapeCheck) object(path string, sh shape, schema map[string]any, depth 
 			c.value(prefix+name, sh.F[name], prop, depth+1)
 		case path == "" && strings.HasPrefix(name, "_"):
 			// The gateway's own fields: _reason, _grant and the rest.
-		case len(props) == 0 && !closed:
+		case len(props) == 0:
 			// The schema says nothing about its fields.
 		case spelled[name] != "":
 			c.add(false, "there is no parameter %s: it is spelled %s", prefix+name, spelled[name])
 		default:
-			c.add(closed, "there is no parameter %s", prefix+name)
+			c.add(false, "there is no parameter %s", prefix+name)
 		}
 	}
 }
