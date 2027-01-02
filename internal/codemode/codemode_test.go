@@ -201,7 +201,7 @@ func TestServerIdentifiers(t *testing.T) {
 	}
 
 	text, failed := rt.ExecuteToolCode(ctx, "result = [BkCoreServices.ping()[\"from\"], bk_core.ping()[\"from\"], _9lives.ping()[\"from\"], load_.ping()[\"from\"]]", "")
-	if failed || !strings.Contains(text, "Available server keys: BkCoreServices, _9lives, bk_core, load_") ||
+	if failed || strings.Contains(text, "Available server keys") ||
 		!strings.Contains(text, "[TOOL] bk_core.ping raw response:") || !strings.Contains(text, `"9lives"`) {
 		t.Fatalf("calls through sanitised identifiers (failed=%v):\n%s", failed, text)
 	}
@@ -583,8 +583,9 @@ func TestLongEnumIsListedOnceAndShort(t *testing.T) {
 			t.Errorf("docs missing %q:\n%s", want, doc)
 		}
 	}
-	if n := strings.Count(doc, `"action_000"`); n != 1 {
-		t.Errorf("first enum value printed %d times, want once:\n%s", n, doc)
+	// Once in the list, once as the value the JavaScript example passes.
+	if n := strings.Count(doc, `"action_000"`); n != 2 || !strings.Contains(doc, `tools.BkT3.t3_ui_call({ action: "action_000" })`) {
+		t.Errorf("first enum value printed %d times, want twice:\n%s", n, doc)
 	}
 	if strings.Contains(doc, "action_020") {
 		t.Errorf("docs list more than %d values:\n%s", enumShown, doc)
@@ -746,20 +747,7 @@ var multiCallWant = strings.Join([]string{
 	`[TOOL] memory.get raw response: "plain text, not json"`,
 	"",
 	"Execution completed successfully.",
-	"Return value: {",
-	`  "id": "ols-us",`,
-	`  "ids": [`,
-	`    "vai-us",`,
-	`    "ols-us"`,
-	`  ],`,
-	`  "n": 12345678901234567,`,
-	`  "note": "plain text, not json",`,
-	`  "seller": "A1B2"`,
-	"}",
-	"",
-	"Environment:",
-	"  Available server keys: BkCoreServices, memory",
-	"Note: This is a Starlark (Python subset) environment. Use MCP tools for external interactions.",
+	`Return value: {"id": "ols-us", "ids": ["vai-us", "ols-us"], "n": 12345678901234567, "note": "plain text, not json", "seller": "A1B2"}`,
 }, "\n")
 
 func TestExecuteMultiCallScript(t *testing.T) {
@@ -795,7 +783,7 @@ func TestExecuteReturnValueOnlyAndNoData(t *testing.T) {
 	rt := inProcess(newFake(), Limits{})
 	ctx := context.Background()
 	text, failed := rt.ExecuteToolCode(ctx, `result = [1, 2.5, None, True, "s", {"k": (1, 2)}]`, "")
-	if failed || text != "Execution completed successfully.\nReturn value: [\n  1,\n  2.5,\n  null,\n  true,\n  \"s\",\n  {\n    \"k\": [\n      1,\n      2\n    ]\n  }\n]\n\nEnvironment:\n  Available server keys: BkCoreServices, memory\nNote: This is a Starlark (Python subset) environment. Use MCP tools for external interactions." {
+	if failed || text != "Execution completed successfully.\nReturn value: [1, 2.5, null, true, \"s\", {\"k\": [1, 2]}]" {
 		t.Fatalf("return only (failed=%v):\n%s", failed, text)
 	}
 	text, failed = rt.ExecuteToolCode(ctx, `x = 1`, "")
@@ -854,7 +842,7 @@ result = d["missing"]
 		t.Fatalf("undefined server:\n%s", text)
 	}
 	text, _ = rt.ExecuteToolCode(context.Background(), `result = BkCoreServices.nope()`, "")
-	if !strings.Contains(text, "has no .nope") || !strings.Contains(text, "You're trying to access an attribute that doesn't exist.") {
+	if !strings.Contains(text, "found before its first tool call: no tool was called") || !strings.Contains(text, `line 1: BkCoreServices has no tool "nope"`) {
 		t.Fatalf("unknown tool:\n%s", text)
 	}
 	text, _ = rt.ExecuteToolCode(context.Background(), `result = BkCoreServices.get_client("vai-us")`, "")
@@ -1130,7 +1118,7 @@ func TestConversions(t *testing.T) {
 	// Round trip: Starlark -> Go -> JSON keeps ints exact and sets as lists.
 	rt := inProcess(newFake(), Limits{})
 	text, failed := rt.ExecuteToolCode(context.Background(), `result = {"big": 12345678901234567890, "set": sorted(set([3, 1])), "f": 1.5, "t": (1, "a")}`, "")
-	if failed || !strings.Contains(text, `"big": 12345678901234567890`) || !strings.Contains(text, "\"set\": [\n    1,\n    3\n  ]") {
+	if failed || !strings.Contains(text, `"big": 12345678901234567890`) || !strings.Contains(text, `"set": [1, 3]`) {
 		t.Fatalf("round trip:\n%s", text)
 	}
 }

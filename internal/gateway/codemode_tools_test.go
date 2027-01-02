@@ -96,9 +96,10 @@ func TestCodeModeListingIsScopedToCaller(t *testing.T) {
 			t.Errorf("member listing missing %q:\n%s", want, member)
 		}
 	}
-	// (The header comments name the code-mode tools; a bound one would be
-	// a lowercased tools_… file.)
-	for _, leak := range []string{"beta", "memory", "  tools/", "  inbox/", "tools.search", "listtoolfiles", "readtoolfile", "gettooldocs", "executetoolcode", "fixture"} {
+	// (A script may list and read stubs, but not start another script; the
+	// header comments name executeToolCode, a bound one would be a
+	// lowercased file.)
+	for _, leak := range []string{"beta", "memory", "  tools/", "  inbox/", "tools.search", "executetoolcode", "fixture"} {
 		if strings.Contains(member, leak) {
 			t.Errorf("member listing leaks %q:\n%s", leak, member)
 		}
@@ -213,7 +214,7 @@ func TestCodeModeNestedCallsRouteViaCodeModeWithReason(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("script failed:\n%s", textOf(res))
 	}
-	if !strings.Contains(textOf(res), "Print output:\n[TOOL] alpha.get_status raw response: \"ran\"\n\nExecution completed successfully.\nReturn value: {\n  \"status\": \"ran\"\n}") {
+	if !strings.Contains(textOf(res), "Print output:\n[TOOL] alpha.get_status raw response: \"ran\"\n\nExecution completed successfully.\nReturn value: {\"status\": \"ran\"}") {
 		t.Fatalf("output:\n%s", textOf(res))
 	}
 	if f.calls.Load() != 1 {
@@ -543,7 +544,7 @@ func TestCodeModeReplaysBifrostSkillSnippets(t *testing.T) {
 		if !reflect.DeepEqual(rec.argsOf(0), map[string]any{"queryId": "get-child-asins", "parameters": map[string]any{"accountId": "ols-us"}}) {
 			t.Fatalf("args = %v", rec.argsOf(0))
 		}
-		if !strings.Contains(out, "Return value: [\n  {\n    \"child_asin\": \"B0001\"") {
+		if !strings.Contains(out, "Return value: [{\"child_asin\": \"B0001\"") {
 			t.Fatalf("output:\n%s", out)
 		}
 	})

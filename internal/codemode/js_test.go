@@ -128,7 +128,7 @@ func TestJavaScriptAcceptanceScript(t *testing.T) {
 			t.Fatalf("script failed:\n%s", out.Text)
 		}
 		for _, want := range []string{"Print output:\n[TOOL] demo.read raw response: ", "\nheld: permission_required false\n", `"status": "permission_required"`,
-			`"facts": [`, "Note: This is a JavaScript (QuickJS) environment", "  Tool calls: 8\n    1. demo.read succeeded "} {
+			`"facts": [`, "  Tool calls: 8\n    1. demo.read succeeded "} {
 			if !strings.Contains(out.Text, want) {
 				t.Errorf("output missing %q:\n%s", want, out.Text)
 			}
@@ -216,8 +216,9 @@ func TestJavaScriptErrors(t *testing.T) {
 		{"return undefinedThing + 1;", []string{"Execution runtime error:", "ReferenceError", "is not defined", "A name is not defined"}},
 		{"throw new Error('boom');", []string{"Error: boom"}},
 		{"throw { code: 7 };", []string{`Uncaught {"code":7}`}},
-		{"await tools.nope.x({});", []string{"Execution runtime error:", "TypeError"}},
-		{`await tools.call("demo.missing", {});`, []string{`no tool "demo.missing"`}},
+		{"await tools.nope.x({});", []string{"Execution runtime error:", "no tool was called", `line 1: there is no server "nope"`}},
+		{`await tools.call("demo.missing", {});`, []string{"no tool was called", `line 1: demo has no tool "missing"`}},
+		{`const name = ["miss", "ing"].join(""); await tools.demo[name]({});`, []string{`demo has no tool "missing"`}},
 		{"return tools.demo.read('not an object');", []string{"tool arguments must be an object"}},
 		{"await new Promise(() => {});", []string{"never settled"}},
 		{"Promise.reject(new Error('lost'));\nawait tools.demo.read({ q: 'x' });", []string{"Possibly unhandled promise rejection", "lost"}},
@@ -345,7 +346,7 @@ result = len(r["blob"])`
 	}
 	none := rt.Execute(ctx, starlark, ExecOptions{Echo: EchoNone})
 	if none.Failed || len(none.Text) >= 5<<10 || strings.Contains(none.Text, "[TOOL]") ||
-		!strings.Contains(none.Text, "Return value: 200000") || !strings.Contains(none.Text, "  Tool calls: 1\n    1. demo.big succeeded ") {
+		!strings.Contains(none.Text, "Return value: 200000") || !strings.Contains(none.Text, "  Tool calls: 1, all succeeded (") || !strings.Contains(none.Text, "demo.big") {
 		t.Fatalf("echo none (len %d):\n%s", len(none.Text), none.Text)
 	}
 	preview := rt.Execute(ctx, starlark, ExecOptions{Echo: EchoPreview})
@@ -418,7 +419,7 @@ result = {"held": held["status"], "ok": ok["result"]["q"], "many": [m["ok"] for 
 		// An unknown tool named to try_call is data, not an abort.
 		out = rt.Execute(context.Background(), `r = try_call("demo.nope", {})
 result = r`, ExecOptions{})
-		if out.Failed || !strings.Contains(out.Text, `"ok": false`) || !strings.Contains(out.Text, `no tool \"demo.nope\"`) {
+		if out.Failed || !strings.Contains(out.Text, `"ok": false`) || !strings.Contains(out.Text, `demo has no tool \"nope\"`) {
 			t.Fatalf("unknown tool via try_call:\n%s", out.Text)
 		}
 	})

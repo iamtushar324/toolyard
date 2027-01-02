@@ -27,7 +27,7 @@ func TestCodeModeForwardsIdentityOnNestedCalls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.IsError || !strings.Contains(text(res), "Return value: {\n  \"ran_as\": \"vk-alice-secret\"\n}") {
+	if res.IsError || !strings.Contains(text(res), "Return value: {\"ran_as\": \"vk-alice-secret\"}") {
 		t.Fatalf("alice's script (isError=%v):\n%s", res.IsError, text(res))
 	}
 	if calls := up.assertOnlyToolCallsCarryKey(t); len(calls) != 1 || calls[0] != "vk-alice-secret" {

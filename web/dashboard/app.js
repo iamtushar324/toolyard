@@ -3506,11 +3506,15 @@ function openServerEdit(s) {
     asyncMode: (s.async && s.async.mode) || 'off',
     asyncAfter: (s.async && s.async.after_ms) || 5000,
     asyncTools: asyncToolsAsText(s.async && s.async.tools),
+    note: (s.guidance && s.guidance.note) || '',
+    preferred: !!(s.guidance && s.guidance.preferred),
+    toolNotes: toolNotesAsText(s.guidance && s.guidance.tools),
     error: '',
     saving: false,
   };
   m.orig = { url: m.url, headersText: m.headersText, identityOn: m.identityOn, header: m.header, register: m.register, auth_mode: m.auth_mode, enabled: m.enabled, description: m.description,
-    asyncMode: m.asyncMode, asyncAfter: m.asyncAfter, asyncTools: m.asyncTools };
+    asyncMode: m.asyncMode, asyncAfter: m.asyncAfter, asyncTools: m.asyncTools,
+    note: m.note, preferred: m.preferred, toolNotes: m.toolNotes };
   state.serverEditModal = m;
   render();
 }
@@ -3563,12 +3567,19 @@ async function saveServerEdit() {
   const asyncOut = serverAsyncBody(m);
   if (asyncOut.error) { m.error = asyncOut.error; render(); return; }
   const asyncChanged = m.asyncMode !== m.orig.asyncMode || String(m.asyncAfter) !== String(m.orig.asyncAfter) || m.asyncTools !== m.orig.asyncTools;
-  if (!Object.keys(body).length && !asyncChanged) { state.serverEditModal = null; toast('No changes'); render(); return; }
+  const notesOut = serverGuidanceBody(m);
+  if (notesOut.error) { m.error = notesOut.error; render(); return; }
+  const notesChanged = m.note !== m.orig.note || m.preferred !== m.orig.preferred || m.toolNotes !== m.orig.toolNotes;
+  if (!Object.keys(body).length && !asyncChanged && !notesChanged) { state.serverEditModal = null; toast('No changes'); render(); return; }
   m.saving = true; m.error = ''; render();
   try {
     // The async setting never reconnects the server (PUT .../async).
     if (asyncChanged) {
       await api('/v1/servers/' + encodeURIComponent(m.name) + '/async', { method: 'PUT', body: asyncOut.body });
+    }
+    // Nor do the notes for agents (PUT .../guidance).
+    if (notesChanged) {
+      await api('/v1/servers/' + encodeURIComponent(m.name) + '/guidance', { method: 'PUT', body: notesOut.body });
     }
     // 200 is the masked server; 202 is { server, warning } when the row was
     // saved but the reconnect failed.
@@ -3670,6 +3681,77 @@ function asyncFields(m) {
   );
 }
 
+// ---- notes for agents (PUT /v1/servers/{name}/guidance) ----
+
+const GUIDANCE_NOTE_MAX = 400;
+
+// toolNotesAsText renders the per-tool notes one per line: "tool: note".
+function toolNotesAsText(tools) {
+  return Object.entries(tools || {})
+    .map(([name, note]) => name + ': ' + String(note).replace(/\s+/g, ' '))
+    .join('\n');
+}
+
+// parseToolNotes reads the per-tool notes box; { error } when a line is not
+// "tool_name: note". A note may hold a colon, a tool's name may not: split
+// at the first.
+function parseToolNotes(text) {
+  const tools = {};
+  for (const raw of String(text || '').split('\n')) {
+    const line = raw.trim();
+    if (!line) continue;
+    const i = line.indexOf(':');
+    const name = i > 0 ? line.slice(0, i).trim() : '';
+    const note = i > 0 ? line.slice(i + 1).trim() : '';
+    if (!name || !note || /\s/.test(name)) return { error: `The tool note "${line}" must look like "tool_name: what agents should know".` };
+    if (tools[name] !== undefined) return { error: `${name} has two notes. Put them on one line.` };
+    if (note.length > GUIDANCE_NOTE_MAX) return { error: `The note on ${name} must be at most ${GUIDANCE_NOTE_MAX} characters.` };
+    tools[name] = note;
+  }
+  return { tools };
+}
+
+// serverGuidanceBody is the PUT /v1/servers/{name}/guidance body.
+function serverGuidanceBody(m) {
+  const note = m.note.trim();
+  if (note.length > GUIDANCE_NOTE_MAX) return { error: `The note for agents must be at most ${GUIDANCE_NOTE_MAX} characters.` };
+  const parsed = parseToolNotes(m.toolNotes);
+  if (parsed.error) return { error: parsed.error };
+  const body = {};
+  if (note) body.note = note;
+  if (m.preferred) body.preferred = true;
+  if (Object.keys(parsed.tools).length) body.tools = parsed.tools;
+  return { body };
+}
+
+// guidanceFields is the edit form's notes for agents, bound to m.note,
+// m.preferred and m.toolNotes.
+function guidanceFields(m) {
+  return el('div', { class: 'guidance-fields' },
+    el('label', {},
+      el('div', { class: 'meta' }, 'Note for agents: the rule they would otherwise learn from an error. They see it in search results and when a call fails. Advice only: to stop a call, use a policy.'),
+      el('textarea', {
+        id: 'srv-edit-note', maxlength: String(GUIDANCE_NOTE_MAX), placeholder: 'Use this server for all writes. Ids are keys like ABC-12.', value: m.note,
+        on: { input: (e) => { m.note = e.target.value; } },
+      }),
+    ),
+    el('label', { class: 'check-row' },
+      el('input', {
+        type: 'checkbox', id: 'srv-edit-preferred', checked: m.preferred,
+        on: { change: (e) => { m.preferred = e.target.checked; } },
+      }),
+      el('span', {}, 'Use this server first when another server has the same tools'),
+    ),
+    el('label', {},
+      el('div', { class: 'meta' }, 'Notes on single tools, one per line: tool_name: note'),
+      el('textarea', {
+        id: 'srv-edit-tool-notes', placeholder: 'list_issues: filter by team, or the answer is cut at 50 rows', value: m.toolNotes,
+        on: { input: (e) => { m.toolNotes = e.target.value; } },
+      }),
+    ),
+  );
+}
+
 // oauthResetNote is a banner that stays until dismissed (a toast fades):
 // the server must be authorised again before its tools work.
 function oauthResetNote(name, warning) {
@@ -3716,6 +3798,7 @@ function renderServerEditModal() {
           on: { input: (e) => { m.description = e.target.value; } },
         }),
       ),
+      guidanceFields(m),
       asyncFields(m),
       el('label', { class: 'check-row' },
         el('input', {

@@ -100,7 +100,7 @@ func (a alphaFirst) Rank(_ context.Context, tools []toolsearch.Tool, _ string) (
 func TestToolsSearchUsesTheRanker(t *testing.T) {
 	f := newAccessFixture(t, nil)
 	f.gw.SetToolSearch(toolsearch.New(toolsearch.Options{Semantic: alphaFirst{}}))
-	body := searchBody(t, f, map[string]any{"query": "check the state of alpha"})
+	body := searchBody(t, f, map[string]any{"query": "check the state of alpha", "detail": "summary"})
 	results := body["results"].([]any)
 	if body["mode"] != "semantic" || body["ranked_by"] != toolsearch.RankedJev || body["fallback"] != "" || len(results) != 2 {
 		t.Fatalf("ranker: %v %v %v %v", body["mode"], body["ranked_by"], body["fallback"], results)

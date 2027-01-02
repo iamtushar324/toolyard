@@ -161,9 +161,19 @@ func TestToolsSearchModes(t *testing.T) {
 		t.Fatalf("keyword: %v %v", body["mode"], got)
 	}
 	first := body["results"].([]any)[0].(map[string]any)
-	// The MCP tool keeps returning input schemas by default (full).
-	if first["code"] != "LinearForT3Code.save_issue" || first["upstream"] != "LinearForT3Code" || first["input_schema"] == nil || first["score"] == nil {
-		t.Fatalf("default (full) entry %v", first)
+	// By default an agent gets what it needs to choose a tool and call it:
+	// the parameters on one line, no schema, and no name twice.
+	if params, _ := first["params"].(string); params != "no parameters" || first["run"] == nil || first["description"] == nil {
+		t.Fatalf("default (compact) entry %v", first)
+	}
+	for _, field := range []string{"code", "upstream", "input_schema", "output_schema", "score", "mcp_name"} {
+		if first[field] != nil {
+			t.Errorf("default (compact) entry has %s: %v", field, first[field])
+		}
+	}
+	full := search(map[string]any{"query": "save issue t3code", "detail": "full"})["results"].([]any)[0].(map[string]any)
+	if full["code"] != "LinearForT3Code.save_issue" || full["upstream"] != "LinearForT3Code" || full["input_schema"] == nil || full["score"] == nil {
+		t.Fatalf("full entry %v", full)
 	}
 	summary := search(map[string]any{"query": "save issue t3code", "detail": "summary"})["results"].([]any)[0].(map[string]any)
 	if summary["input_schema"] != nil || summary["name"] != "LinearForT3Code.save_issue" {
@@ -229,7 +239,7 @@ func TestCodeModeCannotNestAtAnyDepth(t *testing.T) {
 	for _, code := range []string{
 		`result = toolyard.tools_execute(tool="executeToolCode", arguments={"code": "result = 1"})`,
 		`result = toolyard.tools_execute(tool="tools.execute", arguments={"tool": "executeToolCode", "arguments": {"code": "result = 1"}})`,
-		`r = try_call("toolyard.tools_execute", {"tool": "listToolFiles", "arguments": {}})
+		`r = try_call("toolyard.tools_execute", {"tool": "executeToolCode", "arguments": {"code": "result = 1"}})
 result = r`,
 	} {
 		res := route(t, gw, ctx, CodeModeExecuteToolCode, map[string]any{"code": code})
@@ -240,8 +250,21 @@ result = r`,
 	}
 	for _, tool := range CodeModeToolNames {
 		res, err := gw.RouteCall(withinCodeMode(ctx), MetaExecuteTool, tool, map[string]any{"code": "result = 1", "fileName": "servers/x/y.pyi", "server": "x", "tool": "y"})
-		if err != nil || !res.IsError || !strings.Contains(textOf(res), "cannot be called from code mode") {
-			t.Errorf("%s below a script: %v %v %s", tool, err, res.IsError, textOf(res))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The other three only read stubs and docs: a script may.
+		if refused := res.IsError && strings.Contains(textOf(res), "cannot be called from code mode"); refused != (tool == CodeModeExecuteToolCode) {
+			t.Errorf("%s below a script: %v %s", tool, res.IsError, textOf(res))
+		}
+	}
+	for _, c := range []struct{ code, want string }{
+		{`result = toolyard.getToolDocs(server="BkCoreServices", tool="get_client")`, "# Documentation for BkCoreServices.get_client tool"},
+		{`result = toolyard.listToolFiles()`, "get_client.pyi"},
+		{`return await tools.toolyard.readToolFile({ fileName: "servers/BkCoreServices/get_client.pyi" });`, "def get_client("},
+	} {
+		if res := route(t, gw, ctx, CodeModeExecuteToolCode, map[string]any{"code": c.code}); res.IsError || !strings.Contains(textOf(res), c.want) {
+			t.Errorf("%s:\n%s", c.code, textOf(res))
 		}
 	}
 	if res := route(t, gw, ctx, CodeModeListToolFiles, map[string]any{}); res.IsError {

@@ -67,7 +67,7 @@ func processGone(pid int) bool {
 func TestWorkerRunsPlainScript(t *testing.T) {
 	rt := workerRuntime(newFake(), Limits{}, nil)
 	text, failed := rt.ExecuteToolCode(context.Background(), "print(\"hi\")\nresult = {\"k\": [1, 2.5, \"s\", None, True]}", "")
-	if failed || !strings.HasPrefix(text, "Print output:\nhi\n\nExecution completed successfully.\nReturn value: {\n  \"k\": [\n    1,\n    2.5,\n    \"s\",\n    null,\n    true\n  ]\n}") {
+	if failed || text != "Print output:\nhi\n\nExecution completed successfully.\nReturn value: {\"k\": [1, 2.5, \"s\", null, true]}" {
 		t.Fatalf("worker output (failed=%v):\n%s", failed, text)
 	}
 	if !processGone(int(rt.lastPID.Load())) {

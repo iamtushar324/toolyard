@@ -472,7 +472,7 @@ func TestSafeToolNamesOnMCPTasks(t *testing.T) {
 // TestSafeToolNamesTexts: with safe names on, the instructions, the
 // skills paragraph and the descriptions of the six listed tools name the
 // MCP tools by their published names, say once that the dotted names work,
-// and keep the code-mode names; search results carry mcp_name.
+// and keep the code-mode names; search results with schemas carry mcp_name.
 func TestSafeToolNamesTexts(t *testing.T) {
 	text := buildInstructions(nil, time.Second, true)
 	for _, n := range SmallToolList {
@@ -483,7 +483,7 @@ func TestSafeToolNamesTexts(t *testing.T) {
 	for _, want := range []string{
 		"NAMES:", "the dotted names work as well", "tools_search is tools.search",
 		"inbox_request is the one way to get permission", "ONE inbox_request", "inbox_wait remains optional",
-		"(mcp_name)", "toolyard.inbox_guide", "toolyard.inbox_ask", "tools.tryCall", "server.tool",
+		"toolyard.inbox_guide", "toolyard.inbox_ask", "tools.tryCall", "server.tool",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("instructions missing %q", want)
@@ -508,10 +508,10 @@ func TestSafeToolNamesTexts(t *testing.T) {
 	ctx := WithAgentID(context.Background(), "ag_small")
 	descs := mcpToolDescriptions(t, f.gw, ctx)
 	checks := map[string][]string{
-		"tools_search":    {"ask with inbox_request", "so tools_execute can follow directly", "input_schema", "mcp_name", "await tools.search(", "toolyard.tools_search("},
-		"getToolDocs":     {"input_schema in a tools_search result is unclear", "with tools_execute", "A tools_search result's code"},
+		"tools_search":    {"ask with inbox_request", "For one call tools_execute can follow directly", "params", "mcp_name", "await tools.search(", "toolyard.tools_search("},
+		"getToolDocs":     {"params in a tools_search result are unclear", "with tools_execute", "A tools_search result's code"},
 		"executeToolCode": {"find the tool with tools_search", "for one call tools_execute is shorter", "ONCE with inbox_request", "decision with inbox_status", "await tools.search(", "tools.tryCall("},
-		"tools_execute":   {"a tools_search result's name", "input_schema", "executeToolCode"},
+		"tools_execute":   {"a tools_search result's name", "match its params", "executeToolCode"},
 		"inbox_request":   {"inbox_request is the one way", "read inbox_status", "inbox_wait is optional", "inbox_guide for the format"},
 		"inbox_status":    {"your inbox_request items", "one new inbox_request"},
 	}

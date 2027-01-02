@@ -55,7 +55,9 @@ func (s *Service) SetGuidance(ctx context.Context, name string, set guidance.Set
 	} else if n == 0 {
 		return nil, ErrNotFound
 	}
-	s.gw.SetServerGuidance(name, out)
+	if s.gw != nil {
+		s.gw.SetServerGuidance(name, out)
+	}
 	s.publish(opSync, name, "")
 	return out, nil
 }
