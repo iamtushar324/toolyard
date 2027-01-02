@@ -3560,16 +3560,25 @@ function serverEditBody(m) {
   return { body };
 }
 
+// showServerEditError puts an error above the buttons, and in view: drawing
+// the form again scrolls it back to its top, which hid the error.
+function showServerEditError(m, error) {
+  m.error = error;
+  render();
+  const shown = document.querySelector('.server-edit .err');
+  if (shown && shown.scrollIntoView) shown.scrollIntoView({ block: 'nearest' });
+}
+
 async function saveServerEdit() {
   const m = state.serverEditModal;
   if (!m || m.saving) return;
   const { body, error } = serverEditBody(m);
-  if (error) { m.error = error; render(); return; }
+  if (error) { showServerEditError(m, error); return; }
   const asyncOut = serverAsyncBody(m);
-  if (asyncOut.error) { m.error = asyncOut.error; render(); return; }
+  if (asyncOut.error) { showServerEditError(m, asyncOut.error); return; }
   const asyncChanged = m.asyncMode !== m.orig.asyncMode || String(m.asyncAfter) !== String(m.orig.asyncAfter) || m.asyncTools !== m.orig.asyncTools;
   const notesOut = serverGuidanceBody(m);
-  if (notesOut.error) { m.error = notesOut.error; render(); return; }
+  if (notesOut.error) { showServerEditError(m, notesOut.error); return; }
   const notesChanged = m.note !== m.orig.note || m.preferred !== m.orig.preferred || m.toolNotes !== m.orig.toolNotes;
   if (!Object.keys(body).length && !asyncChanged && !notesChanged) { state.serverEditModal = null; toast('No changes'); render(); return; }
   m.saving = true; m.error = ''; render();
@@ -3600,12 +3609,11 @@ async function saveServerEdit() {
     render();
   } catch (e) {
     m.saving = false;
-    m.error = e.status === 403
+    showServerEditError(m, e.status === 403
       ? (e.message === 'admin_only' ? 'Only admins can edit servers.' : `${m.name} is a reserved built-in server and can't be edited.`)
       : e.status === 404 ? `${m.name} no longer exists. It may have been removed.`
-      : e.message;
+      : e.message);
     if (e.status === 404) reloadServers().then(render);
-    render();
   }
 }
 

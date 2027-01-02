@@ -86,8 +86,10 @@ test('clearing every field clears the notes', async () => {
   assert.deepEqual(plain(h.requests[0].opts.body), {});
 });
 
-test('a line that is not a note is refused before anything is sent', async () => {
+test('a line that is not a note is refused before anything is sent, with the error in view', async () => {
   const h = harness();
+  const shown = [];
+  h.context.document.querySelector = q => ({ scrollIntoView() { shown.push(q); } });
   for (const [notes, want] of [['save_issue', /must look like/], ['two words: x', /must look like/], ['a: 1\na: 2', /two notes/], ['a: ' + 'x'.repeat(401), /at most 400/]]) {
     h.run(`openServerEdit(${server})`);
     h.context.notes = notes;
@@ -95,5 +97,6 @@ test('a line that is not a note is refused before anything is sent', async () =>
     await h.run('saveServerEdit()');
     assert.match(h.run('state.serverEditModal.error'), want);
   }
+  assert.deepEqual(shown, Array(4).fill('.server-edit .err'));
   assert.equal(h.requests.length, 0);
 });
