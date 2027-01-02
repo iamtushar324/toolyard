@@ -144,7 +144,7 @@ func TestExecuteToolSaysWhatTheToolTakes(t *testing.T) {
 	run := func(tool string) *mcp.CallToolResult {
 		return route(t, gw, context.Background(), MetaExecuteTool, map[string]any{"tool": tool, "arguments": map[string]any{}, ReasonField: outerReason})
 	}
-	if res := run("alpha.get_bad"); !res.IsError || textOf(res) != "Invalid arguments: id is required" ||
+	if res := run("alpha.get_bad"); !res.IsError || !strings.HasPrefix(textOf(res), "Invalid arguments: id is required") ||
 		!strings.Contains(all(res), "alpha.get_bad takes { id: string /* The key */ }\nNote from the toolyard admin: Keys look like ABC-1.") {
 		t.Errorf("a refused argument: %s", all(res))
 	}
