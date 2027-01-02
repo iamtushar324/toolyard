@@ -23,7 +23,7 @@ func newPlanFake() *fakeCaller {
 		{Server: "demo", Name: "one", Target: "demo.one", Properties: map[string]any{"a": prop("string", "")}, ReasonField: "_reason"},
 		{Server: "Tracker", Name: "ListIssues", Target: "Tracker.ListIssues", ReasonField: "_reason", ServerNote: "Ids are keys.",
 			Properties: map[string]any{"team": prop("string", "The team's key"), "limit": prop("integer", ""), "filter": map[string]any{"type": "object"}}},
-		{Server: "Tracker", Name: "QueryIssue", Target: "Tracker.QueryIssue", ReasonField: "_reason", ServerNote: "Ids are keys.", Note: "One call takes many issues.",
+		{Server: "Tracker", Name: "QueryIssue", Target: "Tracker.QueryIssue", ReasonField: "_reason", ServerNote: "Ids are keys.", Note: "One call reads many issues.",
 			Properties: map[string]any{"issues": map[string]any{"type": "array", "items": ref, "description": "The issues to read"}}, Required: []string{"issues"}},
 	}
 	for _, t := range f.tools {
@@ -81,7 +81,7 @@ func TestPlanRefusesBeforeTheFirstCall(t *testing.T) {
 			[]string{`line 2: Tracker has no tool "nope"`}},
 	}
 	// The notes come with the parameters, as in every error about them.
-	cases[2].want = append(cases[2].want, queryIssueTakes+"\n   Note from the toolyard admin (this server): Ids are keys.\n   Note from the toolyard admin (this tool): One call takes many issues.")
+	cases[2].want = append(cases[2].want, queryIssueTakes+"\n   Note from the toolyard admin (this server): Ids are keys.\n   Note from the toolyard admin (this tool): One call reads many issues.")
 	f := newPlanFake()
 	bothWays(t, f, Limits{}, func(t *testing.T, rt *Runtime) {
 		for _, c := range cases {
@@ -225,7 +225,9 @@ a = try_call(Tracker.QueryIssue, args)
 b = try_call(Tracker.QueryIssue, args)
 result = [a["error"], b["error"]]`
 	out := rt.Execute(context.Background(), code, ExecOptions{Echo: EchoNone})
-	if out.Failed || strings.Count(out.Text, queryIssueTakes) != 1 || strings.Count(out.Text, "Note from the toolyard admin (this server): Ids are keys.\nNote from the toolyard admin (this tool): One call takes many issues.") != 1 {
+	// The script returns the errors, so they are JSON strings here.
+	notes := `\nNote from the toolyard admin (this server): Ids are keys.\nNote from the toolyard admin (this tool): One call reads many issues."`
+	if out.Failed || strings.Count(out.Text, queryIssueTakes) != 1 || strings.Count(out.Text, notes) != 1 {
 		t.Fatalf("argument failures:\n%s", out.Text)
 	}
 	if out := rt.Execute(context.Background(), `result = demo.get()`, ExecOptions{Echo: EchoNone}); !out.Failed || strings.Contains(out.Text, " takes ") {
