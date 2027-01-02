@@ -371,6 +371,9 @@ func jsPlan(code string) []plannedCall {
 			}
 			member, next := jsMember(toks, at)
 			if member == "" {
+				if before := jsAt(toks, i-1); t.text != "tools" && before.kind == jsIdent && before.text == "const" {
+					continue // where the variable is made
+				}
 				if def := jsAt(toks, i-2); t.text != "tools" || def.kind != jsIdent || aliases[def.text] != server {
 					probed[server] = true
 				}

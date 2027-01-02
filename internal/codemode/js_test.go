@@ -703,3 +703,30 @@ return "woke";`, ExecOptions{Language: LanguageJavaScript})
 		t.Fatalf("a 1.1 MB result:\n%.500s", out.Text)
 	}
 }
+
+// TestJavaScriptServerObject: tools.<Server> makes its functions on demand
+// and still reads like a plain, read-only object.
+func TestJavaScriptServerObject(t *testing.T) {
+	f := newPlanFake()
+	bothWays(t, f, Limits{}, func(t *testing.T, rt *Runtime) {
+		out := rt.Execute(context.Background(), `const S = tools.Tracker;
+const { ListIssues } = S;
+S.extra = 1;
+const pick = "list_issues";
+return {
+  keys: Object.keys(S),
+  has: ["ListIssues" in S, "nope" in S, S.nope === undefined],
+  same: S.ListIssues === S["ListIssues"],
+  kinds: [typeof S.QueryIssue, S.QueryIssue.name, typeof S[pick], typeof S.extra],
+  copy: Object.keys({ ...S }),
+  servers: Object.keys(tools).filter((k) => typeof tools[k] === "object"),
+  called: [await ListIssues({}), await S[pick]({})],
+};`, ExecOptions{Language: LanguageJavaScript, Echo: EchoNone})
+		want := `{"keys":["ListIssues","QueryIssue"],"has":[true,false,true],"same":true,` +
+			`"kinds":["function","QueryIssue","function","undefined"],"copy":["ListIssues","QueryIssue"],` +
+			`"servers":["Tracker","demo"],"called":[{"ok":true},{"ok":true}]}`
+		if got := strings.Join(strings.Fields(out.Text), ""); out.Failed || !strings.Contains(got, want) {
+			t.Fatalf("the server object:\n%s\nwant %s", out.Text, want)
+		}
+	})
+}

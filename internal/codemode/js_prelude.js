@@ -320,20 +320,57 @@
       r && Array.isArray(r.results) ? r.results : r);
   }
 
-  const tools = {};
-  for (const srv of boot.servers || []) {
-    const ns = {};
-    for (const m of srv.members || []) ns[m] = makeTool(srv.ident, m);
-    // Other spellings of a tool's name work too; Object.keys does not
-    // list them.
-    for (const m of srv.loose || []) {
-      if (!(m in ns)) Object.defineProperty(ns, m, { value: makeTool(srv.ident, m), enumerable: false });
-    }
-    for (const ident of Object.keys(srv.refused || {})) {
-      if (!(ident in ns)) ns[ident] = refusing(srv.refused[ident]);
-    }
-    tools[srv.ident] = Object.freeze(ns);
+  // missing is the last tool a script asked for that does not exist.
+  let missing = "";
+
+  // serverTools is tools.<Server>: a read-only object of the server's
+  // tools. Each function is made when the script first asks for it, as
+  // making a large catalog's up front takes longer than most scripts.
+  function serverTools(srv) {
+    const words = (s) => (s ? s.split(" ") : []);
+    const refused = srv.refused || {};
+    const made = new Map();
+    let listed = null; // the names Object.keys gives
+    let loose = null; // other spellings that work
+    const names = () => {
+      if (listed === null) {
+        listed = new Set(words(srv.members).concat(Object.keys(refused)));
+        loose = new Set(words(srv.loose));
+      }
+      return listed;
+    };
+    const find = (m) => {
+      if (typeof m !== "string") return undefined;
+      let fn = made.get(m);
+      if (fn) return fn;
+      if (names().has(m)) fn = Object.hasOwn(refused, m) ? refusing(refused[m]) : makeTool(srv.ident, m);
+      else if (loose.has(m) && !(m in Object.prototype)) fn = makeTool(srv.ident, m);
+      if (fn) made.set(m, fn);
+      return fn;
+    };
+    return new Proxy({}, {
+      get(target, m) {
+        const fn = find(m);
+        if (fn || typeof m !== "string" || m in target) return fn || target[m];
+        // Promises and JSON.stringify ask every object for these.
+        if (m !== "then" && m !== "toJSON") missing = srv.ident + " has no tool " + JSON.stringify(m);
+        return undefined;
+      },
+      has: (target, m) => find(m) !== undefined || m in target,
+      ownKeys: () => Array.from(names()),
+      getOwnPropertyDescriptor(target, m) {
+        const fn = find(m);
+        return fn && { value: fn, writable: false, enumerable: listed.has(m), configurable: true };
+      },
+      set: () => false,
+      defineProperty: () => false,
+      deleteProperty: () => false,
+      preventExtensions: () => false,
+    });
   }
+
+  const tools = {};
+  for (const srv of boot.servers || []) tools[srv.ident] = serverTools(srv);
   // The helpers win over a server of the same name, which stays callable
   // by name: tools.call("call.tool", {...}).
   tools.call = (name, args) => {
@@ -384,7 +421,8 @@
   function describe(e) {
     if (e instanceof ToolCallError) return e.message;
     if (e instanceof Error) {
-      const head = e.name + ": " + e.message;
+      let head = e.name + ": " + e.message;
+      if (missing && e instanceof TypeError && /not a function/.test(e.message)) head += " (" + missing + ")";
       const stack = typeof e.stack === "string" ? e.stack.replace(/\s+$/, "") : "";
       return stack ? head + "\n" + stack : head;
     }

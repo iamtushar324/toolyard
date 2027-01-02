@@ -315,9 +315,20 @@ func stem(w string) string {
 	return w
 }
 
+// verbOf is the class of a name's first verb, "" when it has none.
+func verbOf(words []string) string {
+	for _, w := range words {
+		if c := verbClass[w]; c != "" {
+			return c
+		}
+	}
+	return ""
+}
+
 // similarity scores how likely a wrong name meant a tool, 0 to 1: shared
-// words, verbs of one class counting half, and shared letter pairs for
-// misspellings.
+// words, verbs of one class counting half (get and list a little less), and
+// shared letter pairs for misspellings. A name that asks for one thing is a
+// poor match for a tool that does another: get_issue is not DeleteIssue.
 func similarity(a, b string) float64 {
 	wa, wb := nameWords(a), nameWords(b)
 	if len(wa) == 0 || len(wb) == 0 {
@@ -336,8 +347,16 @@ func similarity(a, b string) float64 {
 		}
 		shared += best
 	}
+	fit := 1.0
+	if va, vb := verbOf(wa), verbOf(wb); va != "" && vb != "" && va != vb {
+		if looks := map[string]bool{"read": true, "find": true}; looks[va] && looks[vb] {
+			shared += 0.4
+		} else {
+			fit = 0.6
+		}
+	}
 	words := 2 * shared / float64(len(wa)+len(wb))
-	return 0.65*words + 0.35*pairSimilarity(strings.Join(wa, ""), strings.Join(wb, ""))
+	return fit * (0.65*words + 0.35*pairSimilarity(strings.Join(wa, ""), strings.Join(wb, "")))
 }
 
 // pairSimilarity is the Dice coefficient of two words' letter pairs.

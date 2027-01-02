@@ -788,7 +788,7 @@ func TestExecuteReturnValueOnlyAndNoData(t *testing.T) {
 	}
 	text, failed = rt.ExecuteToolCode(ctx, `x = 1`, "")
 	if failed || !strings.HasPrefix(text, "Execution completed but produced no data:\n\nThe code executed without errors but returned no output (no print output and no result variable).\n\nHints:\nAdd print()") ||
-		!strings.HasSuffix(text, "Environment:\n  Available server keys: BkCoreServices, memory") {
+		strings.Contains(text, "Environment:") {
 		t.Fatalf("no data (failed=%v):\n%s", failed, text)
 	}
 	text, failed = rt.ExecuteToolCode(ctx, `result = "<b>&</b>"`, "")

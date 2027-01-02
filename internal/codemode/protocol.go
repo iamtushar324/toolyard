@@ -80,8 +80,9 @@ type startMsg struct {
 type wireServer struct {
 	Ident   string   `json:"ident"`
 	Members []string `json:"members"`
-	// Loose are more spellings that work (list_issues for ListIssues).
-	// They are not listed by dir() or Object.keys().
+	// Loose are more spellings that work (list_issues for ListIssues), as
+	// far as the script's text holds them. They are not listed by dir() or
+	// Object.keys().
 	Loose   []string          `json:"loose,omitempty"`
 	Refused map[string]string `json:"refused,omitempty"`
 }

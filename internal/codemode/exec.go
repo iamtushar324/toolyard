@@ -200,7 +200,7 @@ func (r *Runtime) execute(ctx context.Context, code string, o execOptions) execu
 
 	s := &session{r: r, ctx: runCtx, halt: halt, haltCancel: haltCancel, reason: reason, cat: cat, hooks: hooks, record: o.structured,
 		lang: lang, echo: echo, deferred: map[int]*callStop{}}
-	start := startMsg{Type: msgStart, Code: code, Servers: cat.wire(), Limits: r.limits,
+	start := startMsg{Type: msgStart, Code: code, Servers: cat.wire(code), Limits: r.limits,
 		Language: lang, MaxParallel: maxParallelCalls, MemoryMiB: r.worker.MemoryMiB}
 	var res scriptResult
 	switch {

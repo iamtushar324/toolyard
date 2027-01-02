@@ -86,9 +86,27 @@ const (
 
 // jsBoot is the first line the prelude reads.
 type jsBoot struct {
-	Code        string       `json:"code"`
-	Servers     []wireServer `json:"servers"`
-	MaxParallel int          `json:"maxParallel"`
+	Code        string     `json:"code"`
+	Servers     []jsServer `json:"servers"`
+	MaxParallel int        `json:"maxParallel"`
+}
+
+// jsServer is a wireServer with its names joined by spaces: in the
+// interpreted engine one long string is read several times faster than a
+// list, and the prelude splits it only for a server the script uses.
+type jsServer struct {
+	Ident   string            `json:"ident"`
+	Members string            `json:"members"`
+	Loose   string            `json:"loose,omitempty"`
+	Refused map[string]string `json:"refused,omitempty"`
+}
+
+func jsServers(servers []wireServer) []jsServer {
+	out := make([]jsServer, len(servers))
+	for i, s := range servers {
+		out[i] = jsServer{Ident: s.Ident, Members: strings.Join(s.Members, " "), Loose: strings.Join(s.Loose, " "), Refused: s.Refused}
+	}
+	return out
 }
 
 // jsMsg is a line the prelude writes.
@@ -203,7 +221,7 @@ func runJS(ctx context.Context, start startMsg, s sink, stopNote string) scriptR
 	h := &jsHost{ctx: hctx, cancel: cancel, s: s, ids: map[int]int{}}
 	h.in = &jsStdin{ctx: hctx, lines: make(chan []byte, 2*maxParallelCalls)}
 	h.out = &jsStdout{h: h}
-	boot, err := json.Marshal(jsBoot{Code: start.Code, Servers: start.Servers, MaxParallel: maxParallel})
+	boot, err := json.Marshal(jsBoot{Code: start.Code, Servers: jsServers(start.Servers), MaxParallel: maxParallel})
 	if err != nil {
 		return internal("could not start the JavaScript engine: " + err.Error())
 	}

@@ -234,10 +234,24 @@ func (c *shapeCheck) object(path string, sh shape, schema map[string]any, depth 
 	if path != "" {
 		prefix = path + "."
 	}
+	// Some servers take a parameter in another spelling than their schema's
+	// (spreadsheet_id for spreadsheetId), so one is never certain to fail.
+	respelled := map[string]string{} // the schema's name -> the script's
+	spelled := map[string]string{}   // the script's name -> the schema's
+	for given := range sh.F {
+		if _, known := props[given]; known {
+			continue
+		}
+		for name := range props {
+			if _, both := sh.F[name]; !both && sameWords(given, name) {
+				respelled[name], spelled[given] = given, name
+			}
+		}
+	}
 	if !sh.Open {
 		var missing []string
 		for name := range stringSet(schema["required"]) {
-			if _, ok := sh.F[name]; ok {
+			if _, ok := sh.F[name]; ok || respelled[name] != "" {
 				continue
 			}
 			if p, ok := props[name].(map[string]any); ok {
@@ -274,6 +288,8 @@ func (c *shapeCheck) object(path string, sh shape, schema map[string]any, depth 
 			// The gateway's own fields: _reason, _grant and the rest.
 		case len(props) == 0 && !closed:
 			// The schema says nothing about its fields.
+		case spelled[name] != "":
+			c.add(false, "there is no parameter %s: it is spelled %s", prefix+name, spelled[name])
 		default:
 			c.add(closed, "there is no parameter %s", prefix+name)
 		}
@@ -353,6 +369,11 @@ func (c *shapeCheck) mismatch(path, got string, kinds map[string]bool, depth int
 		}
 	}
 	c.add(certain, "%s must be %s, and the script passes %s%s", path, strings.Join(want, " or "), withArticle(got), note)
+}
+
+// sameWords reports whether two names differ only in case and separators.
+func sameWords(a, b string) bool {
+	return strings.EqualFold(strings.NewReplacer("_", "", "-", "").Replace(a), strings.NewReplacer("_", "", "-", "").Replace(b))
 }
 
 func withArticle(kind string) string {

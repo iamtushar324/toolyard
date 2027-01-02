@@ -276,8 +276,10 @@ func (c *catalog) byIdent(ident string) *server {
 	return nil
 }
 
-// wire is the catalog as the worker binds it.
-func (c *catalog) wire() []wireServer {
+// wire is the catalog as the worker binds it for a script. Of the loose
+// spellings it carries only those the script's text holds: there are
+// several for each tool, and a large catalog's would slow every start.
+func (c *catalog) wire(code string) []wireServer {
 	out := make([]wireServer, 0, len(c.servers))
 	for _, s := range c.servers {
 		ws := wireServer{Ident: s.ident, Members: make([]string, 0, len(s.byIdent))}
@@ -286,7 +288,9 @@ func (c *catalog) wire() []wireServer {
 		}
 		sort.Strings(ws.Members)
 		for ident := range s.loose {
-			ws.Loose = append(ws.Loose, ident)
+			if strings.Contains(code, ident) {
+				ws.Loose = append(ws.Loose, ident)
+			}
 		}
 		sort.Strings(ws.Loose)
 		for ident, names := range s.ambiguous {

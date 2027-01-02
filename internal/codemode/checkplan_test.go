@@ -119,6 +119,8 @@ func TestPlanLetsTheRestRun(t *testing.T) {
 		{"javascript shorthand", "const issues = [{ id: \"ABC-1\" }];\nreturn await tools.Tracker.QueryIssue({ issues });", 1},
 		{"javascript expression", "const one = true;\nreturn await tools.Tracker.QueryIssue({ issues: one ? [{ id: \"ABC-1\" }] : [] });", 1},
 		{"javascript comment, string, regex", "// tools.Tracker.nope()\n/* tools.Tracker.nope() */\nconst s = \"tools.Tracker.nope()\".replace(/tools.Tracker.nope\\(/, '');\nreturn [s, await tools.demo.get({})];", 1},
+		{"javascript a parameter in another spelling", "return await tools.Tracker.QueryIssue({ Issues: [{ id: \"ABC-1\" }] });", 1},
+		{"javascript a variable for a server", "const T = tools.Tracker;\nif (T.nope) await T.nope({});\nreturn await tools.demo.get({});", 1},
 		{"javascript number for text", "return await tools.Tracker.ListIssues({ team: 7 });", 1},
 	}
 	f := newPlanFake()
@@ -217,8 +219,17 @@ func TestLooseNames(t *testing.T) {
 			}
 		}
 	})
+	// The worker is sent only the spellings the script holds.
+	cat := buildCatalog(f.tools)
+	for code, want := range map[string][]string{"Tracker.list_issues()": {"list_issues"}, "Tracker.ListIssues()": nil} {
+		for _, ws := range cat.wire(code) {
+			if ws.Ident == "Tracker" && !reflect.DeepEqual(ws.Loose, want) {
+				t.Errorf("%s: sent the spellings %q, want %q", code, ws.Loose, want)
+			}
+		}
+	}
 	// A spelling two tools share belongs to neither.
-	cat := buildCatalog([]Tool{{Server: "s", Name: "getItem"}, {Server: "s", Name: "GetItem"}, {Server: "s", Name: "get_item"}})
+	cat = buildCatalog([]Tool{{Server: "s", Name: "getItem"}, {Server: "s", Name: "GetItem"}, {Server: "s", Name: "get_item"}})
 	if b := cat.byIdent("s").find("get_item"); b == nil || b.tool.Name != "get_item" {
 		t.Errorf("get_item finds %+v", b)
 	}
@@ -409,5 +420,21 @@ func TestParamType(t *testing.T) {
 	}
 	if got := ParamType(props, []string{"id"}, nil, 12); len(got) > 20 {
 		t.Errorf("hardly any room: %s", got)
+	}
+}
+
+// TestNearestTools: a wrong name is answered with tools that do what it
+// asks for, not with ones that share its noun and do the opposite.
+func TestNearestTools(t *testing.T) {
+	var tools []Tool
+	for _, n := range []string{"DeleteIssue", "DeleteIssueView", "ListIssues", "CreateIssue", "UpdateIssue", "PostComment", "DeleteComment", "ListTeams"} {
+		tools = append(tools, Tool{Server: "Tracker", Name: n})
+	}
+	srv := buildCatalog(tools).byIdent("Tracker")
+	for member, want := range map[string]string{"get_issue": "ListIssues", "save_issue": "CreateIssue", "save_comment": "PostComment", "list_team": "ListTeams", "remove_issue": "DeleteIssue"} {
+		near := srv.nearest(member, maxSuggestions)
+		if len(near) == 0 || near[0].tool.Name != want {
+			t.Errorf("%s: nearest is %+v, want %s first", member, near, want)
+		}
 	}
 }
